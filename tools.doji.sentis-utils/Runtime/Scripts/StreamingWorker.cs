@@ -19,16 +19,14 @@ namespace Doji.AI {
         /// <param name="bytesAhead">How many bytes of weights the CPU uploads before it waits for the GPU. The GPU
         /// holds about twice as many bytes of weights.</param>
         public StreamingWorker CreateStreamingWorker(long bytesAhead = 256L << 20) {
-            if (_stream == null || !_stream.CanRead) {
-                throw new ObjectDisposedException(nameof(ModelFile));
-            }
+            ThrowIfDisposed();
             return new StreamingWorker(this, bytesAhead);
         }
 
         /// <summary>
         /// A GPU worker that uploads each weight before the first layer that reads it, and frees it after the last
         /// one, so the GPU holds the weights of a few layers at a time. Each run reads all weights again, from the
-        /// file or from the copy in memory (<see cref="KeepWeightsInMemory"/>).
+        /// file, the <see cref="IWeightSource"/>, or the copy in memory (<see cref="KeepWeightsInMemory"/>).
         /// </summary>
         public sealed class StreamingWorker : IDisposable {
 
@@ -139,7 +137,7 @@ namespace Doji.AI {
                     if (!_staging.IsCreated) {
                         _staging = new NativeArray<int>(_file._largest / sizeof(int), Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
                     }
-                    _file.Read(_file._offsets[i], _staging.GetUnsafePtr(), constant.lengthBytes);
+                    _file.ReadWeight(i, _staging.GetUnsafePtr());
                     source = _staging;
                 }
                 var data = new ComputeTensorData(tensor.count);

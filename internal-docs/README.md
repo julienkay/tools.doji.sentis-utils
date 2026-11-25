@@ -5,6 +5,7 @@ Short pages, one per idea. Each one says what the feature does, which well-known
 | Page | In one line | Similar to |
 |---|---|---|
 | [ModelFile](model-file.md) | Weights stay in the `.sentis` file until a worker needs them. | safetensors lazy loading, `low_cpu_mem_usage` |
+| [ExternalWeights](external-weights.md) | A model built in code takes its weights from any source, such as a GGUF file. | transformers `from_pretrained(gguf_file=...)`, accelerate `init_empty_weights` |
 | [GpuUpload](gpu-upload.md) | Uploads data through two small reused staging buffers. | Upload ring buffers in D3D12/Vulkan engines |
 | [FittedModelStorage](fitted-model-storage.md) | A GPU buffer pool that wastes less and lets the KV cache pass through without copies. | PyTorch's CUDA caching allocator |
 | [StreamingWorker](streaming-worker.md) | The GPU holds the weights of a few layers at a time. | diffusers `enable_sequential_cpu_offload` |

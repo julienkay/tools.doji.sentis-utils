@@ -22,6 +22,8 @@ The `ModelFile` can create a worker again later, and it is also where the other 
 
 The file stays open until the `ModelFile` is disposed.
 
+A `ModelFile` can also get its weights from an `IWeightSource` instead of a `.sentis` file: see [ExternalWeights](external-weights.md). Then step 1 does not apply, and step 3 asks the source for each weight instead of reading the file.
+
 ## Limits
 
 - It depends on the private `LoadModelDescription`. A new Inference Engine version can rename or change it.

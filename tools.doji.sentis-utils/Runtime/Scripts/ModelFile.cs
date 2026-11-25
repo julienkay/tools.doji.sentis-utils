@@ -10,7 +10,8 @@ using Unity.IO.LowLevel.Unsafe;
 namespace Doji.AI {
 
     /// <summary>
-    /// An open .sentis file whose weights stay in the file until a worker needs them. On
+    /// An open .sentis file whose weights stay in the file until a worker needs them, or a model whose weights come
+    /// from an <see cref="IWeightSource"/> (see <see cref="ExternalWeights"/>). On
     /// <see cref="BackendType.GPUCompute"/> and <see cref="BackendType.CPU"/>, <see cref="CreateWorker"/> reads each
     /// weight into native memory, and uploads it to the GPU, so the weights are never in managed memory. The file stays open until the handle is disposed, so on
     /// Windows it cannot be deleted or moved meanwhile. A uint8 embedding table dequantizes only the rows it reads, as
@@ -29,9 +30,15 @@ namespace Doji.AI {
         /// The model without the weights that go to the GPU. Layers read its other constants on the CPU.
         /// </summary>
         private readonly Model _model;
+        /// <summary>The .sentis file, or null when the weights come from <see cref="_source"/>.</summary>
         private readonly FileStream _stream;
         /// <summary>The file offset of each constant, by its position in <see cref="Model.constants"/>.</summary>
         private readonly long[] _offsets;
+        /// <summary>The source of the weights, or null for a .sentis file.</summary>
+        private readonly IWeightSource _source;
+        /// <summary>The key in <see cref="_source"/> of each constant, by its position in <see cref="Model.constants"/>.</summary>
+        private readonly string[] _keys;
+        private bool _disposed;
         private readonly int _largest;
 
         /// <summary>The copy of the weights in native memory, or null.</summary>
@@ -39,6 +46,7 @@ namespace Doji.AI {
         /// <summary>The offset of each constant in <see cref="_weights"/>, by its position in <see cref="Model.constants"/>.</summary>
         private long[] _weightOffsets;
 
+        /// <summary>The path of the .sentis file, or null when the weights come from an <see cref="IWeightSource"/>.</summary>
         public string Path { get; }
         public IReadOnlyList<Model.Input> Inputs => _model.inputs;
         public IReadOnlyList<Model.Output> Outputs => _model.outputs;
@@ -60,22 +68,45 @@ namespace Doji.AI {
                     }
                 }
 
-                var readOnCpu = CPUFallbackCalculator.Calculate(_model, BackendType.GPUCompute, out _);
-                for (int i = 0; i < _model.constants.Count; i++) {
-                    var constant = _model.constants[i];
-                    _largest = Math.Max(_largest, Padded(constant.lengthBytes));
-                    if (constant.shape.length != 0 && readOnCpu.Contains(constant.index)) {
-                        var bytes = new byte[Padded(constant.lengthBytes)];
-                        fixed (byte* pointer = bytes) {
-                            Read(_offsets[i], pointer, constant.lengthBytes);
-                        }
-                        constant.array = new ArraySegment<byte>(bytes, 0, constant.lengthBytes);
-                    }
-                }
+                _largest = ReadCpuWeights();
             } catch {
                 _stream.Dispose();
                 throw;
             }
+        }
+
+        /// <summary>
+        /// A model whose constants without data come from <paramref name="source"/>, by the key of each one in
+        /// <paramref name="keys"/>.
+        /// </summary>
+        internal ModelFile(Model model, IWeightSource source, string[] keys) {
+            _model = model;
+            _source = source;
+            _keys = keys;
+            QuantizedGather.Fuse(_model);
+            Readbacks.Avoid(_model);
+            _largest = ReadCpuWeights();
+        }
+
+        /// <summary>
+        /// Reads the weights that layers read on the CPU into managed arrays, and returns the padded size of the
+        /// largest weight.
+        /// </summary>
+        private int ReadCpuWeights() {
+            int largest = 0;
+            var readOnCpu = CPUFallbackCalculator.Calculate(_model, BackendType.GPUCompute, out _);
+            for (int i = 0; i < _model.constants.Count; i++) {
+                var constant = _model.constants[i];
+                largest = Math.Max(largest, Padded(constant.lengthBytes));
+                if (OnGpu(constant) && readOnCpu.Contains(constant.index)) {
+                    var bytes = new byte[Padded(constant.lengthBytes)];
+                    fixed (byte* pointer = bytes) {
+                        ReadWeight(i, pointer);
+                    }
+                    constant.array = new ArraySegment<byte>(bytes, 0, constant.lengthBytes);
+                }
+            }
+            return largest;
         }
 
         /// <summary>
@@ -86,7 +117,13 @@ namespace Doji.AI {
         /// <summary>
         /// Loads the whole model with its weights, for example to change or save it.
         /// </summary>
-        public Model LoadModel() => ModelLoader.Load(Path);
+        /// <exception cref="NotSupportedException">The weights come from an <see cref="IWeightSource"/>.</exception>
+        public Model LoadModel() {
+            if (_source != null) {
+                throw new NotSupportedException("A ModelFile whose weights come from an IWeightSource has no .sentis file to load.");
+            }
+            return ModelLoader.Load(Path);
+        }
 
         /// <summary>
         /// Slices the attention of the workers created after this, as <see cref="Attention.Slice"/> does.
@@ -138,21 +175,19 @@ namespace Doji.AI {
                 _weights = (byte*)UnsafeUtility.Malloc(Math.Max(size, 1), 16, Allocator.Persistent);
                 for (int i = 0; i < _model.constants.Count; i++) {
                     if (OnGpu(_model.constants[i])) {
-                        Read(_offsets[i], _weights + _weightOffsets[i], _model.constants[i].lengthBytes);
+                        ReadWeight(i, _weights + _weightOffsets[i]);
                     }
                 }
             }
         }
 
         /// <summary>
-        /// Creates a worker. On <see cref="BackendType.GPUCompute"/>, the weights go from the file, or the copy in
-        /// memory, to the GPU. On <see cref="BackendType.CPU"/>, they go into native memory. Other backends load the
-        /// whole model.
+        /// Creates a worker. On <see cref="BackendType.GPUCompute"/>, the weights go from the file, the
+        /// <see cref="IWeightSource"/>, or the copy in memory, to the GPU. On <see cref="BackendType.CPU"/>, they go
+        /// into native memory. Other backends load the whole model, which needs a .sentis file.
         /// </summary>
         public Worker CreateWorker(BackendType backendType) {
-            if (_stream == null || !_stream.CanRead) {
-                throw new ObjectDisposedException(nameof(ModelFile));
-            }
+            ThrowIfDisposed();
             if (backendType != BackendType.GPUCompute && backendType != BackendType.CPU) {
                 return new Worker(LoadModel(), backendType);
             }
@@ -201,7 +236,8 @@ namespace Doji.AI {
         }
 
         /// <summary>
-        /// Uploads the weights to the GPU. From the file, it reads the next weight while it uploads one.
+        /// Uploads the weights to the GPU. From the file, it reads the next weight while it uploads one. From an
+        /// <see cref="IWeightSource"/>, it reads each weight into a staging buffer, then uploads it.
         /// </summary>
         private void Upload(IModelStorage storage, List<int> weights) {
             var staging = new NativeArray<int>[2];
@@ -213,7 +249,7 @@ namespace Doji.AI {
                     for (int b = 0; b < staging.Length; b++) {
                         staging[b] = new NativeArray<int>(_largest / sizeof(int), Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
                     }
-                    if (weights.Count > 0) {
+                    if (weights.Count > 0 && _source == null) {
                         pending = StartRead(weights[0], staging[0].GetUnsafePtr(), commands, 0);
                     }
                 }
@@ -224,6 +260,9 @@ namespace Doji.AI {
                     NativeArray<int> source;
                     if (_weights != null) {
                         source = View(_weights + _weightOffsets[i], ints);
+                    } else if (_source != null) {
+                        source = staging[k % 2];
+                        ReadWeight(i, source.GetUnsafePtr());
                     } else {
                         Finish(ref pending, i);
                         if (k + 1 < weights.Count) {
@@ -253,14 +292,37 @@ namespace Doji.AI {
 
         /// <summary>
         /// Copies the constant at position <paramref name="i"/> to <paramref name="destination"/>, from the copy in
-        /// memory or from the file.
+        /// memory, the file, or the <see cref="IWeightSource"/>.
         /// </summary>
         private void Copy(int i, void* destination) {
             if (_weights != null) {
                 UnsafeUtility.MemCpy(destination, _weights + _weightOffsets[i], _model.constants[i].lengthBytes);
                 return;
             }
-            Read(_offsets[i], destination, _model.constants[i].lengthBytes);
+            ReadWeight(i, destination);
+        }
+
+        /// <summary>
+        /// Reads the constant at position <paramref name="i"/> from the file or the <see cref="IWeightSource"/> into
+        /// <paramref name="destination"/>, which has room for its length.
+        /// </summary>
+        private void ReadWeight(int i, void* destination) {
+            int length = _model.constants[i].lengthBytes;
+            if (_source == null) {
+                Read(_offsets[i], destination, length);
+                return;
+            }
+            var view = NativeArrayUnsafeUtility.ConvertExistingDataToNativeArray<byte>(destination, length, Allocator.None);
+#if ENABLE_UNITY_COLLECTIONS_CHECKS
+            NativeArrayUnsafeUtility.SetAtomicSafetyHandle(ref view, AtomicSafetyHandle.GetTempMemoryHandle());
+#endif
+            _source.Read(_keys[i], view);
+        }
+
+        private void ThrowIfDisposed() {
+            if (_disposed) {
+                throw new ObjectDisposedException(nameof(ModelFile));
+            }
         }
 
         /// <summary>
@@ -295,8 +357,13 @@ namespace Doji.AI {
         }
 
         public void Dispose() {
+            if (_disposed) {
+                return;
+            }
+            _disposed = true;
             FreeWeights();
-            _stream.Dispose();
+            _stream?.Dispose();
+            (_source as IDisposable)?.Dispose();
         }
 
         private void FreeWeights() {
