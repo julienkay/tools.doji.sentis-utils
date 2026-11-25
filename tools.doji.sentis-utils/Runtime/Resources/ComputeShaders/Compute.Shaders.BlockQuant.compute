@@ -10,6 +10,9 @@
 #pragma kernel GatherQ4_K
 #pragma kernel GatherQ6_K
 #pragma kernel GatherQ5_K
+#pragma kernel MatMulF16
+#pragma kernel VecMatF16
+#pragma kernel GatherF16
 
 // O[m, n] = sum_k X[m, k] W[n, k], with W in the packed blocks of BlockQuant.cs. Each group computes ROWS rows n, with
 // LANES threads per row. The threads of a row take its units in turn: a unit is one 32-bit word of quantized values,
@@ -21,6 +24,7 @@
 //   Q4_K: 36 words per block of 256: d and dmin, 3 words of 6-bit scales and mins, 32 words of 4-bit values.
 //   Q6_K: 53 words per block of 256: 32 words of low 4 bits, 16 words of high 2 bits, 4 words of int8 scales, d.
 //   Q5_K: 44 words per block of 256: as Q4_K, with 8 words of fifth bits before the 32 words of 4-bit values.
+//   F16: the float16 values of all rows, two per word (N * K / 2 words).
 
 #define LANES 32
 #define ROWS 4
@@ -498,4 +502,66 @@ void GatherQ5_K(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
     uint head = Wptr[base];
     uint2 sm = ScaleMin(base, j);
     Optr[o] = Half(head) * sm.x * q - Half(head >> 16) * sm.y;
+}
+
+// ---- F16 ----
+
+[numthreads(THREADS, 1, 1)]
+void VecMatF16(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
+{
+    uint lane = tid % LANES, n = Row(groupID, tid);
+    LoadX(tid);
+    float acc = 0;
+    if (n < N)
+    {
+        uint words = K / 2;
+        for (uint u = lane; u < words; u += LANES)
+        {
+            uint word = Wptr[n * words + u];
+            acc += Half(word) * xs[2 * u] + Half(word >> 16) * xs[2 * u + 1];
+        }
+    }
+    float total = SumLanes(tid, lane, acc, 0);
+    if (lane == 0 && n < N) Optr[n] = total;
+}
+
+[numthreads(THREADS, 1, 1)]
+void MatMulF16(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
+{
+    uint lane = tid % LANES, n = Row(groupID, tid);
+    uint words = K / 2;
+    for (uint m0 = 0; m0 < M; m0 += MT)
+    {
+        float acc[MT];
+        uint mt;
+        [unroll] for (mt = 0; mt < MT; mt++) acc[mt] = 0;
+        if (n < N)
+        {
+            for (uint u = lane; u < words; u += LANES)
+            {
+                uint word = Wptr[n * words + u];
+                float w0 = Half(word), w1 = Half(word >> 16);
+                [unroll] for (mt = 0; mt < MT; mt++)
+                {
+                    uint x = min(m0 + mt, M - 1) * K + u * 2;
+                    acc[mt] += w0 * Xptr[x] + w1 * Xptr[x + 1];
+                }
+            }
+        }
+        [unroll] for (mt = 0; mt < MT; mt++)
+        {
+            float total = SumLanes(tid, lane, acc[mt], mt);
+            if (lane == 0 && n < N && m0 + mt < M) Optr[(m0 + mt) * N + n] = total;
+        }
+    }
+}
+
+[numthreads(GATHER_THREADS, 1, 1)]
+void GatherF16(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
+{
+    uint row, c, o;
+    if (!GatherIndex(groupID, tid, row, c, o)) return;
+    uint index = row * K + c;
+    uint word = Wptr[index / 2];
+    Optr[o] = Half((index & 1) ? word >> 16 : word);
 }

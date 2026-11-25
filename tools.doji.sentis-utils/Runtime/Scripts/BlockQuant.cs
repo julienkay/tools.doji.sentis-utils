@@ -115,7 +115,7 @@ namespace Unity.InferenceEngine.Layers {
         private const int RowsPerGroup = 4, MaxSharedK = 4096, GatherThreads = 64;
 
         private static ComputeShader s_Shader;
-        private static readonly ComputeFunction[] s_MatMul = new ComputeFunction[4], s_VecMat = new ComputeFunction[4], s_Gather = new ComputeFunction[4];
+        private static readonly ComputeFunction[] s_MatMul = new ComputeFunction[5], s_VecMat = new ComputeFunction[5], s_Gather = new ComputeFunction[5];
         private static readonly int XID = Shader.PropertyToID("Xptr"), WID = Shader.PropertyToID("Wptr"), OID = Shader.PropertyToID("Optr"),
             IID = Shader.PropertyToID("Iptr"), MID = Shader.PropertyToID("M"), KID = Shader.PropertyToID("K"), NID = Shader.PropertyToID("N"),
             GroupsXID = Shader.PropertyToID("GroupsX"), CountID = Shader.PropertyToID("Count");
@@ -235,6 +235,11 @@ namespace Doji.AI {
         Q6_K = 2,
         /// <summary>Super-blocks of 256 values: 8 blocks of 32 5-bit values with 6-bit scales and mins.</summary>
         Q5_K = 3,
+        /// <summary>
+        /// float16 values, as the ggml type F16. A weight of another float type (F32, BF16) or of a quantized type
+        /// without a format here becomes F16 when it is rounded to float16 first.
+        /// </summary>
+        F16 = 4,
     }
 
     /// <summary>
@@ -248,13 +253,18 @@ namespace Doji.AI {
     /// <item>Q8_0: the int8 values of all rows (n * k bytes), then the float16 scales of all blocks.</item>
     /// <item>Q4_K and Q5_K: the ggml blocks (144 and 176 bytes) as they are.</item>
     /// <item>Q6_K: the ggml blocks (210 bytes), each followed by 2 zero bytes.</item>
+    /// <item>F16: the float16 values of all rows, as they are. A block is a pair of values, so k is even.</item>
     /// </list>
     /// The kernels compute in float32.
     /// </remarks>
     public static unsafe class BlockQuant {
 
         /// <summary>The number of values in one block.</summary>
-        public static int BlockSize(BlockQuantFormat format) => format == BlockQuantFormat.Q8_0 ? 32 : 256;
+        public static int BlockSize(BlockQuantFormat format) => format switch {
+            BlockQuantFormat.Q8_0 => 32,
+            BlockQuantFormat.F16 => 2,
+            _ => 256,
+        };
 
         /// <summary>The bytes of one block in a ggml tensor.</summary>
         public static int GgmlBlockBytes(BlockQuantFormat format) => format switch {
@@ -262,6 +272,7 @@ namespace Doji.AI {
             BlockQuantFormat.Q4_K => 144,
             BlockQuantFormat.Q6_K => 210,
             BlockQuantFormat.Q5_K => 176,
+            BlockQuantFormat.F16 => 4,
             _ => throw new ArgumentOutOfRangeException(nameof(format)),
         };
 
@@ -368,6 +379,13 @@ namespace Doji.AI {
                     }
                     break;
                 }
+                case BlockQuantFormat.F16: {
+                    ushort* values = (ushort*)packed + (long)row * k;
+                    for (int i = 0; i < k; i++) {
+                        destination[i] = math.f16tof32(values[i]);
+                    }
+                    break;
+                }
             }
         }
 
@@ -446,7 +464,7 @@ namespace Doji.AI {
         }
 
         internal static void Validate(BlockQuantFormat format, Tensor<int> weight, int k, int n) {
-            if (format < BlockQuantFormat.Q8_0 || format > BlockQuantFormat.Q5_K) {
+            if (format < BlockQuantFormat.Q8_0 || format > BlockQuantFormat.F16) {
                 throw new NotSupportedException($"Unknown block format {(int)format}.");
             }
             if (!Fits(format, k) || weight == null || weight.shape.length * 4L != PackedByteCount(format, k, n)) {
@@ -482,7 +500,8 @@ namespace Doji.AI {
                         break;
                     }
                     case BlockQuantFormat.Q4_K:
-                    case BlockQuantFormat.Q5_K: {
+                    case BlockQuantFormat.Q5_K:
+                    case BlockQuantFormat.F16: {
                         int bytes = GgmlBlockBytes(Format);
                         UnsafeUtility.MemCpy(Dst + (long)row * blocks * bytes, Src + (long)row * blocks * bytes, (long)blocks * bytes);
                         break;

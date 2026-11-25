@@ -14,14 +14,24 @@ namespace Doji.AI.Editor.Tests {
     public class BlockQuantTest {
 
         private static readonly BackendType[] Backends = { BackendType.CPU, BackendType.GPUCompute };
-        private static readonly BlockQuantFormat[] Formats = { BlockQuantFormat.Q8_0, BlockQuantFormat.Q4_K, BlockQuantFormat.Q6_K, BlockQuantFormat.Q5_K };
+        private static readonly BlockQuantFormat[] Formats = { BlockQuantFormat.Q8_0, BlockQuantFormat.Q4_K, BlockQuantFormat.Q6_K, BlockQuantFormat.Q5_K, BlockQuantFormat.F16 };
 
         // 37 rows: not a multiple of the 4 rows of a GPU thread group.
         private const int N = 37;
 
-        /// <summary>Random ggml blocks. The first block of each row has a subnormal float16 scale.</summary>
+        /// <summary>
+        /// Random ggml blocks. The first block of each row has a subnormal float16 scale. F16: random values, the first
+        /// of each row subnormal.
+        /// </summary>
         private static byte[] Blocks(BlockQuantFormat format, int k, int n, int seed) {
             var random = new Random(seed);
+            if (format == BlockQuantFormat.F16) {
+                var halves = new byte[n * k * 2];
+                for (int i = 0; i < n * k; i++) {
+                    SetHalf(halves, i * 2, i % k == 0 ? -3e-6f : (float)random.NextDouble() * 2 - 1);
+                }
+                return halves;
+            }
             int blockBytes = BlockQuant.GgmlBlockBytes(format), blocks = n * k / BlockQuant.BlockSize(format);
             var bytes = new byte[blocks * blockBytes];
             random.NextBytes(bytes);
@@ -58,6 +68,11 @@ namespace Doji.AI.Editor.Tests {
         private static float[] Dequantize(BlockQuantFormat format, byte[] q, int count) {
             var y = new float[count];
             switch (format) {
+                case BlockQuantFormat.F16:
+                    for (int i = 0; i < count; i++) {
+                        y[i] = Half(q, i * 2);
+                    }
+                    break;
                 case BlockQuantFormat.Q8_0:
                     for (int b = 0; b < count / 32; b++) {
                         float d = Half(q, b * 34);
@@ -227,6 +242,9 @@ namespace Doji.AI.Editor.Tests {
             Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.Q6_K, 512, 3), Is.EqualTo(6 * 212));
             Assert.That(BlockQuant.Fits(BlockQuantFormat.Q4_K, 32), Is.False);
             Assert.That(BlockQuant.Fits(BlockQuantFormat.Q8_0, 32), Is.True);
+            Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.F16, 6, 3), Is.EqualTo(36));
+            Assert.That(BlockQuant.Fits(BlockQuantFormat.F16, 6), Is.True);
+            Assert.That(BlockQuant.Fits(BlockQuantFormat.F16, 7), Is.False);
             Assert.Throws<ArgumentException>(() => BlockQuant.Pack(BlockQuantFormat.Q8_0, new byte[33], 32, 1));
         }
 
