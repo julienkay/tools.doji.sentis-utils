@@ -1,0 +1,502 @@
+using System;
+using Doji.AI;
+using Unity.Burst;
+using Unity.Collections;
+using Unity.Collections.LowLevel.Unsafe;
+using Unity.InferenceEngine;
+using Unity.Jobs;
+using Unity.Mathematics;
+using UnityEngine;
+using static Unity.InferenceEngine.ComputeTensorData;
+
+// The layers are in the namespace of the Inference Engine layers: the source generator of Inference Engine then adds
+// them to the model loader, the model writer and the functional API.
+namespace Unity.InferenceEngine.Layers {
+
+    /// <summary>
+    /// <c>output = input @ Wᵀ</c> for a weight W (n rows of k values) kept in the blocks of
+    /// <see cref="BlockQuantFormat"/>. The input is (..., k) float32, the output (..., n) float32. The weight is the
+    /// int tensor that <see cref="BlockQuant.Pack"/> writes.
+    /// </summary>
+    [Operator(category = "Custom")]
+    [Inputs(names = new[] { "input", "weight" })]
+    partial class BlockQuantMatMul : Layer {
+
+        public int format;
+        public int k;
+        public int n;
+
+        internal static PartialTensor InferPartial(PartialTensor input, PartialTensor weight, int format, int k, int n) {
+            if (!input.shape.hasRank) {
+                return PartialTensor.Create(DataType.Float);
+            }
+            var shape = new DynamicTensorShape(input.shape);
+            shape[-1] = DynamicTensorDim.Int(n);
+            return PartialTensor.Create(DataType.Float, shape);
+        }
+
+        internal override void Execute(ExecutionContext ctx) {
+            var input = ctx.storage.GetTensor(inputs[0]) as Tensor<float>;
+            var weight = ctx.storage.GetTensor(inputs[1]) as Tensor<int>;
+            var fmt = (BlockQuantFormat)format;
+            BlockQuant.Validate(fmt, weight, k, n);
+            if (input.shape[-1] != k) {
+                throw new ArgumentException($"BlockQuantMatMul: the input {input.shape} does not end in {k}.");
+            }
+            var shape = input.shape;
+            shape[-1] = n;
+            var output = ctx.storage.AllocateTensorAndStore(outputs[0], shape, DataType.Float, ctx.backend.backendType) as Tensor<float>;
+            if (output.shape.HasZeroDims()) {
+                return;
+            }
+            int m = input.shape.length / k;
+            if (ctx.backend is GPUComputeBackend gpu) {
+                BlockQuantKernels.MatMul(gpu, fmt, input, weight, output, m, k, n);
+                return;
+            }
+            if (ctx.backend is CPUBackend) {
+                BlockQuantKernels.MatMulOnCpu(fmt, input, weight, output, m, k, n);
+                return;
+            }
+            throw new NotSupportedException($"BlockQuantMatMul does not support the {ctx.backend.backendType} backend.");
+        }
+    }
+
+    /// <summary>
+    /// The rows <c>indices</c> of a weight (n rows of k values) kept in the blocks of <see cref="BlockQuantFormat"/>,
+    /// as float32: an embedding lookup. The output is (indices..., k).
+    /// </summary>
+    [Operator(category = "Custom")]
+    [Inputs(names = new[] { "weight", "indices" })]
+    partial class BlockQuantGather : Layer {
+
+        public int format;
+        public int k;
+        public int n;
+
+        internal static PartialTensor InferPartial(PartialTensor weight, PartialTensor indices, int format, int k, int n) {
+            if (!indices.shape.hasRank) {
+                return PartialTensor.Create(DataType.Float);
+            }
+            var shape = DynamicTensorShape.DynamicOfRank(indices.shape.rank + 1);
+            for (int i = 0; i < indices.shape.rank; i++) {
+                shape[i] = indices.shape[i];
+            }
+            shape[-1] = DynamicTensorDim.Int(k);
+            return PartialTensor.Create(DataType.Float, shape);
+        }
+
+        internal override void Execute(ExecutionContext ctx) {
+            var weight = ctx.storage.GetTensor(inputs[0]) as Tensor<int>;
+            var indices = ctx.storage.GetTensor(inputs[1]) as Tensor<int>;
+            var fmt = (BlockQuantFormat)format;
+            BlockQuant.Validate(fmt, weight, k, n);
+            var shape = indices.shape.Unsqueeze(indices.shape.rank);
+            shape[-1] = k;
+            var output = ctx.storage.AllocateTensorAndStore(outputs[0], shape, DataType.Float, ctx.backend.backendType) as Tensor<float>;
+            if (output.shape.HasZeroDims()) {
+                return;
+            }
+            if (ctx.backend is GPUComputeBackend gpu) {
+                BlockQuantKernels.Gather(gpu, fmt, weight, indices, output, k, n);
+                return;
+            }
+            if (ctx.backend is CPUBackend) {
+                BlockQuantKernels.GatherOnCpu(fmt, weight, indices, output, k, n);
+                return;
+            }
+            throw new NotSupportedException($"BlockQuantGather does not support the {ctx.backend.backendType} backend.");
+        }
+    }
+
+    internal static unsafe class BlockQuantKernels {
+
+        // Rows of the weight per thread group, and the largest k that the M = 1 kernels keep in groupshared memory.
+        private const int RowsPerGroup = 4, MaxSharedK = 4096, GatherThreads = 64;
+
+        private static ComputeShader s_Shader;
+        private static readonly ComputeFunction[] s_MatMul = new ComputeFunction[4], s_VecMat = new ComputeFunction[4], s_Gather = new ComputeFunction[4];
+        private static readonly int XID = Shader.PropertyToID("Xptr"), WID = Shader.PropertyToID("Wptr"), OID = Shader.PropertyToID("Optr"),
+            IID = Shader.PropertyToID("Iptr"), MID = Shader.PropertyToID("M"), KID = Shader.PropertyToID("K"), NID = Shader.PropertyToID("N"),
+            GroupsXID = Shader.PropertyToID("GroupsX"), CountID = Shader.PropertyToID("Count");
+
+        private static ComputeFunction Function(ComputeFunction[] cache, string prefix, BlockQuantFormat format) {
+            s_Shader ??= Resources.Load<ComputeShader>("ComputeShaders/Compute.Shaders.BlockQuant");
+            return cache[(int)format] ??= new ComputeFunction(s_Shader, prefix + format);
+        }
+
+        private static (int x, int y) Groups(int groups) {
+            int x = Math.Min(groups, 65535);
+            return (x, (groups + x - 1) / x);
+        }
+
+        public static void MatMul(GPUComputeBackend gpu, BlockQuantFormat format, Tensor<float> input, Tensor<int> weight, Tensor<float> output, int m, int k, int n) {
+            var fn = m == 1 && k <= MaxSharedK ? Function(s_VecMat, "VecMat", format) : Function(s_MatMul, "MatMul", format);
+            var (groupsX, groupsY) = Groups((n + RowsPerGroup - 1) / RowsPerGroup);
+            var cb = gpu.GetCommandBuffer();
+            cb.SetComputeIntParam(fn.shader, MID, m);
+            cb.SetComputeIntParam(fn.shader, KID, k);
+            cb.SetComputeIntParam(fn.shader, NID, n);
+            cb.SetComputeIntParam(fn.shader, GroupsXID, groupsX);
+            cb.SetTensorAsBuffer(fn, XID, Pin(input));
+            cb.SetTensorAsBuffer(fn, WID, Pin(weight));
+            cb.SetTensorAsBuffer(fn, OID, Pin(output));
+            cb.DispatchCompute(fn.shader, fn.kernelIndex, groupsX, groupsY, 1);
+        }
+
+        public static void Gather(GPUComputeBackend gpu, BlockQuantFormat format, Tensor<int> weight, Tensor<int> indices, Tensor<float> output, int k, int n) {
+            var fn = Function(s_Gather, "Gather", format);
+            int count = indices.shape.length;
+            var (groupsX, groupsY) = Groups((count * k + GatherThreads - 1) / GatherThreads);
+            var cb = gpu.GetCommandBuffer();
+            cb.SetComputeIntParam(fn.shader, KID, k);
+            cb.SetComputeIntParam(fn.shader, NID, n);
+            cb.SetComputeIntParam(fn.shader, CountID, count);
+            cb.SetComputeIntParam(fn.shader, GroupsXID, groupsX);
+            cb.SetTensorAsBuffer(fn, WID, Pin(weight));
+            cb.SetTensorAsBuffer(fn, IID, Pin(indices));
+            cb.SetTensorAsBuffer(fn, OID, Pin(output));
+            cb.DispatchCompute(fn.shader, fn.kernelIndex, groupsX, groupsY, 1);
+        }
+
+        private static void* Data(Tensor tensor) {
+            var data = CPUTensorData.Pin(tensor);
+            data.CompleteAllPendingOperations();
+            return data.rawPtr;
+        }
+
+        public static void MatMulOnCpu(BlockQuantFormat format, Tensor<float> input, Tensor<int> weight, Tensor<float> output, int m, int k, int n) {
+            new MatMulJob {
+                Format = format, X = (float*)Data(input), W = (byte*)Data(weight), O = (float*)Data(output), M = m, K = k, N = n,
+            }.Schedule(n, 8).Complete();
+        }
+
+        public static void GatherOnCpu(BlockQuantFormat format, Tensor<int> weight, Tensor<int> indices, Tensor<float> output, int k, int n) {
+            new GatherJob {
+                Format = format, W = (byte*)Data(weight), I = (int*)Data(indices), O = (float*)Data(output), K = k, N = n,
+            }.Schedule(indices.shape.length, 1).Complete();
+        }
+
+        /// <summary>One row of the weight against every row of the input.</summary>
+        [BurstCompile]
+        private struct MatMulJob : IJobParallelFor {
+            public BlockQuantFormat Format;
+            [NativeDisableUnsafePtrRestriction] public float* X;
+            [NativeDisableUnsafePtrRestriction] public byte* W;
+            [NativeDisableUnsafePtrRestriction] public float* O;
+            public int M, K, N;
+
+            public void Execute(int row) {
+                float* w = (float*)UnsafeUtility.Malloc(K * 4L, 16, Allocator.Temp);
+                BlockQuant.DequantizeRow(Format, W, K, N, row, w);
+                for (int i = 0; i < M; i++) {
+                    float* x = X + (long)i * K;
+                    float sum = 0;
+                    for (int c = 0; c < K; c++) {
+                        sum += x[c] * w[c];
+                    }
+                    O[(long)i * N + row] = sum;
+                }
+                UnsafeUtility.Free(w, Allocator.Temp);
+            }
+        }
+
+        [BurstCompile]
+        private struct GatherJob : IJobParallelFor {
+            public BlockQuantFormat Format;
+            [NativeDisableUnsafePtrRestriction] public byte* W;
+            [NativeDisableUnsafePtrRestriction] public int* I;
+            [NativeDisableUnsafePtrRestriction] public float* O;
+            public int K, N;
+
+            public void Execute(int i) {
+                int row = I[i];
+                if (row < 0) {
+                    row += N;
+                }
+                BlockQuant.DequantizeRow(Format, W, K, N, math.clamp(row, 0, N - 1), O + (long)i * K);
+            }
+        }
+    }
+}
+
+namespace Doji.AI {
+
+    /// <summary>
+    /// The block formats of <see cref="BlockQuant"/>. They hold the values of the ggml types of the same name (the
+    /// types of GGUF files).
+    /// </summary>
+    public enum BlockQuantFormat {
+        /// <summary>Blocks of 32 values: a float16 scale and 32 int8 values.</summary>
+        Q8_0 = 0,
+        /// <summary>Super-blocks of 256 values: 8 blocks of 32 4-bit values with 6-bit scales and mins.</summary>
+        Q4_K = 1,
+        /// <summary>Super-blocks of 256 values: 16 blocks of 16 6-bit values with int8 scales.</summary>
+        Q6_K = 2,
+        /// <summary>Super-blocks of 256 values: 8 blocks of 32 5-bit values with 6-bit scales and mins.</summary>
+        Q5_K = 3,
+    }
+
+    /// <summary>
+    /// Linear and embedding weights that stay in quantized blocks on the device. A <c>BlockQuantMatMul</c> or
+    /// <c>BlockQuantGather</c> layer reads the blocks directly, so the weight takes the memory of its blocks only.
+    /// </summary>
+    /// <remarks>
+    /// A weight has n rows of k values, as a linear layer of n outputs and k inputs (the layout of GGUF files and of
+    /// <c>torch.nn.Linear</c>). <see cref="Pack"/> turns ggml blocks into the int tensor of the layers:
+    /// <list type="bullet">
+    /// <item>Q8_0: the int8 values of all rows (n * k bytes), then the float16 scales of all blocks.</item>
+    /// <item>Q4_K and Q5_K: the ggml blocks (144 and 176 bytes) as they are.</item>
+    /// <item>Q6_K: the ggml blocks (210 bytes), each followed by 2 zero bytes.</item>
+    /// </list>
+    /// The kernels compute in float32.
+    /// </remarks>
+    public static unsafe class BlockQuant {
+
+        /// <summary>The number of values in one block.</summary>
+        public static int BlockSize(BlockQuantFormat format) => format == BlockQuantFormat.Q8_0 ? 32 : 256;
+
+        /// <summary>The bytes of one block in a ggml tensor.</summary>
+        public static int GgmlBlockBytes(BlockQuantFormat format) => format switch {
+            BlockQuantFormat.Q8_0 => 34,
+            BlockQuantFormat.Q4_K => 144,
+            BlockQuantFormat.Q6_K => 210,
+            BlockQuantFormat.Q5_K => 176,
+            _ => throw new ArgumentOutOfRangeException(nameof(format)),
+        };
+
+        private static int PackedBlockBytes(BlockQuantFormat format) => format == BlockQuantFormat.Q6_K ? 212 : GgmlBlockBytes(format);
+
+        /// <summary>Whether a weight with rows of <paramref name="k"/> values can be kept in <paramref name="format"/>.</summary>
+        public static bool Fits(BlockQuantFormat format, int k) => k > 0 && k % BlockSize(format) == 0;
+
+        /// <summary>The bytes of the packed weight of <paramref name="n"/> rows of <paramref name="k"/> values, a multiple of 4.</summary>
+        public static long PackedByteCount(BlockQuantFormat format, int k, int n) {
+            long blocks = (long)n * (k / BlockSize(format));
+            return (blocks * PackedBlockBytes(format) + 3) / 4 * 4;
+        }
+
+        /// <summary>The shape of the int tensor that holds the packed weight.</summary>
+        public static TensorShape PackedShape(BlockQuantFormat format, int k, int n) {
+            long ints = PackedByteCount(format, k, n) / 4;
+            if (ints > int.MaxValue) {
+                throw new ArgumentException($"A {format} weight of {n} x {k} values is too large for one tensor.");
+            }
+            return new TensorShape((int)ints);
+        }
+
+        /// <summary>
+        /// Writes the packed weight of <paramref name="ggml"/>, a ggml tensor of <paramref name="format"/> with
+        /// <paramref name="n"/> rows of <paramref name="k"/> values, to <paramref name="destination"/>
+        /// (<see cref="PackedByteCount"/> bytes).
+        /// </summary>
+        public static JobHandle Pack(BlockQuantFormat format, byte* ggml, int k, int n, byte* destination, JobHandle dependsOn = default) {
+            if (!Fits(format, k)) {
+                throw new ArgumentException($"A row of {k} values is not a whole number of {format} blocks.");
+            }
+            return new PackJob { Format = format, Src = ggml, Dst = destination, K = k, N = n }.Schedule(n, 64, dependsOn);
+        }
+
+        /// <summary>
+        /// The packed weight of <paramref name="ggml"/>, a ggml tensor of <paramref name="format"/> with
+        /// <paramref name="n"/> rows of <paramref name="k"/> values, as the ints of the weight tensor.
+        /// </summary>
+        public static int[] Pack(BlockQuantFormat format, byte[] ggml, int k, int n) {
+            if (!Fits(format, k)) {
+                throw new ArgumentException($"A row of {k} values is not a whole number of {format} blocks.");
+            }
+            long bytes = (long)n * (k / BlockSize(format)) * GgmlBlockBytes(format);
+            if (ggml.LongLength != bytes) {
+                throw new ArgumentException($"A {format} tensor of {n} x {k} values has {bytes} bytes, not {ggml.LongLength}.");
+            }
+            var packed = new int[PackedShape(format, k, n).length];
+            fixed (byte* source = ggml) {
+                fixed (int* destination = packed) {
+                    Pack(format, source, k, n, (byte*)destination).Complete();
+                }
+            }
+            return packed;
+        }
+
+        /// <summary>
+        /// Writes the packed weight of <paramref name="ggml"/>, a ggml tensor of <paramref name="format"/> with
+        /// <paramref name="n"/> rows of <paramref name="k"/> values, to <paramref name="destination"/>
+        /// (<see cref="PackedByteCount"/> bytes).
+        /// </summary>
+        public static void Pack(BlockQuantFormat format, NativeArray<byte> ggml, int k, int n, NativeArray<byte> destination) {
+            long bytes = (long)n * (k / BlockSize(format)) * GgmlBlockBytes(format);
+            if (ggml.Length != bytes || destination.Length != PackedByteCount(format, k, n)) {
+                throw new ArgumentException($"A {format} weight of {n} x {k} values has {bytes} bytes in ggml and " +
+                    $"{PackedByteCount(format, k, n)} packed, not {ggml.Length} and {destination.Length}.");
+            }
+            Pack(format, (byte*)ggml.GetUnsafeReadOnlyPtr(), k, n, (byte*)destination.GetUnsafePtr()).Complete();
+        }
+
+        /// <summary>Writes the <paramref name="k"/> values of row <paramref name="row"/> of a packed weight as float32.</summary>
+        public static void DequantizeRow(BlockQuantFormat format, byte* packed, int k, int n, int row, float* destination) {
+            switch (format) {
+                case BlockQuantFormat.Q8_0: {
+                    int blocks = k / 32;
+                    sbyte* q = (sbyte*)packed + (long)row * k;
+                    ushort* scales = (ushort*)(packed + (long)n * k) + (long)row * blocks;
+                    for (int b = 0; b < blocks; b++) {
+                        float d = math.f16tof32(scales[b]);
+                        for (int i = 0; i < 32; i++) {
+                            destination[b * 32 + i] = d * q[b * 32 + i];
+                        }
+                    }
+                    break;
+                }
+                case BlockQuantFormat.Q4_K: {
+                    int blocks = k / 256;
+                    for (int b = 0; b < blocks; b++) {
+                        DequantizeQ4K(packed + ((long)row * blocks + b) * 144, destination + b * 256);
+                    }
+                    break;
+                }
+                case BlockQuantFormat.Q6_K: {
+                    int blocks = k / 256;
+                    for (int b = 0; b < blocks; b++) {
+                        DequantizeQ6K(packed + ((long)row * blocks + b) * 212, destination + b * 256);
+                    }
+                    break;
+                }
+                case BlockQuantFormat.Q5_K: {
+                    int blocks = k / 256;
+                    for (int b = 0; b < blocks; b++) {
+                        DequantizeQ5K(packed + ((long)row * blocks + b) * 176, destination + b * 256);
+                    }
+                    break;
+                }
+            }
+        }
+
+        private static void DequantizeQ4K(byte* block, float* y) {
+            float d = math.f16tof32(*(ushort*)block), dmin = math.f16tof32(*(ushort*)(block + 2));
+            byte* scales = block + 4, q = block + 16;
+            for (int j = 0, s = 0; j < 256; j += 64, s += 2, q += 32) {
+                ScaleMin(s, scales, out int sc0, out int m0);
+                ScaleMin(s + 1, scales, out int sc1, out int m1);
+                float d0 = d * sc0, min0 = dmin * m0, d1 = d * sc1, min1 = dmin * m1;
+                for (int l = 0; l < 32; l++) {
+                    y[j + l] = d0 * (q[l] & 0xF) - min0;
+                    y[j + 32 + l] = d1 * (q[l] >> 4) - min1;
+                }
+            }
+        }
+
+        private static void DequantizeQ5K(byte* block, float* y) {
+            float d = math.f16tof32(*(ushort*)block), dmin = math.f16tof32(*(ushort*)(block + 2));
+            byte* scales = block + 4, qh = block + 16, ql = block + 48;
+            for (int j = 0, s = 0; j < 256; j += 64, s += 2, ql += 32) {
+                ScaleMin(s, scales, out int sc0, out int m0);
+                ScaleMin(s + 1, scales, out int sc1, out int m1);
+                float d0 = d * sc0, min0 = dmin * m0, d1 = d * sc1, min1 = dmin * m1;
+                int lowBit = 1 << s, highBit = 2 << s;
+                for (int l = 0; l < 32; l++) {
+                    y[j + l] = d0 * ((ql[l] & 0xF) + ((qh[l] & lowBit) != 0 ? 16 : 0)) - min0;
+                    y[j + 32 + l] = d1 * ((ql[l] >> 4) + ((qh[l] & highBit) != 0 ? 16 : 0)) - min1;
+                }
+            }
+        }
+
+        private static void ScaleMin(int j, byte* q, out int scale, out int min) {
+            if (j < 4) {
+                scale = q[j] & 63;
+                min = q[j + 4] & 63;
+            } else {
+                scale = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+                min = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+            }
+        }
+
+        private static void DequantizeQ6K(byte* block, float* y) {
+            byte* ql = block, qh = block + 128;
+            sbyte* sc = (sbyte*)(block + 192);
+            float d = math.f16tof32(*(ushort*)(block + 208));
+            for (int half = 0; half < 2; half++, y += 128, ql += 64, qh += 32, sc += 8) {
+                for (int l = 0; l < 32; l++) {
+                    int s = l / 16;
+                    int q1 = ((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                    int q2 = ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                    int q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                    int q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                    y[l] = d * sc[s] * q1;
+                    y[l + 32] = d * sc[s + 2] * q2;
+                    y[l + 64] = d * sc[s + 4] * q3;
+                    y[l + 96] = d * sc[s + 6] * q4;
+                }
+            }
+        }
+
+        /// <summary>
+        /// <c>input @ Wᵀ</c> for a packed weight W of <paramref name="n"/> rows of <paramref name="k"/> values. The
+        /// input is (..., k) float32.
+        /// </summary>
+        public static FunctionalTensor MatMul(FunctionalTensor input, FunctionalTensor weight, BlockQuantFormat format, int k, int n) {
+            return FunctionalLayer.BlockQuantMatMul(input, weight, (int)format, k, n);
+        }
+
+        /// <summary>
+        /// The rows <paramref name="indices"/> of a packed weight of <paramref name="n"/> rows of
+        /// <paramref name="k"/> values, as float32 (indices..., k).
+        /// </summary>
+        public static FunctionalTensor Gather(FunctionalTensor weight, FunctionalTensor indices, BlockQuantFormat format, int k, int n) {
+            return FunctionalLayer.BlockQuantGather(weight, indices, (int)format, k, n);
+        }
+
+        internal static void Validate(BlockQuantFormat format, Tensor<int> weight, int k, int n) {
+            if (format < BlockQuantFormat.Q8_0 || format > BlockQuantFormat.Q5_K) {
+                throw new NotSupportedException($"Unknown block format {(int)format}.");
+            }
+            if (!Fits(format, k) || weight == null || weight.shape.length * 4L != PackedByteCount(format, k, n)) {
+                throw new ArgumentException($"The weight {weight?.shape} is not a packed {format} weight of {n} x {k} values.");
+            }
+        }
+
+        [BurstCompile]
+        private struct PackJob : IJobParallelFor {
+            public BlockQuantFormat Format;
+            [NativeDisableUnsafePtrRestriction] public byte* Src;
+            [NativeDisableUnsafePtrRestriction] public byte* Dst;
+            public int K, N;
+
+            public void Execute(int row) {
+                int blocks = K / BlockSize(Format);
+                switch (Format) {
+                    case BlockQuantFormat.Q8_0: {
+                        byte* q = Dst + (long)row * K;
+                        ushort* scales = (ushort*)(Dst + (long)N * K) + (long)row * blocks;
+                        for (int b = 0; b < blocks; b++) {
+                            byte* block = Src + ((long)row * blocks + b) * 34;
+                            scales[b] = *(ushort*)block;
+                            UnsafeUtility.MemCpy(q + b * 32, block + 2, 32);
+                        }
+                        if (row == N - 1) {
+                            // The padding to a whole int.
+                            long end = (long)N * K + (long)N * blocks * 2;
+                            for (long i = end; i < PackedByteCount(Format, K, N); i++) {
+                                Dst[i] = 0;
+                            }
+                        }
+                        break;
+                    }
+                    case BlockQuantFormat.Q4_K:
+                    case BlockQuantFormat.Q5_K: {
+                        int bytes = GgmlBlockBytes(Format);
+                        UnsafeUtility.MemCpy(Dst + (long)row * blocks * bytes, Src + (long)row * blocks * bytes, (long)blocks * bytes);
+                        break;
+                    }
+                    case BlockQuantFormat.Q6_K:
+                        for (int b = 0; b < blocks; b++) {
+                            long i = (long)row * blocks + b;
+                            UnsafeUtility.MemCpy(Dst + i * 212, Src + i * 210, 210);
+                            Dst[i * 212 + 210] = 0;
+                            Dst[i * 212 + 211] = 0;
+                        }
+                        break;
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,501 @@
+#pragma kernel MatMulQ8_0
+#pragma kernel MatMulQ4_K
+#pragma kernel MatMulQ6_K
+#pragma kernel MatMulQ5_K
+#pragma kernel VecMatQ8_0
+#pragma kernel VecMatQ4_K
+#pragma kernel VecMatQ6_K
+#pragma kernel VecMatQ5_K
+#pragma kernel GatherQ8_0
+#pragma kernel GatherQ4_K
+#pragma kernel GatherQ6_K
+#pragma kernel GatherQ5_K
+
+// O[m, n] = sum_k X[m, k] W[n, k], with W in the packed blocks of BlockQuant.cs. Each group computes ROWS rows n, with
+// LANES threads per row. The threads of a row take its units in turn: a unit is one 32-bit word of quantized values,
+// so neighbouring threads read neighbouring words. The VecMat kernels are for one row of X (M = 1), which they keep
+// in groupshared memory. The Gather kernels write rows of W as float32.
+//
+// Packed layouts, in 32-bit words:
+//   Q8_0: the int8 values of all rows (N * K / 4 words), then the float16 scales of all blocks (two per word).
+//   Q4_K: 36 words per block of 256: d and dmin, 3 words of 6-bit scales and mins, 32 words of 4-bit values.
+//   Q6_K: 53 words per block of 256: 32 words of low 4 bits, 16 words of high 2 bits, 4 words of int8 scales, d.
+//   Q5_K: 44 words per block of 256: as Q4_K, with 8 words of fifth bits before the 32 words of 4-bit values.
+
+#define LANES 32
+#define ROWS 4
+#define THREADS (LANES * ROWS)
+#define MAX_K 4096
+#define MT 4
+#define GATHER_THREADS 64
+
+StructuredBuffer<float> Xptr;
+StructuredBuffer<uint> Wptr;
+StructuredBuffer<int> Iptr;
+RWStructuredBuffer<float> Optr;
+uint M, K, N, GroupsX, Count;
+
+groupshared float xs[MAX_K];
+groupshared float partial[THREADS * MT];
+
+// f16tof32 may flush subnormal halves to zero, and K-quant scales are often subnormal.
+float Half(uint h)
+{
+    h &= 0xFFFF;
+    bool subnormal = ((h >> 10) & 0x1F) == 0;
+    float v = subnormal ? (h & 0x3FF) * 5.9604645e-8 : f16tof32(h);
+    return (h & 0x8000) != 0 && subnormal ? -v : v;
+}
+
+int Int8(uint word, uint i) { return ((int)(word << (24 - 8 * i))) >> 24; }
+
+uint Byte(uint word, uint i) { return (word >> (8 * i)) & 0xFF; }
+
+uint Row(uint3 groupID, uint tid) { return (groupID.y * GroupsX + groupID.x) * ROWS + tid / LANES; }
+
+float SumLanes(uint tid, uint lane, float value, uint slot)
+{
+    partial[slot * THREADS + tid] = value;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (uint s = LANES / 2; s > 0; s >>= 1)
+    {
+        if (lane < s) partial[slot * THREADS + tid] += partial[slot * THREADS + tid + s];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    return partial[slot * THREADS + tid - lane];
+}
+
+void LoadX(uint tid)
+{
+    for (uint i = tid; i < K; i += THREADS) xs[i] = Xptr[i];
+    GroupMemoryBarrierWithGroupSync();
+}
+
+// ---- Q8_0 ----
+
+float Q8Scale(uint row, uint block)
+{
+    uint index = row * (K / 32) + block;
+    uint word = Wptr[N * K / 4 + index / 2];
+    return Half((index & 1) ? word >> 16 : word);
+}
+
+// ---- Q4_K ----
+
+// Byte i of a word, with constant shifts only: FXC (Direct3D 11) miscompiles the variable shifts of the Q4_K scales.
+uint ByteAt(uint word, uint i)
+{
+    uint4 bytes = uint4(word & 0xFF, (word >> 8) & 0xFF, (word >> 16) & 0xFF, word >> 24);
+    return bytes[i & 3];
+}
+
+// The 6-bit scale (x) and min (y) of sub-block j of the super-block at word base.
+uint2 ScaleMin(uint base, uint j)
+{
+    uint a = ByteAt(Wptr[base + 1], j), b = ByteAt(Wptr[base + 2], j), c = ByteAt(Wptr[base + 3], j);
+    return j < 4 ? uint2(a & 63, b & 63) : uint2((c & 0xF) | ((a >> 6) << 4), (c >> 4) | ((b >> 6) << 4));
+}
+
+// The values of unit u of row n, against two groups of 4 values of x (at k0 and k1 = k0 + 32), weighted. Word w of
+// a super-block holds values (w % 8) * 4 .. + 3 of sub-blocks 2p (low nibbles) and 2p + 1 (high nibbles), p = w / 8.
+struct Q4Unit
+{
+    uint word, k0;
+    float d0, d1, m0, m1;
+};
+
+Q4Unit LoadQ4(uint n, uint u)
+{
+    uint superBlocks = K / 256;
+    uint sb = u / 32, w = u % 32, p = w / 8;
+    uint base = (n * superBlocks + sb) * 36;
+    uint head = Wptr[base];
+    float d = Half(head), dmin = Half(head >> 16);
+    uint2 sm0 = ScaleMin(base, 2 * p), sm1 = ScaleMin(base, 2 * p + 1);
+    Q4Unit unit;
+    unit.word = Wptr[base + 4 + w];
+    unit.k0 = sb * 256 + 2 * p * 32 + (w % 8) * 4;
+    unit.d0 = d * sm0.x;
+    unit.d1 = d * sm1.x;
+    unit.m0 = dmin * sm0.y;
+    unit.m1 = dmin * sm1.y;
+    return unit;
+}
+
+// ---- Q5_K ----
+
+// As Q4_K, and the fifth bit of value l of the pair of sub-blocks p is bit 2p (low nibble) or 2p + 1 (high
+// nibble) of byte l of the 32 fifth-bit bytes.
+struct Q5Unit
+{
+    Q4Unit q4;
+    uint qh, p;
+};
+
+Q5Unit LoadQ5(uint n, uint u)
+{
+    uint superBlocks = K / 256;
+    uint sb = u / 32, w = u % 32, p = w / 8;
+    uint base = (n * superBlocks + sb) * 44;
+    uint head = Wptr[base];
+    float d = Half(head), dmin = Half(head >> 16);
+    uint2 sm0 = ScaleMin(base, 2 * p), sm1 = ScaleMin(base, 2 * p + 1);
+    Q5Unit unit;
+    unit.q4.word = Wptr[base + 12 + w];
+    unit.q4.k0 = sb * 256 + 2 * p * 32 + (w % 8) * 4;
+    unit.q4.d0 = d * sm0.x;
+    unit.q4.d1 = d * sm1.x;
+    unit.q4.m0 = dmin * sm0.y;
+    unit.q4.m1 = dmin * sm1.y;
+    unit.qh = Wptr[base + 4 + w % 8];
+    unit.p = p;
+    return unit;
+}
+
+// The low-nibble value (i = 0..3) at k0 + i and the high one at k0 + 32 + i, 0 to 31. The shifts are constant per
+// unrolled i, and the bit of the pair is selected with a mask, so FXC sees no variable shift of a byte.
+uint Q5Lo(Q5Unit unit, uint i) { return ((unit.q4.word >> (8 * i)) & 0xF) | ((ByteAt(unit.qh, i) & (1u << (2 * unit.p))) != 0 ? 16 : 0); }
+uint Q5Hi(Q5Unit unit, uint i) { return ((unit.q4.word >> (8 * i + 4)) & 0xF) | ((ByteAt(unit.qh, i) & (2u << (2 * unit.p))) != 0 ? 16 : 0); }
+
+// ---- Q6_K ----
+
+// Word w of a super-block's low bits: half h = w / 16, bytes b = (w % 16) * 4 .. + 3 of that half. Bytes below 32
+// hold values l and l + 64 of the half (l = b), the others values l + 32 and l + 96 (l = b - 32). The high bits of
+// value l are in byte l of the half's 32 high-bit bytes, at bit 0, 2, 4 or 6 for the four values.
+struct Q6Unit
+{
+    uint ql, qh, kLo, shiftLo;
+    float dLo, dHi;
+};
+
+Q6Unit LoadQ6(uint n, uint u)
+{
+    uint superBlocks = K / 256;
+    uint sb = u / 32, w = u % 32, h = w / 16, b = (w % 16) * 4;
+    bool upper = b >= 32;
+    uint l = upper ? b - 32 : b;
+    uint base = (n * superBlocks + sb) * 53;
+    float d = Half(Wptr[base + 52]);
+    uint scLo = h * 8 + l / 16 + (upper ? 2 : 0), scHi = scLo + 4;
+    Q6Unit unit;
+    unit.ql = Wptr[base + w];
+    unit.qh = Wptr[base + 32 + h * 8 + l / 4];
+    unit.kLo = sb * 256 + h * 128 + l + (upper ? 32 : 0);
+    unit.shiftLo = upper ? 2 : 0;
+    unit.dLo = d * Int8(Wptr[base + 48 + scLo / 4], scLo % 4);
+    unit.dHi = d * Int8(Wptr[base + 48 + scHi / 4], scHi % 4);
+    return unit;
+}
+
+// The low-bits value (i = 0..3) at kLo + i and the high one at kLo + 64 + i.
+int Q6Lo(Q6Unit unit, uint i) { return (int)((Byte(unit.ql, i) & 0xF) | (((Byte(unit.qh, i) >> unit.shiftLo) & 3) << 4)) - 32; }
+int Q6Hi(Q6Unit unit, uint i) { return (int)((Byte(unit.ql, i) >> 4) | (((Byte(unit.qh, i) >> (unit.shiftLo + 4)) & 3) << 4)) - 32; }
+
+// ---- One row of X ----
+
+[numthreads(THREADS, 1, 1)]
+void VecMatQ8_0(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
+{
+    uint lane = tid % LANES, n = Row(groupID, tid);
+    LoadX(tid);
+    float acc = 0;
+    if (n < N)
+    {
+        uint words = K / 4;
+        for (uint u = lane; u < words; u += LANES)
+        {
+            uint word = Wptr[n * words + u];
+            uint k = u * 4;
+            float dot = Int8(word, 0) * xs[k] + Int8(word, 1) * xs[k + 1] + Int8(word, 2) * xs[k + 2] + Int8(word, 3) * xs[k + 3];
+            acc += Q8Scale(n, u / 8) * dot;
+        }
+    }
+    float total = SumLanes(tid, lane, acc, 0);
+    if (lane == 0 && n < N) Optr[n] = total;
+}
+
+[numthreads(THREADS, 1, 1)]
+void VecMatQ4_K(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
+{
+    uint lane = tid % LANES, n = Row(groupID, tid);
+    LoadX(tid);
+    float acc = 0;
+    if (n < N)
+    {
+        for (uint u = lane; u < K / 8; u += LANES)
+        {
+            Q4Unit unit = LoadQ4(n, u);
+            float lo = 0, hi = 0, sumLo = 0, sumHi = 0;
+            [unroll] for (uint i = 0; i < 4; i++)
+            {
+                float a = xs[unit.k0 + i], b = xs[unit.k0 + 32 + i];
+                lo += ((unit.word >> (8 * i)) & 0xF) * a;
+                hi += ((unit.word >> (8 * i + 4)) & 0xF) * b;
+                sumLo += a;
+                sumHi += b;
+            }
+            acc += unit.d0 * lo + unit.d1 * hi - unit.m0 * sumLo - unit.m1 * sumHi;
+        }
+    }
+    float total = SumLanes(tid, lane, acc, 0);
+    if (lane == 0 && n < N) Optr[n] = total;
+}
+
+[numthreads(THREADS, 1, 1)]
+void VecMatQ6_K(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
+{
+    uint lane = tid % LANES, n = Row(groupID, tid);
+    LoadX(tid);
+    float acc = 0;
+    if (n < N)
+    {
+        for (uint u = lane; u < K / 8; u += LANES)
+        {
+            Q6Unit unit = LoadQ6(n, u);
+            float lo = 0, hi = 0;
+            [unroll] for (uint i = 0; i < 4; i++)
+            {
+                lo += Q6Lo(unit, i) * xs[unit.kLo + i];
+                hi += Q6Hi(unit, i) * xs[unit.kLo + 64 + i];
+            }
+            acc += unit.dLo * lo + unit.dHi * hi;
+        }
+    }
+    float total = SumLanes(tid, lane, acc, 0);
+    if (lane == 0 && n < N) Optr[n] = total;
+}
+
+[numthreads(THREADS, 1, 1)]
+void VecMatQ5_K(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
+{
+    uint lane = tid % LANES, n = Row(groupID, tid);
+    LoadX(tid);
+    float acc = 0;
+    if (n < N)
+    {
+        for (uint u = lane; u < K / 8; u += LANES)
+        {
+            Q5Unit unit = LoadQ5(n, u);
+            float lo = 0, hi = 0, sumLo = 0, sumHi = 0;
+            [unroll] for (uint i = 0; i < 4; i++)
+            {
+                float a = xs[unit.q4.k0 + i], b = xs[unit.q4.k0 + 32 + i];
+                lo += Q5Lo(unit, i) * a;
+                hi += Q5Hi(unit, i) * b;
+                sumLo += a;
+                sumHi += b;
+            }
+            acc += unit.q4.d0 * lo + unit.q4.d1 * hi - unit.q4.m0 * sumLo - unit.q4.m1 * sumHi;
+        }
+    }
+    float total = SumLanes(tid, lane, acc, 0);
+    if (lane == 0 && n < N) Optr[n] = total;
+}
+
+// ---- Several rows of X: MT rows at once, read from the buffer ----
+
+[numthreads(THREADS, 1, 1)]
+void MatMulQ8_0(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
+{
+    uint lane = tid % LANES, n = Row(groupID, tid);
+    uint words = K / 4;
+    for (uint m0 = 0; m0 < M; m0 += MT)
+    {
+        float acc[MT];
+        uint mt;
+        [unroll] for (mt = 0; mt < MT; mt++) acc[mt] = 0;
+        if (n < N)
+        {
+            for (uint u = lane; u < words; u += LANES)
+            {
+                uint word = Wptr[n * words + u];
+                float d = Q8Scale(n, u / 8);
+                float q0 = Int8(word, 0) * d, q1 = Int8(word, 1) * d, q2 = Int8(word, 2) * d, q3 = Int8(word, 3) * d;
+                [unroll] for (mt = 0; mt < MT; mt++)
+                {
+                    uint x = min(m0 + mt, M - 1) * K + u * 4;
+                    acc[mt] += q0 * Xptr[x] + q1 * Xptr[x + 1] + q2 * Xptr[x + 2] + q3 * Xptr[x + 3];
+                }
+            }
+        }
+        [unroll] for (mt = 0; mt < MT; mt++)
+        {
+            float total = SumLanes(tid, lane, acc[mt], mt);
+            if (lane == 0 && n < N && m0 + mt < M) Optr[(m0 + mt) * N + n] = total;
+        }
+    }
+}
+
+[numthreads(THREADS, 1, 1)]
+void MatMulQ4_K(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
+{
+    uint lane = tid % LANES, n = Row(groupID, tid);
+    for (uint m0 = 0; m0 < M; m0 += MT)
+    {
+        float acc[MT];
+        uint mt;
+        [unroll] for (mt = 0; mt < MT; mt++) acc[mt] = 0;
+        if (n < N)
+        {
+            for (uint u = lane; u < K / 8; u += LANES)
+            {
+                Q4Unit unit = LoadQ4(n, u);
+                [unroll] for (uint i = 0; i < 4; i++)
+                {
+                    float wlo = ((unit.word >> (8 * i)) & 0xF) * unit.d0 - unit.m0;
+                    float whi = ((unit.word >> (8 * i + 4)) & 0xF) * unit.d1 - unit.m1;
+                    [unroll] for (mt = 0; mt < MT; mt++)
+                    {
+                        uint row = min(m0 + mt, M - 1) * K;
+                        acc[mt] += wlo * Xptr[row + unit.k0 + i] + whi * Xptr[row + unit.k0 + 32 + i];
+                    }
+                }
+            }
+        }
+        [unroll] for (mt = 0; mt < MT; mt++)
+        {
+            float total = SumLanes(tid, lane, acc[mt], mt);
+            if (lane == 0 && n < N && m0 + mt < M) Optr[(m0 + mt) * N + n] = total;
+        }
+    }
+}
+
+[numthreads(THREADS, 1, 1)]
+void MatMulQ6_K(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
+{
+    uint lane = tid % LANES, n = Row(groupID, tid);
+    for (uint m0 = 0; m0 < M; m0 += MT)
+    {
+        float acc[MT];
+        uint mt;
+        [unroll] for (mt = 0; mt < MT; mt++) acc[mt] = 0;
+        if (n < N)
+        {
+            for (uint u = lane; u < K / 8; u += LANES)
+            {
+                Q6Unit unit = LoadQ6(n, u);
+                [unroll] for (uint i = 0; i < 4; i++)
+                {
+                    float wlo = Q6Lo(unit, i) * unit.dLo;
+                    float whi = Q6Hi(unit, i) * unit.dHi;
+                    [unroll] for (mt = 0; mt < MT; mt++)
+                    {
+                        uint row = min(m0 + mt, M - 1) * K;
+                        acc[mt] += wlo * Xptr[row + unit.kLo + i] + whi * Xptr[row + unit.kLo + 64 + i];
+                    }
+                }
+            }
+        }
+        [unroll] for (mt = 0; mt < MT; mt++)
+        {
+            float total = SumLanes(tid, lane, acc[mt], mt);
+            if (lane == 0 && n < N && m0 + mt < M) Optr[(m0 + mt) * N + n] = total;
+        }
+    }
+}
+
+[numthreads(THREADS, 1, 1)]
+void MatMulQ5_K(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
+{
+    uint lane = tid % LANES, n = Row(groupID, tid);
+    for (uint m0 = 0; m0 < M; m0 += MT)
+    {
+        float acc[MT];
+        uint mt;
+        [unroll] for (mt = 0; mt < MT; mt++) acc[mt] = 0;
+        if (n < N)
+        {
+            for (uint u = lane; u < K / 8; u += LANES)
+            {
+                Q5Unit unit = LoadQ5(n, u);
+                [unroll] for (uint i = 0; i < 4; i++)
+                {
+                    float wlo = Q5Lo(unit, i) * unit.q4.d0 - unit.q4.m0;
+                    float whi = Q5Hi(unit, i) * unit.q4.d1 - unit.q4.m1;
+                    [unroll] for (mt = 0; mt < MT; mt++)
+                    {
+                        uint row = min(m0 + mt, M - 1) * K;
+                        acc[mt] += wlo * Xptr[row + unit.q4.k0 + i] + whi * Xptr[row + unit.q4.k0 + 32 + i];
+                    }
+                }
+            }
+        }
+        [unroll] for (mt = 0; mt < MT; mt++)
+        {
+            float total = SumLanes(tid, lane, acc[mt], mt);
+            if (lane == 0 && n < N && m0 + mt < M) Optr[(m0 + mt) * N + n] = total;
+        }
+    }
+}
+
+// ---- Rows of W: one thread per output value ----
+
+bool GatherIndex(uint3 groupID, uint tid, out uint row, out uint c, out uint o)
+{
+    o = (groupID.y * GroupsX + groupID.x) * GATHER_THREADS + tid;
+    uint i = o / K;
+    c = o % K;
+    if (i >= Count) { row = 0; return false; }
+    int index = Iptr[i];
+    if (index < 0) index += (int)N;
+    row = (uint)clamp(index, 0, (int)N - 1);
+    return true;
+}
+
+[numthreads(GATHER_THREADS, 1, 1)]
+void GatherQ8_0(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
+{
+    uint row, c, o;
+    if (!GatherIndex(groupID, tid, row, c, o)) return;
+    uint index = row * K + c;
+    Optr[o] = Int8(Wptr[index / 4], index % 4) * Q8Scale(row, c / 32);
+}
+
+[numthreads(GATHER_THREADS, 1, 1)]
+void GatherQ4_K(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
+{
+    uint row, c, o;
+    if (!GatherIndex(groupID, tid, row, c, o)) return;
+    uint base = (row * (K / 256) + c / 256) * 36;
+    uint j = (c % 256) / 32, l = c % 32, p = j / 2;
+    uint byteIndex = p * 32 + l;
+    uint q = Byte(Wptr[base + 4 + byteIndex / 4], byteIndex % 4);
+    q = (j & 1) ? q >> 4 : q & 0xF;
+    uint head = Wptr[base];
+    uint2 sm = ScaleMin(base, j);
+    Optr[o] = Half(head) * sm.x * q - Half(head >> 16) * sm.y;
+}
+
+[numthreads(GATHER_THREADS, 1, 1)]
+void GatherQ6_K(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
+{
+    uint row, c, o;
+    if (!GatherIndex(groupID, tid, row, c, o)) return;
+    uint base = (row * (K / 256) + c / 256) * 53;
+    uint h = (c % 256) / 128, r = c % 128, quarter = r / 32, l = r % 32;
+    // Quarters 0 and 2 use the low and high nibble of byte l of the half, quarters 1 and 3 those of byte l + 32.
+    uint qlIndex = h * 64 + l + ((quarter & 1) ? 32 : 0);
+    uint ql = Byte(Wptr[base + qlIndex / 4], qlIndex % 4);
+    ql = quarter >= 2 ? ql >> 4 : ql & 0xF;
+    uint qhIndex = h * 32 + l;
+    uint qh = (Byte(Wptr[base + 32 + qhIndex / 4], qhIndex % 4) >> (2 * quarter)) & 3;
+    uint scIndex = h * 8 + l / 16 + 2 * quarter;
+    float d = Half(Wptr[base + 52]) * Int8(Wptr[base + 48 + scIndex / 4], scIndex % 4);
+    Optr[o] = d * ((int)(ql | (qh << 4)) - 32);
+}
+
+[numthreads(GATHER_THREADS, 1, 1)]
+void GatherQ5_K(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
+{
+    uint row, c, o;
+    if (!GatherIndex(groupID, tid, row, c, o)) return;
+    uint base = (row * (K / 256) + c / 256) * 44;
+    uint j = (c % 256) / 32, l = c % 32, p = j / 2;
+    uint byteIndex = p * 32 + l;
+    uint q = ByteAt(Wptr[base + 12 + byteIndex / 4], byteIndex);
+    q = (j & 1) ? q >> 4 : q & 0xF;
+    q |= (ByteAt(Wptr[base + 4 + l / 4], l) & (1u << j)) != 0 ? 16 : 0;
+    uint head = Wptr[base];
+    uint2 sm = ScaleMin(base, j);
+    Optr[o] = Half(head) * sm.x * q - Half(head >> 16) * sm.y;
+}

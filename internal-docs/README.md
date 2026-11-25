@@ -15,6 +15,7 @@ Short pages, one per idea. Each one says what the feature does, which well-known
 | [ScheduleInParts](schedule-in-parts.md) | One run of a worker spread over frames, with one command buffer execute per part. | Time-sliced jobs with a frame budget |
 | [Readbacks](readbacks.md) | Small CPU values that a GPU layer reads get a CPU copy, so the CPU never downloads them. | Sizes kept on the host in PyTorch |
 | [GatedDeltaRule](gated-delta-rule.md) | The linear attention of Gated DeltaNet in one layer, for any number of tokens, that a `.sentis` file can hold. | flash-linear-attention `fused_recurrent_gated_delta_rule` |
+| [BlockQuant](block-quant.md) | Linear and embedding weights stay in Q8_0, Q4_K, Q5_K or Q6_K blocks on the device. | llama.cpp `mul_mat` and `get_rows` on quantized tensors |
 
 For the KV cache and chunked prefill of language models, see `internal-docs/` in tools.doji.transformers.
 
