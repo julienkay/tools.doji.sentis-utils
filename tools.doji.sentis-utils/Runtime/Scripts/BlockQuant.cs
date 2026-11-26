@@ -112,10 +112,13 @@ namespace Unity.InferenceEngine.Layers {
     internal static unsafe class BlockQuantKernels {
 
         // Rows of the weight per thread group, and the largest k that the M = 1 kernels keep in groupshared memory.
-        private const int RowsPerGroup = 4, MaxSharedK = 4096, GatherThreads = 64;
+        private const int RowsPerGroup = 4, MaxSharedK = 4096, GatherThreads = 64, Tile = 64;
+
+        /// <summary>The fewest rows of input for which the tiled kernels run instead of the MatMul kernels.</summary>
+        internal static int TiledMinRows = 8;
 
         private static ComputeShader s_Shader;
-        private static readonly ComputeFunction[] s_MatMul = new ComputeFunction[5], s_VecMat = new ComputeFunction[5], s_Gather = new ComputeFunction[5];
+        private static readonly ComputeFunction[] s_MatMul = new ComputeFunction[5], s_VecMat = new ComputeFunction[5], s_Gather = new ComputeFunction[5], s_Tiled = new ComputeFunction[5];
         private static readonly int XID = Shader.PropertyToID("Xptr"), WID = Shader.PropertyToID("Wptr"), OID = Shader.PropertyToID("Optr"),
             IID = Shader.PropertyToID("Iptr"), MID = Shader.PropertyToID("M"), KID = Shader.PropertyToID("K"), NID = Shader.PropertyToID("N"),
             GroupsXID = Shader.PropertyToID("GroupsX"), CountID = Shader.PropertyToID("Count");
@@ -131,6 +134,18 @@ namespace Unity.InferenceEngine.Layers {
         }
 
         public static void MatMul(GPUComputeBackend gpu, BlockQuantFormat format, Tensor<float> input, Tensor<int> weight, Tensor<float> output, int m, int k, int n) {
+            if (m >= TiledMinRows) {
+                var tiled = Function(s_Tiled, "Tiled", format);
+                var tcb = gpu.GetCommandBuffer();
+                tcb.SetComputeIntParam(tiled.shader, MID, m);
+                tcb.SetComputeIntParam(tiled.shader, KID, k);
+                tcb.SetComputeIntParam(tiled.shader, NID, n);
+                tcb.SetTensorAsBuffer(tiled, XID, Pin(input));
+                tcb.SetTensorAsBuffer(tiled, WID, Pin(weight));
+                tcb.SetTensorAsBuffer(tiled, OID, Pin(output));
+                tcb.DispatchCompute(tiled.shader, tiled.kernelIndex, (n + Tile - 1) / Tile, (m + Tile - 1) / Tile, 1);
+                return;
+            }
             var fn = m == 1 && k <= MaxSharedK ? Function(s_VecMat, "VecMat", format) : Function(s_MatMul, "MatMul", format);
             var (groupsX, groupsY) = Groups((n + RowsPerGroup - 1) / RowsPerGroup);
             var cb = gpu.GetCommandBuffer();

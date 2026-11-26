@@ -175,7 +175,7 @@ namespace Doji.AI.Editor.Tests {
         // 4352 values: more than the 4096 that the one-row GPU kernels keep in groupshared memory.
         [Test]
         public void MatMul_GivesTheProductWithTheDequantizedWeight([ValueSource(nameof(Backends))] BackendType backend,
-            [ValueSource(nameof(Formats))] BlockQuantFormat format, [Values(1, 5)] int m, [Values(512, 4352)] int k) {
+            [ValueSource(nameof(Formats))] BlockQuantFormat format, [Values(1, 5, 70)] int m, [Values(512, 4352)] int k) {
             byte[] blocks = Blocks(format, k, N, 1);
             float[] w = Dequantize(format, blocks, k * N);
             float[] x = Values(m * k, 2);

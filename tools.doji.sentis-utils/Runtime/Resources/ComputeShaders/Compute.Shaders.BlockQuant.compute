@@ -13,11 +13,18 @@
 #pragma kernel MatMulF16
 #pragma kernel VecMatF16
 #pragma kernel GatherF16
+#pragma kernel TiledQ8_0
+#pragma kernel TiledQ4_K
+#pragma kernel TiledQ6_K
+#pragma kernel TiledQ5_K
+#pragma kernel TiledF16
 
 // O[m, n] = sum_k X[m, k] W[n, k], with W in the packed blocks of BlockQuant.cs. Each group computes ROWS rows n, with
 // LANES threads per row. The threads of a row take its units in turn: a unit is one 32-bit word of quantized values,
 // so neighbouring threads read neighbouring words. The VecMat kernels are for one row of X (M = 1), which they keep
-// in groupshared memory. The Gather kernels write rows of W as float32.
+// in groupshared memory. The Gather kernels write rows of W as float32. The Tiled kernels are for many rows of X (a
+// prompt): each group computes a tile of TILE x TILE outputs from chunks of TILE_K values of X and of W in
+// groupshared memory, so each value of W is dequantized once per tile of TILE rows of X.
 //
 // Packed layouts, in 32-bit words:
 //   Q8_0: the int8 values of all rows (N * K / 4 words), then the float16 scales of all blocks (two per word).
@@ -446,20 +453,15 @@ bool GatherIndex(uint3 groupID, uint tid, out uint row, out uint c, out uint o)
     return true;
 }
 
-[numthreads(GATHER_THREADS, 1, 1)]
-void GatherQ8_0(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
+// Value c of row `row` of W.
+float ValueQ8_0(uint row, uint c)
 {
-    uint row, c, o;
-    if (!GatherIndex(groupID, tid, row, c, o)) return;
     uint index = row * K + c;
-    Optr[o] = Int8(Wptr[index / 4], index % 4) * Q8Scale(row, c / 32);
+    return Int8(Wptr[index / 4], index % 4) * Q8Scale(row, c / 32);
 }
 
-[numthreads(GATHER_THREADS, 1, 1)]
-void GatherQ4_K(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
+float ValueQ4_K(uint row, uint c)
 {
-    uint row, c, o;
-    if (!GatherIndex(groupID, tid, row, c, o)) return;
     uint base = (row * (K / 256) + c / 256) * 36;
     uint j = (c % 256) / 32, l = c % 32, p = j / 2;
     uint byteIndex = p * 32 + l;
@@ -467,14 +469,11 @@ void GatherQ4_K(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
     q = (j & 1) ? q >> 4 : q & 0xF;
     uint head = Wptr[base];
     uint2 sm = ScaleMin(base, j);
-    Optr[o] = Half(head) * sm.x * q - Half(head >> 16) * sm.y;
+    return Half(head) * sm.x * q - Half(head >> 16) * sm.y;
 }
 
-[numthreads(GATHER_THREADS, 1, 1)]
-void GatherQ6_K(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
+float ValueQ6_K(uint row, uint c)
 {
-    uint row, c, o;
-    if (!GatherIndex(groupID, tid, row, c, o)) return;
     uint base = (row * (K / 256) + c / 256) * 53;
     uint h = (c % 256) / 128, r = c % 128, quarter = r / 32, l = r % 32;
     // Quarters 0 and 2 use the low and high nibble of byte l of the half, quarters 1 and 3 those of byte l + 32.
@@ -485,14 +484,11 @@ void GatherQ6_K(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
     uint qh = (Byte(Wptr[base + 32 + qhIndex / 4], qhIndex % 4) >> (2 * quarter)) & 3;
     uint scIndex = h * 8 + l / 16 + 2 * quarter;
     float d = Half(Wptr[base + 52]) * Int8(Wptr[base + 48 + scIndex / 4], scIndex % 4);
-    Optr[o] = d * ((int)(ql | (qh << 4)) - 32);
+    return d * ((int)(ql | (qh << 4)) - 32);
 }
 
-[numthreads(GATHER_THREADS, 1, 1)]
-void GatherQ5_K(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
+float ValueQ5_K(uint row, uint c)
 {
-    uint row, c, o;
-    if (!GatherIndex(groupID, tid, row, c, o)) return;
     uint base = (row * (K / 256) + c / 256) * 44;
     uint j = (c % 256) / 32, l = c % 32, p = j / 2;
     uint byteIndex = p * 32 + l;
@@ -501,8 +497,85 @@ void GatherQ5_K(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
     q |= (ByteAt(Wptr[base + 4 + l / 4], l) & (1u << j)) != 0 ? 16 : 0;
     uint head = Wptr[base];
     uint2 sm = ScaleMin(base, j);
-    Optr[o] = Half(head) * sm.x * q - Half(head >> 16) * sm.y;
+    return Half(head) * sm.x * q - Half(head >> 16) * sm.y;
 }
+
+float ValueF16(uint row, uint c)
+{
+    uint index = row * K + c;
+    uint word = Wptr[index / 2];
+    return Half((index & 1) ? word >> 16 : word);
+}
+
+#define GATHER(FORMAT) \
+[numthreads(GATHER_THREADS, 1, 1)] \
+void Gather##FORMAT(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex) \
+{ \
+    uint row, c, o; \
+    if (GatherIndex(groupID, tid, row, c, o)) Optr[o] = Value##FORMAT(row, c); \
+}
+
+GATHER(Q8_0)
+GATHER(Q4_K)
+GATHER(Q6_K)
+GATHER(Q5_K)
+GATHER(F16)
+
+// ---- Many rows of X: tiles of TILE x TILE outputs ----
+
+#define TILE 64
+#define TILE_K 16
+#define TILE_SIDE 16
+#define TILE_PER_THREAD (TILE / TILE_SIDE)
+
+groupshared float tileX[TILE_K * TILE];
+groupshared float tileW[TILE_K * TILE];
+
+// Group (x, y) computes outputs n0 .. n0 + TILE - 1 of rows m0 .. m0 + TILE - 1 of X. Thread (tx, ty) computes
+// TILE_PER_THREAD x TILE_PER_THREAD outputs, TILE_SIDE apart, so neighbouring threads read neighbouring values.
+#define TILED(FORMAT) \
+[numthreads(TILE_SIDE, TILE_SIDE, 1)] \
+void Tiled##FORMAT(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID, uint tid : SV_GroupIndex) \
+{ \
+    uint n0 = groupID.x * TILE, m0 = groupID.y * TILE; \
+    float acc[TILE_PER_THREAD][TILE_PER_THREAD]; \
+    uint i, j; \
+    [unroll] for (i = 0; i < TILE_PER_THREAD; i++) [unroll] for (j = 0; j < TILE_PER_THREAD; j++) acc[i][j] = 0; \
+    for (uint k0 = 0; k0 < K; k0 += TILE_K) \
+    { \
+        for (uint e = tid; e < TILE * TILE_K; e += TILE_SIDE * TILE_SIDE) \
+        { \
+            uint r = e / TILE_K, kk = e % TILE_K, k = k0 + kk; \
+            uint m = m0 + r, n = n0 + r; \
+            tileX[kk * TILE + r] = m < M && k < K ? Xptr[m * K + k] : 0; \
+            tileW[kk * TILE + r] = n < N && k < K ? Value##FORMAT(n, k) : 0; \
+        } \
+        GroupMemoryBarrierWithGroupSync(); \
+        [unroll] for (uint kk2 = 0; kk2 < TILE_K; kk2++) \
+        { \
+            float a[TILE_PER_THREAD], b[TILE_PER_THREAD]; \
+            [unroll] for (i = 0; i < TILE_PER_THREAD; i++) a[i] = tileX[kk2 * TILE + threadID.y + TILE_SIDE * i]; \
+            [unroll] for (j = 0; j < TILE_PER_THREAD; j++) b[j] = tileW[kk2 * TILE + threadID.x + TILE_SIDE * j]; \
+            [unroll] for (i = 0; i < TILE_PER_THREAD; i++) [unroll] for (j = 0; j < TILE_PER_THREAD; j++) acc[i][j] += a[i] * b[j]; \
+        } \
+        GroupMemoryBarrierWithGroupSync(); \
+    } \
+    [unroll] for (i = 0; i < TILE_PER_THREAD; i++) \
+    { \
+        uint m = m0 + threadID.y + TILE_SIDE * i; \
+        [unroll] for (j = 0; j < TILE_PER_THREAD; j++) \
+        { \
+            uint n = n0 + threadID.x + TILE_SIDE * j; \
+            if (m < M && n < N) Optr[m * N + n] = acc[i][j]; \
+        } \
+    } \
+}
+
+TILED(Q8_0)
+TILED(Q4_K)
+TILED(Q6_K)
+TILED(Q5_K)
+TILED(F16)
 
 // ---- F16 ----
 
@@ -554,14 +627,4 @@ void MatMulF16(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
             if (lane == 0 && n < N && m0 + mt < M) Optr[(m0 + mt) * N + n] = total;
         }
     }
-}
-
-[numthreads(GATHER_THREADS, 1, 1)]
-void GatherF16(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
-{
-    uint row, c, o;
-    if (!GatherIndex(groupID, tid, row, c, o)) return;
-    uint index = row * K + c;
-    uint word = Wptr[index / 2];
-    Optr[o] = Half((index & 1) ? word >> 16 : word);
 }
