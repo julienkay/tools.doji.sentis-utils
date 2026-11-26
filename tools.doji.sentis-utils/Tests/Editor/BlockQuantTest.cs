@@ -14,7 +14,11 @@ namespace Doji.AI.Editor.Tests {
     public class BlockQuantTest {
 
         private static readonly BackendType[] Backends = { BackendType.CPU, BackendType.GPUCompute };
-        private static readonly BlockQuantFormat[] Formats = { BlockQuantFormat.Q8_0, BlockQuantFormat.Q4_K, BlockQuantFormat.Q6_K, BlockQuantFormat.Q5_K, BlockQuantFormat.F16 };
+        private static readonly BlockQuantFormat[] Formats = {
+            BlockQuantFormat.Q8_0, BlockQuantFormat.Q4_K, BlockQuantFormat.Q6_K, BlockQuantFormat.Q5_K, BlockQuantFormat.F16,
+            BlockQuantFormat.Q4_0, BlockQuantFormat.Q4_1, BlockQuantFormat.Q5_0, BlockQuantFormat.Q5_1, BlockQuantFormat.Q2_K,
+            BlockQuantFormat.Q3_K,
+        };
 
         // 37 rows: not a multiple of the 4 rows of a GPU thread group.
         private const int N = 37;
@@ -51,6 +55,22 @@ namespace Doji.AI.Editor.Tests {
                     case BlockQuantFormat.Q6_K:
                         SetHalf(bytes, o + 208, scale * (random.Next(2) == 0 ? 1 : -1));
                         break;
+                    case BlockQuantFormat.Q4_0:
+                    case BlockQuantFormat.Q5_0:
+                        SetHalf(bytes, o, scale);
+                        break;
+                    case BlockQuantFormat.Q4_1:
+                    case BlockQuantFormat.Q5_1:
+                        SetHalf(bytes, o, scale);
+                        SetHalf(bytes, o + 2, -scale * 8);
+                        break;
+                    case BlockQuantFormat.Q2_K:
+                        SetHalf(bytes, o + 80, scale);
+                        SetHalf(bytes, o + 82, scale * 0.5f);
+                        break;
+                    case BlockQuantFormat.Q3_K:
+                        SetHalf(bytes, o + 108, scale);
+                        break;
                 }
             }
             return bytes;
@@ -64,7 +84,7 @@ namespace Doji.AI.Editor.Tests {
 
         private static float Half(byte[] bytes, int offset) => Mathf.HalfToFloat((ushort)(bytes[offset] | (bytes[offset + 1] << 8)));
 
-        /// <summary>The values of a ggml tensor, as dequantize_row_q8_0, _q4_K and _q6_K write them.</summary>
+        /// <summary>The values of a ggml tensor, as the dequantize_row_* functions of ggml-quants.c write them.</summary>
         private static float[] Dequantize(BlockQuantFormat format, byte[] q, int count) {
             var y = new float[count];
             switch (format) {
@@ -146,6 +166,83 @@ namespace Doji.AI.Editor.Tests {
                             ql += 64;
                             qh += 32;
                             sc += 8;
+                        }
+                    }
+                    break;
+                case BlockQuantFormat.Q4_0:
+                case BlockQuantFormat.Q4_1:
+                case BlockQuantFormat.Q5_0:
+                case BlockQuantFormat.Q5_1: {
+                    // dequantize_row_q4_0, _q4_1, _q5_0 and _q5_1.
+                    bool hasMin = format == BlockQuantFormat.Q4_1 || format == BlockQuantFormat.Q5_1;
+                    bool hasHigh = format == BlockQuantFormat.Q5_0 || format == BlockQuantFormat.Q5_1;
+                    int bytes = BlockQuant.GgmlBlockBytes(format);
+                    for (int b = 0; b < count / 32; b++) {
+                        int o = b * bytes;
+                        float d = Half(q, o);
+                        float m = hasMin ? Half(q, o + 2) : 0;
+                        int qhAt = o + (hasMin ? 4 : 2);
+                        uint qh = hasHigh ? BitConverter.ToUInt32(q, qhAt) : 0;
+                        int qs = qhAt + (hasHigh ? 4 : 0);
+                        int offset = hasMin ? 0 : hasHigh ? 16 : 8;
+                        for (int j = 0; j < 16; j++) {
+                            int x0 = (q[qs + j] & 0xF) | (int)(((qh >> j) << 4) & 0x10);
+                            int x1 = (q[qs + j] >> 4) | (int)((qh >> (j + 12)) & 0x10);
+                            y[b * 32 + j] = (x0 - offset) * d + m;
+                            y[b * 32 + j + 16] = (x1 - offset) * d + m;
+                        }
+                    }
+                    break;
+                }
+                case BlockQuantFormat.Q2_K:
+                    // dequantize_row_q2_K: scales[16], qs[64], d, dmin.
+                    for (int b = 0; b < count / 256; b++) {
+                        int o = b * 84, qs = o + 16, yi = b * 256, s = 0;
+                        float d = Half(q, o + 80), min = Half(q, o + 82);
+                        for (int n = 0; n < 256; n += 128) {
+                            for (int shift = 0; shift < 8; shift += 2) {
+                                int sc = q[o + s++];
+                                for (int l = 0; l < 16; l++) {
+                                    y[yi++] = d * (sc & 0xF) * ((q[qs + l] >> shift) & 3) - min * (sc >> 4);
+                                }
+                                sc = q[o + s++];
+                                for (int l = 0; l < 16; l++) {
+                                    y[yi++] = d * (sc & 0xF) * ((q[qs + l + 16] >> shift) & 3) - min * (sc >> 4);
+                                }
+                            }
+                            qs += 32;
+                        }
+                    }
+                    break;
+                case BlockQuantFormat.Q3_K:
+                    // dequantize_row_q3_K: hmask[32], qs[64], scales[12], d.
+                    for (int b = 0; b < count / 256; b++) {
+                        int o = b * 110, hm = o, qs = o + 32, yi = b * 256, s = 0, mask = 1;
+                        float d = Half(q, o + 108);
+                        var scales = new int[16];
+                        uint a0 = BitConverter.ToUInt32(q, o + 96), a1 = BitConverter.ToUInt32(q, o + 100), tmp = BitConverter.ToUInt32(q, o + 104);
+                        uint[] aux = {
+                            (a0 & 0x0f0f0f0f) | (((tmp >> 0) & 0x03030303) << 4),
+                            (a1 & 0x0f0f0f0f) | (((tmp >> 2) & 0x03030303) << 4),
+                            ((a0 >> 4) & 0x0f0f0f0f) | (((tmp >> 4) & 0x03030303) << 4),
+                            ((a1 >> 4) & 0x0f0f0f0f) | (((tmp >> 6) & 0x03030303) << 4),
+                        };
+                        for (int i = 0; i < 16; i++) {
+                            scales[i] = (sbyte)(byte)(aux[i / 4] >> (8 * (i % 4)));
+                        }
+                        for (int n = 0; n < 256; n += 128) {
+                            for (int shift = 0; shift < 8; shift += 2) {
+                                float dl = d * (scales[s++] - 32);
+                                for (int l = 0; l < 16; l++) {
+                                    y[yi++] = dl * (((q[qs + l] >> shift) & 3) - ((q[hm + l] & mask) != 0 ? 0 : 4));
+                                }
+                                dl = d * (scales[s++] - 32);
+                                for (int l = 0; l < 16; l++) {
+                                    y[yi++] = dl * (((q[qs + l + 16] >> shift) & 3) - ((q[hm + l + 16] & mask) != 0 ? 0 : 4));
+                                }
+                                mask <<= 1;
+                            }
+                            qs += 32;
                         }
                     }
                     break;
@@ -245,6 +342,12 @@ namespace Doji.AI.Editor.Tests {
             Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.F16, 6, 3), Is.EqualTo(36));
             Assert.That(BlockQuant.Fits(BlockQuantFormat.F16, 6), Is.True);
             Assert.That(BlockQuant.Fits(BlockQuantFormat.F16, 7), Is.False);
+            Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.Q4_0, 32, 1), Is.EqualTo(20));
+            Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.Q4_0, 64, 1), Is.EqualTo(36));
+            Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.Q5_0, 32, 1), Is.EqualTo(24));
+            Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.Q4_1, 64, 3), Is.EqualTo(6 * 20));
+            Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.Q2_K, 256, 3), Is.EqualTo(3 * 84));
+            Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.Q3_K, 512, 3), Is.EqualTo(6 * 112));
             Assert.Throws<ArgumentException>(() => BlockQuant.Pack(BlockQuantFormat.Q8_0, new byte[33], 32, 1));
         }
 

@@ -117,8 +117,11 @@ namespace Unity.InferenceEngine.Layers {
         /// <summary>The fewest rows of input for which the tiled kernels run instead of the MatMul kernels.</summary>
         internal static int TiledMinRows = 8;
 
+        private const int FormatCount = (int)BlockQuantFormat.Q3_K + 1;
+
         private static ComputeShader s_Shader;
-        private static readonly ComputeFunction[] s_MatMul = new ComputeFunction[5], s_VecMat = new ComputeFunction[5], s_Gather = new ComputeFunction[5], s_Tiled = new ComputeFunction[5];
+        private static readonly ComputeFunction[] s_MatMul = new ComputeFunction[FormatCount], s_VecMat = new ComputeFunction[FormatCount],
+            s_Gather = new ComputeFunction[FormatCount], s_Tiled = new ComputeFunction[FormatCount];
         private static readonly int XID = Shader.PropertyToID("Xptr"), WID = Shader.PropertyToID("Wptr"), OID = Shader.PropertyToID("Optr"),
             IID = Shader.PropertyToID("Iptr"), MID = Shader.PropertyToID("M"), KID = Shader.PropertyToID("K"), NID = Shader.PropertyToID("N"),
             GroupsXID = Shader.PropertyToID("GroupsX"), CountID = Shader.PropertyToID("Count");
@@ -255,6 +258,18 @@ namespace Doji.AI {
         /// without a format here becomes F16 when it is rounded to float16 first.
         /// </summary>
         F16 = 4,
+        /// <summary>Blocks of 32 values: a float16 scale and 32 4-bit values, offset by 8.</summary>
+        Q4_0 = 5,
+        /// <summary>Blocks of 32 values: a float16 scale, a float16 min and 32 4-bit values.</summary>
+        Q4_1 = 6,
+        /// <summary>Blocks of 32 values: a float16 scale and 32 5-bit values, offset by 16.</summary>
+        Q5_0 = 7,
+        /// <summary>Blocks of 32 values: a float16 scale, a float16 min and 32 5-bit values.</summary>
+        Q5_1 = 8,
+        /// <summary>Super-blocks of 256 values: 16 blocks of 16 2-bit values with 4-bit scales and mins.</summary>
+        Q2_K = 9,
+        /// <summary>Super-blocks of 256 values: 16 blocks of 16 3-bit values with 6-bit scales.</summary>
+        Q3_K = 10,
     }
 
     /// <summary>
@@ -266,8 +281,11 @@ namespace Doji.AI {
     /// <c>torch.nn.Linear</c>). <see cref="Pack"/> turns ggml blocks into the int tensor of the layers:
     /// <list type="bullet">
     /// <item>Q8_0: the int8 values of all rows (n * k bytes), then the float16 scales of all blocks.</item>
-    /// <item>Q4_K and Q5_K: the ggml blocks (144 and 176 bytes) as they are.</item>
-    /// <item>Q6_K: the ggml blocks (210 bytes), each followed by 2 zero bytes.</item>
+    /// <item>Q4_0: the 4-bit values of all blocks (16 bytes each), then the float16 scales of all blocks.</item>
+    /// <item>Q5_0: the 4-bit values of all blocks (16 bytes each), then the fifth bits of all blocks (4 bytes
+    /// each), then the float16 scales of all blocks.</item>
+    /// <item>Q4_1, Q5_1, Q2_K, Q4_K and Q5_K: the ggml blocks (20, 24, 84, 144 and 176 bytes) as they are.</item>
+    /// <item>Q3_K and Q6_K: the ggml blocks (110 and 210 bytes), each followed by 2 zero bytes.</item>
     /// <item>F16: the float16 values of all rows, as they are. A block is a pair of values, so k is even.</item>
     /// </list>
     /// The kernels compute in float32.
@@ -276,7 +294,7 @@ namespace Doji.AI {
 
         /// <summary>The number of values in one block.</summary>
         public static int BlockSize(BlockQuantFormat format) => format switch {
-            BlockQuantFormat.Q8_0 => 32,
+            BlockQuantFormat.Q8_0 or BlockQuantFormat.Q4_0 or BlockQuantFormat.Q4_1 or BlockQuantFormat.Q5_0 or BlockQuantFormat.Q5_1 => 32,
             BlockQuantFormat.F16 => 2,
             _ => 256,
         };
@@ -288,10 +306,20 @@ namespace Doji.AI {
             BlockQuantFormat.Q6_K => 210,
             BlockQuantFormat.Q5_K => 176,
             BlockQuantFormat.F16 => 4,
+            BlockQuantFormat.Q4_0 => 18,
+            BlockQuantFormat.Q4_1 => 20,
+            BlockQuantFormat.Q5_0 => 22,
+            BlockQuantFormat.Q5_1 => 24,
+            BlockQuantFormat.Q2_K => 84,
+            BlockQuantFormat.Q3_K => 110,
             _ => throw new ArgumentOutOfRangeException(nameof(format)),
         };
 
-        private static int PackedBlockBytes(BlockQuantFormat format) => format == BlockQuantFormat.Q6_K ? 212 : GgmlBlockBytes(format);
+        private static int PackedBlockBytes(BlockQuantFormat format) => format switch {
+            BlockQuantFormat.Q6_K => 212,
+            BlockQuantFormat.Q3_K => 112,
+            _ => GgmlBlockBytes(format),
+        };
 
         /// <summary>Whether a weight with rows of <paramref name="k"/> values can be kept in <paramref name="format"/>.</summary>
         public static bool Fits(BlockQuantFormat format, int k) => k > 0 && k % BlockSize(format) == 0;
@@ -401,7 +429,98 @@ namespace Doji.AI {
                     }
                     break;
                 }
+                case BlockQuantFormat.Q4_0:
+                case BlockQuantFormat.Q5_0: {
+                    int blocks = k / 32;
+                    long total = (long)n * blocks;
+                    bool q5 = format == BlockQuantFormat.Q5_0;
+                    int offset = q5 ? 16 : 8;
+                    byte* qs = packed + (long)row * blocks * 16;
+                    uint* qh = (uint*)(packed + total * 16) + (long)row * blocks;
+                    ushort* scales = (ushort*)(packed + total * (q5 ? 20 : 16)) + (long)row * blocks;
+                    for (int b = 0; b < blocks; b++) {
+                        float d = math.f16tof32(scales[b]);
+                        uint high = q5 ? qh[b] : 0;
+                        DequantizeBlock32(qs + b * 16, high, d, -offset * d, destination + b * 32);
+                    }
+                    break;
+                }
+                case BlockQuantFormat.Q4_1:
+                case BlockQuantFormat.Q5_1: {
+                    int blocks = k / 32;
+                    bool q5 = format == BlockQuantFormat.Q5_1;
+                    int bytes = q5 ? 24 : 20;
+                    for (int b = 0; b < blocks; b++) {
+                        byte* block = packed + ((long)row * blocks + b) * bytes;
+                        float d = math.f16tof32(*(ushort*)block), m = math.f16tof32(*(ushort*)(block + 2));
+                        uint high = q5 ? *(uint*)(block + 4) : 0;
+                        DequantizeBlock32(block + (q5 ? 8 : 4), high, d, m, destination + b * 32);
+                    }
+                    break;
+                }
+                case BlockQuantFormat.Q2_K: {
+                    int blocks = k / 256;
+                    for (int b = 0; b < blocks; b++) {
+                        DequantizeQ2K(packed + ((long)row * blocks + b) * 84, destination + b * 256);
+                    }
+                    break;
+                }
+                case BlockQuantFormat.Q3_K: {
+                    int blocks = k / 256;
+                    for (int b = 0; b < blocks; b++) {
+                        DequantizeQ3K(packed + ((long)row * blocks + b) * 112, destination + b * 256);
+                    }
+                    break;
+                }
             }
+        }
+
+        // A block of 32 values of Q4_0, Q4_1, Q5_0 or Q5_1: value j is the low nibble of byte j (j < 16) or the high
+        // nibble of byte j - 16, with bit j of high as its fifth bit, times d plus m.
+        private static void DequantizeBlock32(byte* qs, uint high, float d, float m, float* y) {
+            for (int j = 0; j < 16; j++) {
+                int lo = (qs[j] & 0xF) | (int)((high >> j) & 1) << 4;
+                int hi = (qs[j] >> 4) | (int)((high >> (j + 16)) & 1) << 4;
+                y[j] = d * lo + m;
+                y[j + 16] = d * hi + m;
+            }
+        }
+
+        private static void DequantizeQ2K(byte* block, float* y) {
+            byte* scales = block, q = block + 16;
+            float d = math.f16tof32(*(ushort*)(block + 80)), dmin = math.f16tof32(*(ushort*)(block + 82));
+            for (int half = 0, s = 0; half < 2; half++, q += 32) {
+                for (int shift = 0; shift < 8; shift += 2) {
+                    for (int part = 0; part < 2; part++, s++) {
+                        float dl = d * (scales[s] & 0xF), ml = dmin * (scales[s] >> 4);
+                        for (int l = 0; l < 16; l++) {
+                            *y++ = dl * ((q[part * 16 + l] >> shift) & 3) - ml;
+                        }
+                    }
+                }
+            }
+        }
+
+        private static void DequantizeQ3K(byte* block, float* y) {
+            byte* hm = block, q = block + 32, scales = block + 96;
+            float d = math.f16tof32(*(ushort*)(block + 108));
+            int bit = 0;
+            for (int half = 0, s = 0; half < 2; half++, q += 32) {
+                for (int shift = 0; shift < 8; shift += 2, bit++) {
+                    for (int part = 0; part < 2; part++, s++) {
+                        float dl = d * (Q3Scale(scales, s) - 32);
+                        for (int l = part * 16; l < part * 16 + 16; l++) {
+                            *y++ = dl * (((q[l] >> shift) & 3) - (((hm[l] >> bit) & 1) != 0 ? 0 : 4));
+                        }
+                    }
+                }
+            }
+        }
+
+        // The 6-bit scale s (0 to 15) of a Q3_K block: the low 4 bits in bytes 0 to 7, the high 2 bits in bytes 8 to 11.
+        private static int Q3Scale(byte* scales, int s) {
+            int low = s < 8 ? scales[s] & 0xF : scales[s - 8] >> 4;
+            return low | ((scales[8 + s % 4] >> (2 * (s / 4))) & 3) << 4;
         }
 
         private static void DequantizeQ4K(byte* block, float* y) {
@@ -479,7 +598,7 @@ namespace Doji.AI {
         }
 
         internal static void Validate(BlockQuantFormat format, Tensor<int> weight, int k, int n) {
-            if (format < BlockQuantFormat.Q8_0 || format > BlockQuantFormat.F16) {
+            if (format < BlockQuantFormat.Q8_0 || format > BlockQuantFormat.Q3_K) {
                 throw new NotSupportedException($"Unknown block format {(int)format}.");
             }
             if (!Fits(format, k) || weight == null || weight.shape.length * 4L != PackedByteCount(format, k, n)) {
@@ -514,21 +633,51 @@ namespace Doji.AI {
                         }
                         break;
                     }
+                    case BlockQuantFormat.Q4_0:
+                    case BlockQuantFormat.Q5_0: {
+                        bool q5 = Format == BlockQuantFormat.Q5_0;
+                        int bytes = GgmlBlockBytes(Format);
+                        long total = (long)N * blocks;
+                        byte* qs = Dst + (long)row * blocks * 16;
+                        uint* qh = (uint*)(Dst + total * 16) + (long)row * blocks;
+                        ushort* scales = (ushort*)(Dst + total * (q5 ? 20 : 16)) + (long)row * blocks;
+                        for (int b = 0; b < blocks; b++) {
+                            byte* block = Src + ((long)row * blocks + b) * bytes;
+                            scales[b] = *(ushort*)block;
+                            if (q5) {
+                                qh[b] = *(uint*)(block + 2);
+                            }
+                            UnsafeUtility.MemCpy(qs + b * 16, block + (q5 ? 6 : 2), 16);
+                        }
+                        if (row == N - 1) {
+                            // The padding to a whole int.
+                            for (long i = total * bytes; i < PackedByteCount(Format, K, N); i++) {
+                                Dst[i] = 0;
+                            }
+                        }
+                        break;
+                    }
                     case BlockQuantFormat.Q4_K:
                     case BlockQuantFormat.Q5_K:
+                    case BlockQuantFormat.Q4_1:
+                    case BlockQuantFormat.Q5_1:
+                    case BlockQuantFormat.Q2_K:
                     case BlockQuantFormat.F16: {
                         int bytes = GgmlBlockBytes(Format);
                         UnsafeUtility.MemCpy(Dst + (long)row * blocks * bytes, Src + (long)row * blocks * bytes, (long)blocks * bytes);
                         break;
                     }
                     case BlockQuantFormat.Q6_K:
+                    case BlockQuantFormat.Q3_K: {
+                        int bytes = GgmlBlockBytes(Format);
                         for (int b = 0; b < blocks; b++) {
                             long i = (long)row * blocks + b;
-                            UnsafeUtility.MemCpy(Dst + i * 212, Src + i * 210, 210);
-                            Dst[i * 212 + 210] = 0;
-                            Dst[i * 212 + 211] = 0;
+                            UnsafeUtility.MemCpy(Dst + i * (bytes + 2), Src + i * bytes, bytes);
+                            Dst[i * (bytes + 2) + bytes] = 0;
+                            Dst[i * (bytes + 2) + bytes + 1] = 0;
                         }
                         break;
+                    }
                 }
             }
         }

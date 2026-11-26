@@ -1,12 +1,12 @@
 # BlockQuant
 
-`BlockQuant.MatMul` and `BlockQuant.Gather` read linear and embedding weights that stay in quantized blocks on the device. They copy what llama.cpp does with its `mul_mat` and `get_rows` kernels on quantized tensors: the weight is never dequantized as a whole, and each kernel dequantizes the values it reads. A weight takes the memory of its blocks only: about 1.06 bytes per value for Q8_0, 0.56 for Q4_K, 0.69 for Q5_K and 0.83 for Q6_K, against 2 for float16.
+`BlockQuant.MatMul` and `BlockQuant.Gather` read linear and embedding weights that stay in quantized blocks on the device. They copy what llama.cpp does with its `mul_mat` and `get_rows` kernels on quantized tensors: the weight is never dequantized as a whole, and each kernel dequantizes the values it reads. A weight takes the memory of its blocks only: about 1.06 bytes per value for Q8_0, 0.56 for Q4_0 and Q4_K, 0.69 for Q5_0 and Q5_K, 0.83 for Q6_K, 0.33 for Q2_K and 0.43 for Q3_K, against 2 for float16.
 
 The F16 format holds plain float16 values in the same layers. A float16 weight that is cast to float32 before a MatMul costs the cast of the whole weight on each run, and the float32 copy. With F16, the kernels read the float16 values directly, as llama.cpp does for F16 tensors.
 
 ## Formats
 
-`BlockQuantFormat` has the ggml types that GGUF files use most: Q8_0, Q4_K, Q5_K, Q6_K and F16. Q4_K_M files hold Q4_K, Q5_K, Q6_K and Q8_0 tensors. A weight has n rows of k values, as a linear layer of n outputs and k inputs, which is the layout of GGUF files and of `torch.nn.Linear`. k must be a multiple of the block size (32 for Q8_0, 256 for the K-quants, 2 for F16).
+`BlockQuantFormat` has the ggml types that GGUF files use: Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K and F16. Q4_K_M files hold Q4_K, Q5_K, Q6_K and Q8_0 tensors. Q2_K and Q3_K files also hold Q2_K and Q3_K tensors. Q4_0, Q4_1, Q5_0 and Q5_1 are the older ggml types, and many GGUF files still use them. A weight has n rows of k values, as a linear layer of n outputs and k inputs, which is the layout of GGUF files and of `torch.nn.Linear`. k must be a multiple of the block size (32 for Q8_0, Q4_0, Q4_1, Q5_0 and Q5_1, 256 for the K-quants, 2 for F16).
 
 `BlockQuant.Pack` turns ggml blocks into an int tensor that compute shaders read as 32-bit words:
 
@@ -17,6 +17,12 @@ The F16 format holds plain float16 values in the same layers. A float16 weight t
 | Q5_K | 176 bytes: as Q4_K, with 32 bytes of fifth bits before the 4-bit values | The blocks as they are. |
 | Q6_K | 210 bytes: 128 bytes of low 4 bits, 64 bytes of high 2 bits, 16 int8 scales, d | Each block and 2 zero bytes (53 words). |
 | F16 | a pair of float16 values (4 bytes) | The values as they are, two per word. |
+| Q4_0 | 18 bytes: float16 scale, 16 bytes of 4-bit values | All 4-bit values (16 bytes per block), then all scales. |
+| Q4_1 | 20 bytes: float16 scale and min, 16 bytes of 4-bit values | The blocks as they are. |
+| Q5_0 | 22 bytes: float16 scale, 4 bytes of fifth bits, 16 bytes of 4-bit values | All 4-bit values, then all fifth bits (4 bytes per block), then all scales. |
+| Q5_1 | 24 bytes: float16 scale and min, 4 bytes of fifth bits, 16 bytes of 4-bit values | The blocks as they are. |
+| Q2_K | 84 bytes: 16 bytes of 4-bit scales and mins, 64 bytes of 2-bit values, d, dmin | The blocks as they are. |
+| Q3_K | 110 bytes: 32 bytes of high bits, 64 bytes of 2-bit values, 12 bytes of 6-bit scales, d | Each block and 2 zero bytes (28 words). |
 
 ## Layers
 
@@ -34,6 +40,8 @@ Both are in `Unity.InferenceEngine.Layers` with `[Operator]`, so a `.sentis` fil
 - `Tiled*` for 8 rows of input or more (a prompt): each group of 16 x 16 threads computes a tile of 64 x 64 outputs. For each chunk of 16 values of k, the group writes 64 rows of the input and 64 dequantized rows of W to groupshared memory, and each thread adds 4 x 4 products per value. So each value of W is dequantized once per 64 input rows, not once per 4. `Value*(row, c)` dequantizes one value, as `Gather*` does.
 - `Gather*`: one thread per output value.
 
+Q4_0, Q4_1, Q5_0, Q5_1, Q2_K and Q3_K share one set of kernels (the `KERNELS4` macro). Each format has `Value4*(row, c)`, which dequantizes 4 consecutive values from one word of quantized values; the 4 values share a scale in all these formats. The `VecMat*` and `MatMul*` kernels take units of 4 values in turn, the tiled kernels write 4 values of W to groupshared memory at a time, and `Gather*` picks one of the 4. The kernels of the other formats were written first and read a word of 8 values (K-quants) per unit.
+
 The `MatMul*` kernels read each value of W once per 4 input rows. A prompt chunk of 256 rows through a large head (Qwen2.5, 151936 x 896) was then one dispatch of several seconds, and Windows reset the GPU (D3D12 `887a0006`, device removed). The tiled kernels finish that dispatch in a small part of the time.
 
 All kernels compute in float32. `TiledMinRows` (internal, 8) is where the tiled kernels take over. `Half()` converts the float16 scales by hand, because `f16tof32` may flush subnormal values to zero and K-quant scales are often subnormal.
@@ -44,4 +52,4 @@ FXC (the shader compiler of Direct3D 11) miscompiled the Q4_K scale unpacking wh
 
 A Burst job per row of W: it dequantizes the row into a temporary buffer (`BlockQuant.DequantizeRow`) and takes its dot product with each input row.
 
-After a change to the jobs, the Burst cache of a project (`Library/BurstCache`) once kept the old code: the F16 case of the jobs did nothing, with no error, until the cache was deleted. Tests run with `-burst-disable-compilation` showed the managed code was correct.
+After a change to the jobs, the Burst cache of a project (`Library/BurstCache`) kept the old code: the F16 case of the jobs did nothing, with no error, until the cache was deleted. The same happened when the formats Q4_0 to Q3_K were added: the pack and dequantization jobs skipped them, so the tests of these formats failed on the CPU and the GPU. Tests run with `-burst-disable-compilation` showed the managed code was correct.

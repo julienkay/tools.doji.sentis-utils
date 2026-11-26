@@ -18,6 +18,30 @@
 #pragma kernel TiledQ6_K
 #pragma kernel TiledQ5_K
 #pragma kernel TiledF16
+#pragma kernel VecMatQ4_0
+#pragma kernel VecMatQ4_1
+#pragma kernel VecMatQ5_0
+#pragma kernel VecMatQ5_1
+#pragma kernel VecMatQ2_K
+#pragma kernel VecMatQ3_K
+#pragma kernel MatMulQ4_0
+#pragma kernel MatMulQ4_1
+#pragma kernel MatMulQ5_0
+#pragma kernel MatMulQ5_1
+#pragma kernel MatMulQ2_K
+#pragma kernel MatMulQ3_K
+#pragma kernel GatherQ4_0
+#pragma kernel GatherQ4_1
+#pragma kernel GatherQ5_0
+#pragma kernel GatherQ5_1
+#pragma kernel GatherQ2_K
+#pragma kernel GatherQ3_K
+#pragma kernel TiledQ4_0
+#pragma kernel TiledQ4_1
+#pragma kernel TiledQ5_0
+#pragma kernel TiledQ5_1
+#pragma kernel TiledQ2_K
+#pragma kernel TiledQ3_K
 
 // O[m, n] = sum_k X[m, k] W[n, k], with W in the packed blocks of BlockQuant.cs. Each group computes ROWS rows n, with
 // LANES threads per row. The threads of a row take its units in turn: a unit is one 32-bit word of quantized values,
@@ -32,6 +56,15 @@
 //   Q6_K: 53 words per block of 256: 32 words of low 4 bits, 16 words of high 2 bits, 4 words of int8 scales, d.
 //   Q5_K: 44 words per block of 256: as Q4_K, with 8 words of fifth bits before the 32 words of 4-bit values.
 //   F16: the float16 values of all rows, two per word (N * K / 2 words).
+//   Q4_0: the 4-bit values of all blocks of 32 (4 words each), then the float16 scales of all blocks (two per word).
+//   Q5_0: as Q4_0, with the fifth bits of all blocks (1 word each) between the 4-bit values and the scales.
+//   Q4_1: 5 words per block of 32: d and m, 4 words of 4-bit values.
+//   Q5_1: 6 words per block of 32: d and m, 1 word of fifth bits, 4 words of 4-bit values.
+//   Q2_K: 21 words per block of 256: 4 words of 4-bit scales and mins, 16 words of 2-bit values, d and dmin.
+//   Q3_K: 28 words per block of 256: 8 words of high bits, 16 words of 2-bit values, 3 words of 6-bit scales, d.
+//
+// The formats Q4_0 to Q3_K share one set of kernels: Value4<FORMAT>(row, c) dequantizes the 4 values c .. c + 3
+// (c a multiple of 4), which share a scale, from one word of quantized values.
 
 #define LANES 32
 #define ROWS 4
@@ -628,3 +661,189 @@ void MatMulF16(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
         }
     }
 }
+
+// ---- Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K: units of 4 values ----
+
+// The low nibbles of the 4 bytes of a word.
+float4 Nibbles(uint word) { return float4(word & 0xF, (word >> 8) & 0xF, (word >> 16) & 0xF, (word >> 24) & 0xF); }
+
+// Bit 0 of each of the 4 bytes of a word.
+float4 Bits(uint word) { return float4(word & 1, (word >> 8) & 1, (word >> 16) & 1, (word >> 24) & 1); }
+
+// Bits 0 and 1 of each of the 4 bytes of a word.
+float4 Crumbs(uint word) { return float4(word & 3, (word >> 8) & 3, (word >> 16) & 3, (word >> 24) & 3); }
+
+// Bits j .. j + 3 of a word, one in bit 0 of each byte: the fifth bits of 4 values of a block of 32.
+uint FifthBits(uint qh, uint j)
+{
+    uint b = qh >> j;
+    return (b & 1) | ((b & 2) << 7) | ((b & 4) << 14) | ((b & 8) << 21);
+}
+
+// Value j of a block of 32 is the low nibble of byte j (j < 16) or the high nibble of byte j - 16.
+float4 Value4Q4_0(uint row, uint c)
+{
+    uint block = row * (K / 32) + c / 32, j = c % 32;
+    uint word = Wptr[block * 4 + (j % 16) / 4];
+    uint scale = Wptr[N * K / 8 + block / 2];
+    float d = Half((block & 1) ? scale >> 16 : scale);
+    return d * (Nibbles(j < 16 ? word : word >> 4) - 8);
+}
+
+float4 Value4Q4_1(uint row, uint c)
+{
+    uint base = (row * (K / 32) + c / 32) * 5, j = c % 32;
+    uint head = Wptr[base], word = Wptr[base + 1 + (j % 16) / 4];
+    return Half(head) * Nibbles(j < 16 ? word : word >> 4) + Half(head >> 16);
+}
+
+float4 Value4Q5_0(uint row, uint c)
+{
+    uint block = row * (K / 32) + c / 32, j = c % 32;
+    uint word = Wptr[block * 4 + (j % 16) / 4];
+    uint qh = Wptr[N * K / 8 + block];
+    uint scale = Wptr[N * K / 8 + N * K / 32 + block / 2];
+    float d = Half((block & 1) ? scale >> 16 : scale);
+    return d * (Nibbles(j < 16 ? word : word >> 4) + 16 * Bits(FifthBits(qh, j)) - 16);
+}
+
+float4 Value4Q5_1(uint row, uint c)
+{
+    uint base = (row * (K / 32) + c / 32) * 6, j = c % 32;
+    uint head = Wptr[base], qh = Wptr[base + 1], word = Wptr[base + 2 + (j % 16) / 4];
+    return Half(head) * (Nibbles(j < 16 ? word : word >> 4) + 16 * Bits(FifthBits(qh, j))) + Half(head >> 16);
+}
+
+// Values r = 0 .. 255 of a K-quant block of 2-bit values: half h = r / 128, shift s = (r % 128) / 32, l = r % 32. The
+// value is bits 2s, 2s + 1 of byte h * 32 + l of the 2-bit values, with scale h * 8 + 2s + l / 16.
+float4 Value4Q2_K(uint row, uint c)
+{
+    uint base = (row * (K / 256) + c / 256) * 21, r = c % 256;
+    uint h = r / 128, s = (r % 128) / 32, l = r % 32;
+    uint q = Wptr[base + 4 + h * 8 + l / 4] >> (2 * s);
+    uint scale = h * 8 + 2 * s + l / 16;
+    uint sm = ByteAt(Wptr[base + scale / 4], scale);
+    uint head = Wptr[base + 20];
+    return Half(head) * (sm & 0xF) * Crumbs(q) - Half(head >> 16) * (sm >> 4);
+}
+
+// As Q2_K, and a third bit, bit h * 4 + s of byte l of the high bits, that adds 4 to the value; the value is offset by
+// 4. The low 4 bits of scale i are in byte i % 8 (low nibble for i < 8), the high 2 bits in byte 8 + i % 4.
+float4 Value4Q3_K(uint row, uint c)
+{
+    uint base = (row * (K / 256) + c / 256) * 28, r = c % 256;
+    uint h = r / 128, s = (r % 128) / 32, l = r % 32;
+    uint q = Wptr[base + 8 + h * 8 + l / 4] >> (2 * s);
+    uint high = Wptr[base + l / 4] >> (h * 4 + s);
+    uint scale = h * 8 + 2 * s + l / 16;
+    uint lowByte = ByteAt(Wptr[base + 24 + (scale % 8) / 4], scale % 8);
+    uint low = scale < 8 ? lowByte & 0xF : lowByte >> 4;
+    uint top = (ByteAt(Wptr[base + 26], scale % 4) >> (2 * (scale / 4))) & 3;
+    float d = Half(Wptr[base + 27]) * ((int)(low | (top << 4)) - 32);
+    return d * (Crumbs(q) + 4 * Bits(high) - 4);
+}
+
+float ValueQ4_0(uint row, uint c) { return Value4Q4_0(row, c & ~3u)[c & 3]; }
+float ValueQ4_1(uint row, uint c) { return Value4Q4_1(row, c & ~3u)[c & 3]; }
+float ValueQ5_0(uint row, uint c) { return Value4Q5_0(row, c & ~3u)[c & 3]; }
+float ValueQ5_1(uint row, uint c) { return Value4Q5_1(row, c & ~3u)[c & 3]; }
+float ValueQ2_K(uint row, uint c) { return Value4Q2_K(row, c & ~3u)[c & 3]; }
+float ValueQ3_K(uint row, uint c) { return Value4Q3_K(row, c & ~3u)[c & 3]; }
+
+float4 Xs4(uint k) { return float4(xs[k], xs[k + 1], xs[k + 2], xs[k + 3]); }
+
+float4 X4(uint i) { return float4(Xptr[i], Xptr[i + 1], Xptr[i + 2], Xptr[i + 3]); }
+
+// The threads of a row take its units of 4 values in turn.
+#define VECMAT4(FORMAT) \
+[numthreads(THREADS, 1, 1)] \
+void VecMat##FORMAT(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex) \
+{ \
+    uint lane = tid % LANES, n = Row(groupID, tid); \
+    LoadX(tid); \
+    float acc = 0; \
+    if (n < N) \
+    { \
+        for (uint u = lane; u < K / 4; u += LANES) acc += dot(Value4##FORMAT(n, 4 * u), Xs4(4 * u)); \
+    } \
+    float total = SumLanes(tid, lane, acc, 0); \
+    if (lane == 0 && n < N) Optr[n] = total; \
+}
+
+#define MATMUL4(FORMAT) \
+[numthreads(THREADS, 1, 1)] \
+void MatMul##FORMAT(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex) \
+{ \
+    uint lane = tid % LANES, n = Row(groupID, tid); \
+    for (uint m0 = 0; m0 < M; m0 += MT) \
+    { \
+        float acc[MT]; \
+        uint mt; \
+        [unroll] for (mt = 0; mt < MT; mt++) acc[mt] = 0; \
+        if (n < N) \
+        { \
+            for (uint u = lane; u < K / 4; u += LANES) \
+            { \
+                float4 w = Value4##FORMAT(n, 4 * u); \
+                [unroll] for (mt = 0; mt < MT; mt++) acc[mt] += dot(w, X4(min(m0 + mt, M - 1) * K + 4 * u)); \
+            } \
+        } \
+        [unroll] for (mt = 0; mt < MT; mt++) \
+        { \
+            float total = SumLanes(tid, lane, acc[mt], mt); \
+            if (lane == 0 && n < N && m0 + mt < M) Optr[(m0 + mt) * N + n] = total; \
+        } \
+    } \
+}
+
+// As TILED, with the values of W written to groupshared memory 4 at a time. K is a multiple of TILE_K.
+#define TILED4(FORMAT) \
+[numthreads(TILE_SIDE, TILE_SIDE, 1)] \
+void Tiled##FORMAT(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID, uint tid : SV_GroupIndex) \
+{ \
+    uint n0 = groupID.x * TILE, m0 = groupID.y * TILE; \
+    float acc[TILE_PER_THREAD][TILE_PER_THREAD]; \
+    uint i, j, e; \
+    [unroll] for (i = 0; i < TILE_PER_THREAD; i++) [unroll] for (j = 0; j < TILE_PER_THREAD; j++) acc[i][j] = 0; \
+    for (uint k0 = 0; k0 < K; k0 += TILE_K) \
+    { \
+        for (e = tid; e < TILE * TILE_K; e += TILE_SIDE * TILE_SIDE) \
+        { \
+            uint r = e / TILE_K, kk = e % TILE_K, m = m0 + r; \
+            tileX[kk * TILE + r] = m < M ? Xptr[m * K + k0 + kk] : 0; \
+        } \
+        for (e = tid; e < TILE * TILE_K / 4; e += TILE_SIDE * TILE_SIDE) \
+        { \
+            uint r = e / (TILE_K / 4), kk = (e % (TILE_K / 4)) * 4, n = n0 + r; \
+            float4 w = n < N ? Value4##FORMAT(n, k0 + kk) : 0; \
+            [unroll] for (i = 0; i < 4; i++) tileW[(kk + i) * TILE + r] = w[i]; \
+        } \
+        GroupMemoryBarrierWithGroupSync(); \
+        [unroll] for (uint kk2 = 0; kk2 < TILE_K; kk2++) \
+        { \
+            float a[TILE_PER_THREAD], b[TILE_PER_THREAD]; \
+            [unroll] for (i = 0; i < TILE_PER_THREAD; i++) a[i] = tileX[kk2 * TILE + threadID.y + TILE_SIDE * i]; \
+            [unroll] for (j = 0; j < TILE_PER_THREAD; j++) b[j] = tileW[kk2 * TILE + threadID.x + TILE_SIDE * j]; \
+            [unroll] for (i = 0; i < TILE_PER_THREAD; i++) [unroll] for (j = 0; j < TILE_PER_THREAD; j++) acc[i][j] += a[i] * b[j]; \
+        } \
+        GroupMemoryBarrierWithGroupSync(); \
+    } \
+    [unroll] for (i = 0; i < TILE_PER_THREAD; i++) \
+    { \
+        uint m = m0 + threadID.y + TILE_SIDE * i; \
+        [unroll] for (j = 0; j < TILE_PER_THREAD; j++) \
+        { \
+            uint n = n0 + threadID.x + TILE_SIDE * j; \
+            if (m < M && n < N) Optr[m * N + n] = acc[i][j]; \
+        } \
+    } \
+}
+
+#define KERNELS4(FORMAT) VECMAT4(FORMAT) MATMUL4(FORMAT) GATHER(FORMAT) TILED4(FORMAT)
+
+KERNELS4(Q4_0)
+KERNELS4(Q4_1)
+KERNELS4(Q5_0)
+KERNELS4(Q5_1)
+KERNELS4(Q2_K)
+KERNELS4(Q3_K)
