@@ -154,6 +154,24 @@ namespace Doji.AI {
         /// <summary>Removes the reservation of <see cref="ReserveOutput"/> for the tensor <paramref name="index"/>.</summary>
         public void ClearReservation(int index) => _reserved.Remove(index);
 
+        /// <summary>
+        /// Makes tensor <paramref name="input"/> the output <paramref name="output"/> of the layer that runs, so the
+        /// layer can write the output in place. Only when that layer is the last reader of the tensor and the
+        /// storage owns it: a tensor of the model, or an input given with <see cref="GiveInput"/>.
+        /// </summary>
+        /// <returns>False if the tensor stays: the layer must write a new output.</returns>
+        public bool TryMoveToOutput(int input, int output) {
+            bool given = _given.ContainsKey(input) && _inputsToFreeWhenLayerDone.TryGetValue(output, out var inputs) && inputs.Contains(input);
+            bool owned = _disposeWhenLayerDone.TryGetValue(output, out var list) && list.Contains(input);
+            if (!given && !owned || !_inUse.TryGetValue(input, out var tensor) || tensor == null) {
+                return false;
+            }
+            _given.Remove(input);
+            _inUse[input] = null;
+            _inUse[output] = tensor;
+            return true;
+        }
+
         public void Store(int index, Tensor result) {
             if (index != -1) {
                 _inUse[index] = result;

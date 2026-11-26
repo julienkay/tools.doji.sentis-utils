@@ -42,6 +42,15 @@ On the GPU backend, with size and value size at most 128:
 
 The source generator of Inference Engine adds the layer to the model loader and writer, so a `.sentis` file can hold it. Such a file loads only where sentis-utils is installed.
 
+## UpdateCache
+
+`Attention.UpdateCache(past, states, cachePosition)` is the `update` of transformers' cache layers. past is (batch, heads, length, size), states (batch, heads, tokens, size), and cachePosition the positions of the tokens (`cache_position`), consecutive. The layer reads the first position on the CPU:
+
+- **At the end** (first position = length): the output is past, then states, as `torch.cat` in `DynamicLayer`. Two strided copies (`MemCopyStride`).
+- **Inside** (all positions below length): the output is past with the states at their positions, as `index_copy_` in `StaticLayer`. When the layer is the last reader of past and the storage owns it ([FittedModelStorage](fitted-model-storage.md)), the output is past itself and only the states are copied. Otherwise the layer copies past first.
+
+The cache layout (batch, heads, length, size) keeps the rows of one head together, so a cache that grows cannot take new rows in place: the heads after the first one move. A cache of fixed length has room for all rows of each head, so it can.
+
 ## Limits
 
 - A model changed by slicing or flash attention can't be saved with `ModelWriter`. A model with `ScaledDotProductAttention` can.

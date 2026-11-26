@@ -25,6 +25,8 @@ Inference Engine's pool gives a tensor the smallest free buffer that is big enou
 
 Give and take together let a KV cache go in and out of the worker while existing only once in GPU memory.
 
+- **Write in place** (`TryMoveToOutput`, for layers). A layer that is the last reader of a tensor that the storage owns (a given input, or a tensor of the model) can make that tensor its output and write into it. `CacheUpdate` does this for a cache of fixed length: the given cache comes back as the output, with the new tokens written into it.
+
 - **Packed types.** It allocates `Short` (float16) and `Byte` tensors with their packed size: two float16 or four uint8 values in each 32-bit element. Inference Engine's own storage can't allocate them.
 
 ## Limits
