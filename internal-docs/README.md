@@ -9,7 +9,7 @@ Short pages, one per idea. Each one says what the feature does, which well-known
 | [GpuUpload](gpu-upload.md) | Uploads data through two small reused staging buffers. | Upload ring buffers in D3D12/Vulkan engines |
 | [FittedModelStorage](fitted-model-storage.md) | A GPU buffer pool that wastes less and lets the KV cache pass through without copies. | PyTorch's CUDA caching allocator |
 | [StreamingWorker](streaming-worker.md) | The GPU holds the weights of a few layers at a time. | diffusers `enable_sequential_cpu_offload` |
-| [Attention](attention.md) | Attention without the full score matrix in memory. | diffusers attention slicing, FlashAttention |
+| [Attention](attention.md) | Attention without the full score matrix in memory, and an attention layer for a KV cache that is fast in decode. | diffusers attention slicing, FlashAttention, flash decoding, torch `scaled_dot_product_attention` |
 | [QuantizedGather](quantized-gather.md) | A uint8 embedding table dequantizes only the rows it reads. | llama.cpp `get_rows` on quantized tensors |
 | [HalfPrecision](half-precision.md) | Chosen inputs and outputs stay float16 between runs. | float16 KV cache in transformers, vLLM, llama.cpp |
 | [ScheduleInParts](schedule-in-parts.md) | One run of a worker spread over frames, with one command buffer execute per part. | Time-sliced jobs with a frame budget |

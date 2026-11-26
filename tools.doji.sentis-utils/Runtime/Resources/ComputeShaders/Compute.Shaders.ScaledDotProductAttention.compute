@@ -1,0 +1,131 @@
+#pragma kernel AttentionSplit
+#pragma kernel AttentionCombine
+
+// softmax(scale * q kᵀ + mask) v for a few queries, as flash decoding computes it: the keys of each query row are
+// split into blocks of THREADS keys. AttentionSplit computes, for each row and block, the maximum score m, the sum l of
+// exp(score - m) and the sum of exp(score - m) v. AttentionCombine adds the blocks of each row with their maxima.
+//
+// Q is (B, H, Nq, D). K is (B, Hkv, Nk, D) and V is (B, Hkv, Nk, DV), not transposed: query head h reads key and value
+// head h / (H / Hkv), as grouped-query attention. O is (B, H, Nq, DV). The mask has strides for B, H, Nq and Nk, 0 for
+// a broadcast axis. Partial holds DV + 2 values per row and block: the sums of v, then m and l.
+
+#define THREADS 256
+#define MAX_D 128
+
+StructuredBuffer<float> Qptr;
+StructuredBuffer<float> Kptr;
+StructuredBuffer<float> Vptr;
+StructuredBuffer<float> Mptr;
+RWStructuredBuffer<float> Partial;
+StructuredBuffer<float> PartialIn;
+RWStructuredBuffer<float> Optr;
+
+uint Nq, Nk, D, DV, H, Hkv, splits;
+float scale;
+uint hasMask, mStrideB, mStrideH, mStrideQ, mStrideK;
+
+groupshared float q_s[MAX_D];
+groupshared float p_s[THREADS];
+groupshared float red[THREADS];
+
+// The lowest float, not -inf: a row whose keys are all masked with it gives equal weights, as softmax does.
+#define LOWEST -3.402823466e+38f
+
+[numthreads(THREADS, 1, 1)]
+void AttentionSplit(uint3 groupID : SV_GroupID, uint t : SV_GroupIndex)
+{
+    uint split = groupID.x;
+    uint row = groupID.y;
+    uint qi = row % Nq;
+    uint bh = row / Nq;
+    uint h = bh % H;
+    uint b = bh / H;
+    uint kvBase = (b * Hkv + h / (H / Hkv)) * Nk;
+
+    for (uint c = t; c < D; c += THREADS)
+        q_s[c] = Qptr[row * D + c];
+    GroupMemoryBarrierWithGroupSync();
+
+    uint j0 = split * THREADS;
+    uint j = j0 + t;
+    float s = LOWEST;
+    bool valid = j < Nk;
+    if (valid)
+    {
+        float dot = 0;
+        uint kRow = (kvBase + j) * D;
+        for (uint d = 0; d < D; d++)
+            dot += Kptr[kRow + d] * q_s[d];
+        s = dot * scale;
+        if (hasMask)
+            s += Mptr[b * mStrideB + h * mStrideH + qi * mStrideQ + j * mStrideK];
+    }
+
+    red[t] = s;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint n = THREADS / 2; n > 0; n >>= 1)
+    {
+        if (t < n)
+            red[t] = max(red[t], red[t + n]);
+        GroupMemoryBarrierWithGroupSync();
+    }
+    float m = red[0];
+    GroupMemoryBarrierWithGroupSync();
+
+    float p = valid ? exp(s - m) : 0;
+    p_s[t] = p;
+    red[t] = p;
+    GroupMemoryBarrierWithGroupSync();
+    for (n = THREADS / 2; n > 0; n >>= 1)
+    {
+        if (t < n)
+            red[t] += red[t + n];
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    uint count = min(THREADS, Nk - j0);
+    uint base = (row * splits + split) * (DV + 2);
+    for (c = t; c < DV; c += THREADS)
+    {
+        float acc = 0;
+        uint vIndex = (kvBase + j0) * DV + c;
+        for (uint i = 0; i < count; i++)
+        {
+            acc += p_s[i] * Vptr[vIndex];
+            vIndex += DV;
+        }
+        Partial[base + c] = acc;
+    }
+    if (t == 0)
+    {
+        Partial[base + DV] = m;
+        Partial[base + DV + 1] = red[0];
+    }
+}
+
+[numthreads(THREADS, 1, 1)]
+void AttentionCombine(uint3 groupID : SV_GroupID, uint t : SV_GroupIndex)
+{
+    uint row = groupID.y;
+    uint base = row * splits * (DV + 2);
+    float m = LOWEST;
+    uint s;
+    for (s = 0; s < splits; s++)
+        m = max(m, PartialIn[base + s * (DV + 2) + DV]);
+    float l = 0;
+    for (s = 0; s < splits; s++)
+    {
+        uint i = base + s * (DV + 2);
+        l += exp(PartialIn[i + DV] - m) * PartialIn[i + DV + 1];
+    }
+    for (uint c = t; c < DV; c += THREADS)
+    {
+        float acc = 0;
+        for (s = 0; s < splits; s++)
+        {
+            uint i = base + s * (DV + 2);
+            acc += exp(PartialIn[i + DV] - m) * PartialIn[i + c];
+        }
+        Optr[row * DV + c] = acc / l;
+    }
+}

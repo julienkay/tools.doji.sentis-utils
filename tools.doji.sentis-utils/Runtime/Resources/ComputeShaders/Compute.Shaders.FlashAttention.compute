@@ -2,7 +2,9 @@
 
 // softmax(scale * (Q x K) + bias + M) x V without the scores in memory, as flash attention computes it: each group
 // takes BQ queries of one batch and head, walks the keys in tiles of BK, and keeps a running maximum and sum of each
-// softmax row. Q is (bh, Nq, D), K is transposed (bh, D, Nk), V is (bh, Nk, DV) and O is (bh, Nq, DV).
+// softmax row. Q is (bh, Nq, D), K is transposed (bh, D, Nk), V is (bh, Nk, DV) and O is (bh, Nq, DV). With keyRows,
+// K is (bh, Nk, D). With groupSize above 1, bh = batch * heads + head, and query head h reads the key and value head
+// h / groupSize of heads / groupSize, as grouped-query attention.
 //
 // Each thread computes 4 queries x 2 keys of the scores and 4 queries x 8 columns of the output in registers, and
 // reads groupshared memory as float4, so that it does several multiply-adds for each value it reads.
@@ -24,6 +26,7 @@ RWStructuredBuffer<float> Optr;
 uint Nq, Nk, D, DV;
 float scale, bias;
 uint hasMask, maskBatchStride, maskRowStride;
+uint keyRows, heads, groupSize;
 
 // A chunk of DC dimensions of the queries, transposed: [c][query / 4], then of the keys: [c][key / 4]. The value
 // tile [key][column / 4] uses the same memory after the scores of a tile are done.
@@ -42,8 +45,9 @@ void FlashAttention(uint3 groupID : SV_GroupID, uint t : SV_GroupIndex)
     uint bh = groupID.y;
     uint q0 = groupID.x * BQ;
     uint qBase = bh * Nq * D;
-    uint kBase = bh * D * Nk;
-    uint vBase = bh * Nk * DV;
+    uint kvbh = (bh / heads) * (heads / groupSize) + (bh % heads) / groupSize;
+    uint kBase = kvbh * D * Nk;
+    uint vBase = kvbh * Nk * DV;
     uint oBase = bh * Nq * DV;
     uint mBase = bh * maskBatchStride;
 
@@ -100,7 +104,7 @@ void FlashAttention(uint3 groupID : SV_GroupID, uint t : SV_GroupIndex)
                     [unroll] for (uint e = 0; e < 4; e++)
                     {
                         uint j = k0 + j4 * 4 + e;
-                        k[e] = j < Nk ? Kptr[kBase + (c0 + c) * Nk + j] : 0;
+                        k[e] = j < Nk ? Kptr[kBase + (keyRows ? j * D + c0 + c : (c0 + c) * Nk + j)] : 0;
                     }
                 }
                 tile4[K4_OFFSET + c * (BK / 4) + j4] = k;

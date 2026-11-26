@@ -16,7 +16,7 @@ namespace Doji.AI {
     /// <c>enable_attention_slicing</c>. <see cref="UseFlashAttention"/> computes them in one GPU kernel that keeps them
     /// out of memory, like flash attention. The result is the same, apart from rounding.
     /// </summary>
-    public static class Attention {
+    public static partial class Attention {
 
         /// <summary>
         /// The bytes of attention scores that <see cref="Slice"/> computes at a time by default.
@@ -177,7 +177,8 @@ namespace Doji.AI {
             NqID = Shader.PropertyToID("Nq"), NkID = Shader.PropertyToID("Nk"), DID = Shader.PropertyToID("D"),
             DVID = Shader.PropertyToID("DV"), ScaleID = Shader.PropertyToID("scale"), BiasID = Shader.PropertyToID("bias"),
             HasMaskID = Shader.PropertyToID("hasMask"), MaskBatchStrideID = Shader.PropertyToID("maskBatchStride"),
-            MaskRowStrideID = Shader.PropertyToID("maskRowStride");
+            MaskRowStrideID = Shader.PropertyToID("maskRowStride"), KeyRowsID = Shader.PropertyToID("keyRows"),
+            HeadsID = Shader.PropertyToID("heads"), GroupSizeID = Shader.PropertyToID("groupSize");
 
         private static readonly ProfilerMarker Marker = new ProfilerMarker("Doji.AI.Attention");
 
@@ -293,6 +294,9 @@ namespace Doji.AI {
             cb.SetComputeIntParam(fn.shader, HasMaskID, mask != null ? 1 : 0);
             cb.SetComputeIntParam(fn.shader, MaskBatchStrideID, maskBatchStride);
             cb.SetComputeIntParam(fn.shader, MaskRowStrideID, maskRowStride);
+            cb.SetComputeIntParam(fn.shader, KeyRowsID, 0);
+            cb.SetComputeIntParam(fn.shader, HeadsID, 1);
+            cb.SetComputeIntParam(fn.shader, GroupSizeID, 1);
             cb.SetTensorAsBuffer(fn, QID, Pin(query));
             cb.SetTensorAsBuffer(fn, KID, Pin(key));
             cb.SetTensorAsBuffer(fn, VID, Pin(value));
