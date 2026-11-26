@@ -45,5 +45,43 @@ namespace Doji.AI.Editor.Tests {
             file.Dispose();
             File.Delete(path);
         }
+
+        /// <summary>
+        /// A float16 output rounds to the nearest float16, with ties to even, as torch's <c>.half()</c> does.
+        /// <see cref="Mathf.FloatToHalf"/> gives the nearest float16 too, and rounds ties up.
+        /// </summary>
+        [Test]
+        public void Apply_RoundsOutputsToTheNearestFloat16() {
+            var graph = new FunctionalGraph();
+            var x = graph.AddInput<float>(new DynamicTensorShape(-1));
+            Model model = graph.Compile(x * 1f);
+            string path = Path.Combine(Path.GetTempPath(), "HalfPrecisionTest.sentis");
+            ModelWriter.Save(path, model);
+            try {
+                using var file = ModelFile.Open(path);
+                Assert.That(file.UseHalfPrecision(new string[0], new[] { model.outputs[0].name }), Is.EqualTo(1));
+                var random = new System.Random(5);
+                var values = new float[1001];
+                for (int i = 0; i < values.Length; i++) {
+                    values[i] = (float)(random.NextDouble() * 200 - 100);
+                }
+                // Ties between two float16 values: 1 + 2^-11 rounds down to 1 (0x3C00), and 1 + 3 * 2^-11 up to
+                // 1 + 2^-9 (0x3C02), as in torch.
+                values[0] = 1f + 1f / 2048;
+                values[1] = 1f + 3f / 2048;
+                using var input = new Tensor<float>(new TensorShape(values.Length), values);
+                using var worker = file.CreateWorker(BackendType.GPUCompute);
+                worker.Schedule(input);
+                using var output = (worker.PeekOutput(0) as Tensor<short>).ReadbackAndClone();
+                short[] actual = output.DownloadToArray();
+                Assert.That((ushort)actual[0], Is.EqualTo(0x3C00));
+                Assert.That((ushort)actual[1], Is.EqualTo(0x3C02));
+                for (int i = 2; i < values.Length; i++) {
+                    Assert.That((ushort)actual[i], Is.EqualTo(Mathf.FloatToHalf(values[i])), $"value {values[i]} at {i}");
+                }
+            } finally {
+                File.Delete(path);
+            }
+        }
     }
 }

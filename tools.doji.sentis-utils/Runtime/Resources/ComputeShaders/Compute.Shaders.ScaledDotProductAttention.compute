@@ -1,4 +1,5 @@
 #pragma kernel AttentionSplit
+#pragma kernel AttentionSplitHalf KV_HALF
 #pragma kernel AttentionCombine
 
 // softmax(scale * q kᵀ + mask) v for a few queries, as flash decoding computes it: the keys of each query row are
@@ -8,13 +9,25 @@
 // Q is (B, H, Nq, D). K is (B, Hkv, Nk, D) and V is (B, Hkv, Nk, DV), not transposed: query head h reads key and value
 // head h / (H / Hkv), as grouped-query attention. O is (B, H, Nq, DV). The mask has strides for B, H, Nq and Nk, 0 for
 // a broadcast axis. Partial holds DV + 2 values per row and block: the sums of v, then m and l.
+// AttentionSplitHalf reads float16 keys and values.
 
 #define THREADS 256
 #define MAX_D 128
 
 StructuredBuffer<float> Qptr;
+#ifdef KV_HALF
+// The keys and values are float16, two in each 32-bit value: element i is in the low 16 bits of value i / 2 for an
+// even i, and in the high 16 bits for an odd i, as Inference Engine stores DataType.Short.
+StructuredBuffer<uint> Kptr;
+StructuredBuffer<uint> Vptr;
+float LoadK(uint i) { uint w = Kptr[i >> 1]; return f16tof32((i & 1) ? (w >> 16) : (w & 0xffff)); }
+float LoadV(uint i) { uint w = Vptr[i >> 1]; return f16tof32((i & 1) ? (w >> 16) : (w & 0xffff)); }
+#else
 StructuredBuffer<float> Kptr;
 StructuredBuffer<float> Vptr;
+float LoadK(uint i) { return Kptr[i]; }
+float LoadV(uint i) { return Vptr[i]; }
+#endif
 StructuredBuffer<float> Mptr;
 RWStructuredBuffer<float> Partial;
 StructuredBuffer<float> PartialIn;
@@ -32,7 +45,12 @@ groupshared float red[THREADS];
 #define LOWEST -3.402823466e+38f
 
 [numthreads(THREADS, 1, 1)]
-void AttentionSplit(uint3 groupID : SV_GroupID, uint t : SV_GroupIndex)
+#ifdef KV_HALF
+void AttentionSplitHalf(uint3 groupID
+#else
+void AttentionSplit(uint3 groupID
+#endif
+     : SV_GroupID, uint t : SV_GroupIndex)
 {
     uint split = groupID.x;
     uint row = groupID.y;
@@ -55,7 +73,7 @@ void AttentionSplit(uint3 groupID : SV_GroupID, uint t : SV_GroupIndex)
         float dot = 0;
         uint kRow = (kvBase + j) * D;
         for (uint d = 0; d < D; d++)
-            dot += Kptr[kRow + d] * q_s[d];
+            dot += LoadK(kRow + d) * q_s[d];
         s = dot * scale;
         if (hasMask)
             s += Mptr[b * mStrideB + h * mStrideH + qi * mStrideQ + j * mStrideK];
@@ -91,7 +109,7 @@ void AttentionSplit(uint3 groupID : SV_GroupID, uint t : SV_GroupIndex)
         uint vIndex = (kvBase + j0) * DV + c;
         for (uint i = 0; i < count; i++)
         {
-            acc += p_s[i] * Vptr[vIndex];
+            acc += p_s[i] * LoadV(vIndex);
             vIndex += DV;
         }
         Partial[base + c] = acc;

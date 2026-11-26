@@ -1,4 +1,5 @@
 #pragma kernel FlashAttention
+#pragma kernel FlashAttentionHalf KV_HALF
 
 // softmax(scale * (Q x K) + bias + M) x V without the scores in memory, as flash attention computes it: each group
 // takes BQ queries of one batch and head, walks the keys in tiles of BK, and keeps a running maximum and sum of each
@@ -8,6 +9,8 @@
 //
 // Each thread computes 4 queries x 2 keys of the scores and 4 queries x 8 columns of the output in registers, and
 // reads groupshared memory as float4, so that it does several multiply-adds for each value it reads.
+//
+// FlashAttentionHalf reads float16 keys and values.
 
 #define BQ 64
 #define BK 32
@@ -18,8 +21,19 @@
 #define Q4_STRIDE (BQ / 4 + 1)
 
 StructuredBuffer<float> Qptr;
+#ifdef KV_HALF
+// The keys and values are float16, two in each 32-bit value: element i is in the low 16 bits of value i / 2 for an
+// even i, and in the high 16 bits for an odd i, as Inference Engine stores DataType.Short.
+StructuredBuffer<uint> Kptr;
+StructuredBuffer<uint> Vptr;
+float LoadK(uint i) { uint w = Kptr[i >> 1]; return f16tof32((i & 1) ? (w >> 16) : (w & 0xffff)); }
+float LoadV(uint i) { uint w = Vptr[i >> 1]; return f16tof32((i & 1) ? (w >> 16) : (w & 0xffff)); }
+#else
 StructuredBuffer<float> Kptr;
 StructuredBuffer<float> Vptr;
+float LoadK(uint i) { return Kptr[i]; }
+float LoadV(uint i) { return Vptr[i]; }
+#endif
 StructuredBuffer<float> Mptr;
 RWStructuredBuffer<float> Optr;
 
@@ -39,7 +53,12 @@ groupshared float4 rowSum4[BQ / 4];
 groupshared float4 rowScale4[BQ / 4];
 
 [numthreads(THREADS, 1, 1)]
-void FlashAttention(uint3 groupID : SV_GroupID, uint t : SV_GroupIndex)
+#ifdef KV_HALF
+void FlashAttentionHalf(uint3 groupID
+#else
+void FlashAttention(uint3 groupID
+#endif
+     : SV_GroupID, uint t : SV_GroupIndex)
 {
     const float negativeInfinity = asfloat(0xff800000);
     uint bh = groupID.y;
@@ -104,7 +123,7 @@ void FlashAttention(uint3 groupID : SV_GroupID, uint t : SV_GroupIndex)
                     [unroll] for (uint e = 0; e < 4; e++)
                     {
                         uint j = k0 + j4 * 4 + e;
-                        k[e] = j < Nk ? Kptr[kBase + (keyRows ? j * D + c0 + c : (c0 + c) * Nk + j)] : 0;
+                        k[e] = j < Nk ? LoadK(kBase + (keyRows ? j * D + c0 + c : (c0 + c) * Nk + j)) : 0;
                     }
                 }
                 tile4[K4_OFFSET + c * (BK / 4) + j4] = k;
@@ -170,7 +189,7 @@ void FlashAttention(uint3 groupID : SV_GroupID, uint t : SV_GroupIndex)
                 [unroll] for (uint e = 0; e < 4; e++)
                 {
                     uint c = c4 * 4 + e;
-                    v[e] = c < DV ? Vptr[vBase + (k0 + j) * DV + c] : 0;
+                    v[e] = c < DV ? LoadV(vBase + (k0 + j) * DV + c) : 0;
                 }
             }
             tile4[j * (MAX_D / 4) + c4] = v;

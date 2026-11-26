@@ -1,5 +1,7 @@
 using System;
 using Unity.InferenceEngine;
+using UnityEngine;
+using static Unity.InferenceEngine.ComputeTensorData;
 
 namespace Unity.InferenceEngine.Layers {
 
@@ -15,6 +17,8 @@ namespace Unity.InferenceEngine.Layers {
     /// the states at their positions, (batch, heads, length, size). When this layer is the last reader of past and
     /// the storage owns it (an input given with <c>WorkerUtils.TryGiveInput</c>, or a tensor of the model), the
     /// output is past itself, written in place, so the cache is not copied.
+    /// A float16 cache (<see cref="DataType.Short"/>) takes float states and stores them as float16, on the GPU, with
+    /// an even size.
     /// </remarks>
     [Operator(category = "Custom")]
     [Inputs(names = new[] { "past", "states", "cachePosition" }, inputCPURead = new[] { 2 })]
@@ -31,16 +35,47 @@ namespace Unity.InferenceEngine.Layers {
             return PartialTensor.Create(past.dataType, shape);
         }
 
+        private static ComputeFunction s_CopyWords, s_WriteHalf;
+        private static readonly int SrcID = Shader.PropertyToID("Src"), StatesID = Shader.PropertyToID("States"),
+            DstID = Shader.PropertyToID("Dst"), LengthID = Shader.PropertyToID("Length"),
+            SrcStrideID = Shader.PropertyToID("SrcStride"), DstStrideID = Shader.PropertyToID("DstStride"),
+            DstOffsetID = Shader.PropertyToID("DstOffset");
+        private const int Threads = 256;
+
         internal override void Execute(ExecutionContext ctx) {
             var past = ctx.storage.GetTensor(inputs[0]);
             var states = ctx.storage.GetTensor(inputs[1]);
             TensorShape p = past.shape, s = states.shape;
-            if (p.rank != 4 || s.rank != 4 || p[0] != s[0] || p[1] != s[1] || p[3] != s[3] || past.dataType != states.dataType) {
+            bool half = past.dataType == DataType.Short;
+            if (p.rank != 4 || s.rank != 4 || p[0] != s[0] || p[1] != s[1] || p[3] != s[3]
+                || past.dataType != (half ? DataType.Short : states.dataType) || half && states.dataType != DataType.Float) {
                 throw new ArgumentException($"CacheUpdate: the states {s} ({states.dataType}) do not fit the cache {p} ({past.dataType}).");
             }
             int length = p[2], tokens = s[2], size = p[3], rows = p[0] * p[1];
+            var gpu = ctx.backend as GPUComputeBackend;
+            if (half && (gpu == null || size % 2 != 0)) {
+                throw new NotSupportedException($"CacheUpdate writes a float16 cache on the GPU backend with an even size, not {ctx.backend.backendType} and {size}.");
+            }
             int position = tokens == 0 ? length : ctx.storage.GetInt(inputs[2], length);
             var backend = ctx.backend;
+
+            // Copies rows of past and writes rows of the states, in elements: a float16 cache counts in words of two.
+            void CopyPast(Tensor dst, int srcStride, int dstStride, int count, int rowCount, int dstOffset) {
+                if (!half) {
+                    backend.MemCopyStride(past, dst, srcStride, dstStride, count, rowCount, 0, dstOffset);
+                    return;
+                }
+                s_CopyWords ??= new ComputeFunction(LoadShader(), "CopyWords");
+                Dispatch(gpu, s_CopyWords, SrcID, past, dst, srcStride / 2, dstStride / 2, count / 2, rowCount, dstOffset / 2);
+            }
+            void WriteStates(Tensor dst, int dstStride, int dstOffset) {
+                if (!half) {
+                    backend.MemCopyStride(states, dst, tokens * size, dstStride, tokens * size, rows, 0, dstOffset);
+                    return;
+                }
+                s_WriteHalf ??= new ComputeFunction(LoadShader(), "WriteHalf");
+                Dispatch(gpu, s_WriteHalf, StatesID, states, dst, 0, dstStride / 2, tokens * size / 2, rows, dstOffset / 2);
+            }
 
             if (position == length) {
                 var output = ctx.storage.AllocateTensorAndStore(outputs[0], new TensorShape(p[0], p[1], length + tokens, size),
@@ -49,10 +84,10 @@ namespace Unity.InferenceEngine.Layers {
                     return;
                 }
                 if (length > 0) {
-                    backend.MemCopyStride(past, output, length * size, (length + tokens) * size, length * size, rows, 0, 0);
+                    CopyPast(output, length * size, (length + tokens) * size, length * size, rows, 0);
                 }
                 if (tokens > 0) {
-                    backend.MemCopyStride(states, output, tokens * size, (length + tokens) * size, tokens * size, rows, 0, length * size);
+                    WriteStates(output, (length + tokens) * size, length * size);
                 }
                 return;
             }
@@ -65,9 +100,23 @@ namespace Unity.InferenceEngine.Layers {
                 target = past;
             } else {
                 target = ctx.storage.AllocateTensorAndStore(outputs[0], p, past.dataType, backend.backendType);
-                backend.MemCopy(past, target);
+                CopyPast(target, p.length, p.length, p.length, 1, 0);
             }
-            backend.MemCopyStride(states, target, tokens * size, length * size, tokens * size, rows, 0, position * size);
+            WriteStates(target, length * size, position * size);
+        }
+
+        private static ComputeShader LoadShader() => Resources.Load<ComputeShader>("ComputeShaders/Compute.Shaders.CacheUpdate");
+
+        private static void Dispatch(GPUComputeBackend gpu, ComputeFunction fn, int sourceID, Tensor source, Tensor dst,
+            int srcStride, int dstStride, int words, int rowCount, int dstOffset) {
+            var cb = gpu.GetCommandBuffer();
+            cb.SetComputeIntParam(fn.shader, LengthID, words);
+            cb.SetComputeIntParam(fn.shader, SrcStrideID, srcStride);
+            cb.SetComputeIntParam(fn.shader, DstStrideID, dstStride);
+            cb.SetComputeIntParam(fn.shader, DstOffsetID, dstOffset);
+            cb.SetTensorAsBuffer(fn, sourceID, Pin(source));
+            cb.SetTensorAsBuffer(fn, DstID, Pin(dst));
+            cb.Dispatch(fn, (words + Threads - 1) / Threads * Threads, rowCount, 1);
         }
     }
 }

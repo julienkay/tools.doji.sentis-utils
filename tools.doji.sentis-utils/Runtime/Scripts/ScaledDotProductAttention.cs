@@ -19,6 +19,8 @@ namespace Unity.InferenceEngine.Layers {
     /// On the GPU, a few queries (decode) run a kernel that splits the keys of each query into blocks, as flash
     /// decoding does. More queries run the flash attention kernel. Neither holds the scores in memory. Other
     /// backends, and a size above 128, compute the scores with MatMul and Softmax.
+    /// The key and the value can be float16 (<see cref="DataType.Short"/>), as a float16 KV cache: the kernels read
+    /// them as they are, and the other path casts them to float first.
     /// </remarks>
     [Operator(category = "Custom")]
     [Inputs(names = new[] { "query", "key", "value", "mask" })]
@@ -31,7 +33,7 @@ namespace Unity.InferenceEngine.Layers {
         internal const int SplitMaxQueries = 8;
         private const int MaxSize = 128, Threads = 256, FlashQueries = 64;
 
-        private static ComputeFunction s_Split, s_Combine, s_Flash;
+        private static ComputeFunction s_Split, s_SplitHalf, s_Combine, s_Flash, s_FlashHalf;
         private static readonly int QID = Shader.PropertyToID("Qptr"), KID = Shader.PropertyToID("Kptr"),
             VID = Shader.PropertyToID("Vptr"), MID = Shader.PropertyToID("Mptr"), OID = Shader.PropertyToID("Optr"),
             PartialID = Shader.PropertyToID("Partial"), PartialInID = Shader.PropertyToID("PartialIn"),
@@ -60,16 +62,17 @@ namespace Unity.InferenceEngine.Layers {
 
         internal override void Execute(ExecutionContext ctx) {
             var query = ctx.storage.GetTensor(inputs[0]) as Tensor<float>;
-            var key = ctx.storage.GetTensor(inputs[1]) as Tensor<float>;
-            var value = ctx.storage.GetTensor(inputs[2]) as Tensor<float>;
+            var key = ctx.storage.GetTensor(inputs[1]);
+            var value = ctx.storage.GetTensor(inputs[2]);
             var mask = inputs.Length > 3 && inputs[3] != -1 ? ctx.storage.GetTensor(inputs[3]) as Tensor<float> : null;
             TensorShape q = query.shape, k = key.shape, v = value.shape;
             if (q.rank != 4 || k.rank != 4 || v.rank != 4) {
                 throw new ArgumentException($"ScaledDotProductAttention needs inputs of rank 4, not query {q}, key {k} and value {v}.");
             }
             int batch = q[0], heads = q[1], queries = q[2], size = q[3], keyHeads = k[1], keys = k[2], valueSize = v[3];
-            if (k[0] != batch || k[3] != size || v[0] != batch || v[1] != keyHeads || v[2] != keys || keyHeads == 0 || heads % keyHeads != 0) {
-                throw new ArgumentException($"ScaledDotProductAttention: the shapes do not match: query {q}, key {k}, value {v}.");
+            if (k[0] != batch || k[3] != size || v[0] != batch || v[1] != keyHeads || v[2] != keys || keyHeads == 0 || heads % keyHeads != 0
+                || key.dataType != value.dataType || key.dataType != DataType.Float && key.dataType != DataType.Short) {
+                throw new ArgumentException($"ScaledDotProductAttention: the inputs do not match: query {q}, key {k} ({key.dataType}), value {v} ({value.dataType}).");
             }
             var output = ctx.storage.AllocateTensorAndStore(outputs[0], new TensorShape(batch, heads, queries, valueSize),
                 DataType.Float, ctx.backend.backendType) as Tensor<float>;
@@ -114,7 +117,7 @@ namespace Unity.InferenceEngine.Layers {
             Compute(ctx, query, key, value, mask, maskDims, output);
         }
 
-        private void Split(ExecutionContext ctx, GPUComputeBackend gpu, Tensor<float> query, Tensor<float> key, Tensor<float> value,
+        private void Split(ExecutionContext ctx, GPUComputeBackend gpu, Tensor<float> query, Tensor key, Tensor value,
             Tensor<float> mask, int[] maskStrides, Tensor<float> output) {
             TensorShape q = query.shape;
             int rows = q[0] * q[1] * q[2], keys = key.shape[2], valueSize = value.shape[3];
@@ -122,9 +125,10 @@ namespace Unity.InferenceEngine.Layers {
             var partial = ctx.storage.AllocateTensor(new TensorShape(rows * splits * (valueSize + 2)), DataType.Float, BackendType.GPUCompute) as Tensor<float>;
             var shader = Resources.Load<ComputeShader>("ComputeShaders/Compute.Shaders.ScaledDotProductAttention");
             s_Split ??= new ComputeFunction(shader, "AttentionSplit");
+            s_SplitHalf ??= new ComputeFunction(shader, "AttentionSplitHalf");
             s_Combine ??= new ComputeFunction(shader, "AttentionCombine");
             var cb = gpu.GetCommandBuffer();
-            var fn = s_Split;
+            var fn = key.dataType == DataType.Short ? s_SplitHalf : s_Split;
             cb.SetComputeIntParam(fn.shader, NqID, q[2]);
             cb.SetComputeIntParam(fn.shader, NkID, keys);
             cb.SetComputeIntParam(fn.shader, DID, q[3]);
@@ -153,11 +157,13 @@ namespace Unity.InferenceEngine.Layers {
             ctx.storage.Dispose(partial);
         }
 
-        private void Flash(GPUComputeBackend gpu, Tensor<float> query, Tensor<float> key, Tensor<float> value, Tensor<float> mask,
+        private void Flash(GPUComputeBackend gpu, Tensor<float> query, Tensor key, Tensor value, Tensor<float> mask,
             int maskBatchStride, int maskRowStride, Tensor<float> output) {
             TensorShape q = query.shape;
-            s_Flash ??= new ComputeFunction(Resources.Load<ComputeShader>("ComputeShaders/Compute.Shaders.FlashAttention"), "FlashAttention");
-            var fn = s_Flash;
+            var shader = Resources.Load<ComputeShader>("ComputeShaders/Compute.Shaders.FlashAttention");
+            s_Flash ??= new ComputeFunction(shader, "FlashAttention");
+            s_FlashHalf ??= new ComputeFunction(shader, "FlashAttentionHalf");
+            var fn = key.dataType == DataType.Short ? s_FlashHalf : s_Flash;
             var cb = gpu.GetCommandBuffer();
             cb.SetComputeIntParam(fn.shader, NqID, q[2]);
             cb.SetComputeIntParam(fn.shader, NkID, key.shape[2]);
@@ -183,6 +189,21 @@ namespace Unity.InferenceEngine.Layers {
         /// The attention with the operations of the backend: the query heads of each key head as one more axis,
         /// MatMul with the transposed key, scale, mask, Softmax and MatMul with the value.
         /// </summary>
+        private void Compute(ExecutionContext ctx, Tensor<float> query, Tensor key, Tensor value, Tensor<float> mask,
+            int[] maskDims, Tensor<float> output) {
+            if (key.dataType == DataType.Short) {
+                var floatKey = ctx.storage.AllocateTensor(key.shape, DataType.Float, ctx.backend.backendType) as Tensor<float>;
+                var floatValue = ctx.storage.AllocateTensor(value.shape, DataType.Float, ctx.backend.backendType) as Tensor<float>;
+                ctx.backend.Cast(key as Tensor<short>, floatKey);
+                ctx.backend.Cast(value as Tensor<short>, floatValue);
+                Compute(ctx, query, floatKey, floatValue, mask, maskDims, output);
+                ctx.storage.Dispose(floatKey);
+                ctx.storage.Dispose(floatValue);
+                return;
+            }
+            Compute(ctx, query, key as Tensor<float>, value as Tensor<float>, mask, maskDims, output);
+        }
+
         private void Compute(ExecutionContext ctx, Tensor<float> query, Tensor<float> key, Tensor<float> value, Tensor<float> mask,
             int[] maskDims, Tensor<float> output) {
             TensorShape q = query.shape;

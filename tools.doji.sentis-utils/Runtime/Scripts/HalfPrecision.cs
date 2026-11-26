@@ -25,10 +25,16 @@ namespace Doji.AI {
         /// <see cref="Worker"/> cannot hold float16 tensors. The float16 outputs need
         /// <see cref="BackendType.GPUCompute"/>.
         /// </summary>
+        /// <remarks>
+        /// A KV cache that goes only through <see cref="Attention.UpdateCache"/> and into the key and value of
+        /// <see cref="Attention.ScaledDotProductAttention"/> and the named outputs needs no casts: these layers read
+        /// and write float16. Its input, the outputs of its UpdateCache layers and its outputs are float16 then.
+        /// </remarks>
         /// <returns>The number of inputs and outputs it changed.</returns>
         public static int Apply(Model model, ICollection<string> inputs, ICollection<string> outputs) {
             int next = NextIndex(model);
             int changed = 0;
+            var native = NativeHalfTensors(model, inputs, outputs);
             // Input index to the index of its float32 cast.
             var renamed = new Dictionary<int, int>();
             for (int i = 0; i < model.inputs.Count; i++) {
@@ -36,7 +42,9 @@ namespace Doji.AI {
                 if (!inputs.Contains(input.name) || input.dataType != DataType.Float) {
                     continue;
                 }
-                renamed[input.index] = next++;
+                if (!native.Contains(input.index)) {
+                    renamed[input.index] = next++;
+                }
                 input.dataType = DataType.Short;
                 model.inputs[i] = input;
                 changed++;
@@ -46,6 +54,10 @@ namespace Doji.AI {
             for (int i = 0; i < model.outputs.Count; i++) {
                 var output = model.outputs[i];
                 if (!outputs.Contains(output.name)) {
+                    continue;
+                }
+                if (native.Contains(output.index)) {
+                    changed++;
                     continue;
                 }
                 // An output that is an input it changed is read through the cast of that input.
@@ -95,6 +107,91 @@ namespace Doji.AI {
             }
             model.layers = layers;
             return changed;
+        }
+
+        /// <summary>
+        /// The named float inputs, and the tensors that they reach, that can stay float16 with no cast: each is read
+        /// only by <see cref="CacheUpdate"/> as its cache, whose output is float16 too, or as the key or value of
+        /// <see cref="ScaledDotProductAttention"/> together with a float16 value or key, and is a model output only if
+        /// <paramref name="outputs"/> names it.
+        /// </summary>
+        private static HashSet<int> NativeHalfTensors(Model model, ICollection<string> inputs, ICollection<string> outputs) {
+            var readers = new Dictionary<int, List<(Layer layer, int slot)>>();
+            foreach (var layer in model.layers) {
+                for (int j = 0; j < layer.inputs.Length; j++) {
+                    if (layer.inputs[j] < 0) {
+                        continue;
+                    }
+                    if (!readers.TryGetValue(layer.inputs[j], out var list)) {
+                        readers[layer.inputs[j]] = list = new List<(Layer, int)>();
+                    }
+                    list.Add((layer, j));
+                }
+            }
+            var modelOutputs = new Dictionary<int, bool>();
+            foreach (var output in model.outputs) {
+                bool named = outputs.Contains(output.name);
+                modelOutputs[output.index] = modelOutputs.TryGetValue(output.index, out bool all) ? all && named : named;
+            }
+
+            // The tensors of each input's chain, or null if the chain needs casts.
+            HashSet<int> Chain(int root) {
+                var chain = new HashSet<int>();
+                var open = new Stack<int>();
+                open.Push(root);
+                while (open.Count > 0) {
+                    int tensor = open.Pop();
+                    if (!chain.Add(tensor)) {
+                        continue;
+                    }
+                    if (modelOutputs.TryGetValue(tensor, out bool named) && !named) {
+                        return null;
+                    }
+                    if (!readers.TryGetValue(tensor, out var list)) {
+                        continue;
+                    }
+                    foreach (var (layer, slot) in list) {
+                        if (layer is CacheUpdate && slot == 0) {
+                            open.Push(layer.outputs[0]);
+                        } else if (!(layer is ScaledDotProductAttention && (slot == 1 || slot == 2))) {
+                            return null;
+                        }
+                    }
+                }
+                return chain;
+            }
+
+            var chains = new Dictionary<int, HashSet<int>>();
+            foreach (var input in model.inputs) {
+                if (inputs.Contains(input.name) && input.dataType == DataType.Float && Chain(input.index) is { } chain) {
+                    chains[input.index] = chain;
+                }
+            }
+            // ScaledDotProductAttention reads a float16 key with a float16 value only: drop chains that give it one.
+            bool dropped = true;
+            while (dropped) {
+                dropped = false;
+                var half = new HashSet<int>();
+                foreach (var chain in chains.Values) {
+                    half.UnionWith(chain);
+                }
+                foreach (var layer in model.layers) {
+                    if (layer is not ScaledDotProductAttention || half.Contains(layer.inputs[1]) == half.Contains(layer.inputs[2])) {
+                        continue;
+                    }
+                    foreach (var root in new List<int>(chains.Keys)) {
+                        if (chains[root].Contains(layer.inputs[1]) || chains[root].Contains(layer.inputs[2])) {
+                            chains.Remove(root);
+                            dropped = true;
+                        }
+                    }
+                }
+            }
+            var result = new HashSet<int>();
+            foreach (var chain in chains.Values) {
+                result.UnionWith(chain);
+            }
+            return result;
         }
 
         internal static int NextIndex(Model model) {

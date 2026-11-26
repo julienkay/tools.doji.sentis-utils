@@ -1,0 +1,37 @@
+#pragma kernel CopyWords
+#pragma kernel WriteHalf
+
+#include "HalfRounding.hlsl"
+
+// The float16 path of CacheUpdate. A float16 tensor holds two values in each 32-bit word, the even element in the
+// low 16 bits, as Inference Engine stores DataType.Short. The rows have an even size, so each row starts at a word.
+//
+// CopyWords copies Length words of each of the rows (groups y) from Src at row * SrcStride to Dst at
+// row * DstStride + DstOffset. WriteHalf converts the float rows of States, Length words each, to float16 and
+// writes them to Dst at row * DstStride + DstOffset.
+
+StructuredBuffer<uint> Src;
+StructuredBuffer<float> States;
+RWStructuredBuffer<uint> Dst;
+uint Length, SrcStride, DstStride, DstOffset;
+
+[numthreads(256, 1, 1)]
+void CopyWords(uint3 groupID : SV_GroupID, uint3 threadID : SV_DispatchThreadID)
+{
+    uint i = threadID.x;
+    if (i >= Length)
+        return;
+    uint row = groupID.y;
+    Dst[row * DstStride + DstOffset + i] = Src[row * SrcStride + i];
+}
+
+[numthreads(256, 1, 1)]
+void WriteHalf(uint3 groupID : SV_GroupID, uint3 threadID : SV_DispatchThreadID)
+{
+    uint i = threadID.x;
+    if (i >= Length)
+        return;
+    uint row = groupID.y;
+    uint s = (row * Length + i) * 2;
+    Dst[row * DstStride + DstOffset + i] = F32ToF16Nearest(States[s]) | (F32ToF16Nearest(States[s + 1]) << 16);
+}
