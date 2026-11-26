@@ -122,6 +122,34 @@ namespace Doji.AI {
         }
 
         /// <summary>
+        /// Reserves GPU memory for output <paramref name="index"/>: from the next run on, its buffers hold at least a
+        /// tensor of <paramref name="shape"/> and <paramref name="dataType"/>. A smaller tensor of that output still
+        /// gets a buffer of this size, and the pool can give the buffer to another tensor once the output is freed.
+        /// This keeps a KV cache that grows in each run, as in chunked prefill, from being in memory twice during a
+        /// run (with <see cref="TryGiveInput"/> and <see cref="TakeOutput"/>). Workers of
+        /// <see cref="ModelFile.CreateWorker"/> support it.
+        /// </summary>
+        /// <returns>False if the worker does not support it.</returns>
+        public static bool TryReserveOutput(this Worker worker, int index, TensorShape shape, DataType dataType) {
+            if (WorkerStorage.GetValue(worker) is not FittedModelStorage storage) {
+                return false;
+            }
+            var model = (Model)WorkerModel.GetValue(worker);
+            storage.ReserveOutput(model.outputs[index].index, shape, dataType);
+            return true;
+        }
+
+        /// <summary>
+        /// Removes the reservation of <see cref="TryReserveOutput"/> for output <paramref name="index"/>.
+        /// </summary>
+        public static void ClearOutputReservation(this Worker worker, int index) {
+            if (WorkerStorage.GetValue(worker) is FittedModelStorage storage) {
+                var model = (Model)WorkerModel.GetValue(worker);
+                storage.ClearReservation(model.outputs[index].index);
+            }
+        }
+
+        /// <summary>
         /// Uploads <paramref name="bytes"/> to the start of <paramref name="destination"/>, in 32-bit values.
         /// </summary>
         private static unsafe void Upload(GpuUpload upload, ArraySegment<byte> bytes, ComputeBuffer destination) {

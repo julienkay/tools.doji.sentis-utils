@@ -41,6 +41,8 @@ namespace Doji.AI {
         /// <summary>Free GPU buffers of given inputs, which the next run start frees if no tensor took them.</summary>
         private readonly HashSet<ComputeTensorData> _fromInputs = new HashSet<ComputeTensorData>();
         private readonly Dictionary<int, Stack<CPUTensorData>> _cpuPool = new Dictionary<int, Stack<CPUTensorData>>();
+        /// <summary>The GPU capacity in 32-bit elements that <see cref="ReserveOutput"/> reserved, by tensor.</summary>
+        private readonly Dictionary<int, int> _reserved = new Dictionary<int, int>();
 
         public Tensor GetTensor(int index) => index == -1 ? null : _inUse[index];
 
@@ -95,31 +97,62 @@ namespace Doji.AI {
         }
 
         public Tensor AllocateTensor(TensorShape shape, DataType dataType, BackendType backendType) {
-            Tensor tensor = dataType switch {
-                DataType.Float => new Tensor<float>(shape, data: null),
-                DataType.Int => new Tensor<int>(shape, data: null),
-                DataType.Short => new Tensor<short>(shape, data: null),
-                DataType.Byte => new Tensor<byte>(shape, data: null),
-                _ => throw new NotImplementedException(),
-            };
+            return AllocateTensor(shape, dataType, backendType, -1);
+        }
+
+        /// <summary>
+        /// Allocates a tensor for the tensor <paramref name="index"/>, with the capacity that
+        /// <see cref="ReserveOutput"/> reserved for it on the GPU.
+        /// </summary>
+        private Tensor AllocateTensor(TensorShape shape, DataType dataType, BackendType backendType, int index) {
+            Tensor tensor = NewTensor(shape, dataType);
             // Short and Byte tensors pack several values in each 32-bit element.
             int count = tensor.count;
+            int capacity = index != -1 && _reserved.TryGetValue(index, out int reserved) ? Math.Max(count, reserved) : count;
             tensor.dataOnBackend = backendType switch {
-                BackendType.GPUCompute => AdoptGpu(count) ?? NewGpu(count),
+                BackendType.GPUCompute => AdoptGpu(capacity) ?? NewGpu(capacity),
                 BackendType.CPU => AdoptCpu(count) ?? new CPUTensorData(count),
                 _ => null,
             };
             return tensor;
         }
 
+        /// <summary>A tensor without data.</summary>
+        private static Tensor NewTensor(TensorShape shape, DataType dataType) => dataType switch {
+            DataType.Float => new Tensor<float>(shape, data: null),
+            DataType.Int => new Tensor<int>(shape, data: null),
+            DataType.Short => new Tensor<short>(shape, data: null),
+            DataType.Byte => new Tensor<byte>(shape, data: null),
+            _ => throw new NotImplementedException(),
+        };
+
         public Tensor AllocateTensorAndStore(int index, TensorShape shape, DataType dataType, BackendType backendType) {
             if (index == -1) {
                 return null;
             }
-            Tensor tensor = AllocateTensor(shape, dataType, backendType);
+            Tensor tensor = AllocateTensor(shape, dataType, backendType, index);
             Store(index, tensor);
             return tensor;
         }
+
+        /// <summary>
+        /// Reserves GPU buffers that hold a tensor of <paramref name="shape"/> and <paramref name="dataType"/> for the
+        /// tensor <paramref name="index"/>, from the next run on.
+        /// </summary>
+        /// <remarks>
+        /// A KV cache goes through the worker as given inputs and taken outputs, and each run concatenates the new
+        /// keys and values to it. The cache of a layer is freed after the layer, and the next layer allocates its
+        /// longer cache. Without a reservation, the freed buffer is too small for it, so during a run the old and the
+        /// new cache are both in memory: in chunked prefill, the cache grows by a whole chunk in each run. With
+        /// buffers of the final length, the next layer takes the buffer that the layer before freed. The pool can
+        /// free buffers only when a run starts, because the command buffer of a run can still use them.
+        /// </remarks>
+        public void ReserveOutput(int index, TensorShape shape, DataType dataType) {
+            _reserved[index] = NewTensor(shape, dataType).count;
+        }
+
+        /// <summary>Removes the reservation of <see cref="ReserveOutput"/> for the tensor <paramref name="index"/>.</summary>
+        public void ClearReservation(int index) => _reserved.Remove(index);
 
         public void Store(int index, Tensor result) {
             if (index != -1) {
@@ -157,6 +190,7 @@ namespace Doji.AI {
             _given.Clear();
             _inUse.Clear();
             _notOwned = new HashSet<int>(model.inputs.Select(i => i.index));
+            _reserved.Clear();
 
             var constants = new HashSet<int>();
             foreach (var constant in model.constants) {

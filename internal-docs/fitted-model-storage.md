@@ -21,6 +21,7 @@ Inference Engine's pool gives a tensor the smallest free buffer that is big enou
 - **Free what nobody used.** When a run starts, the pool frees the buffers that no tensor took during the last run. So the pool follows what the model needs now, not its all-time peak.
 - **Give an input** (`WorkerUtils.TryGiveInput`). The storage becomes the owner of an input tensor and frees it right after the last layer that reads it. Normally the caller owns inputs, so they stay alive for the whole run.
 - **Take an output** (`WorkerUtils.TakeOutput`). The caller takes an output tensor out of the storage and owns it. No copy is made.
+- **Reserve an output** (`WorkerUtils.TryReserveOutput`). From the next run on, the output gets a buffer of at least the reserved shape, even when it is smaller. Use it for a cache that grows by many tokens per run (chunked prefill): each layer's old cache is freed after the layer, and with buffers of the final length the next layer's new cache can take it. Without it, a freed buffer is too small for the next, longer cache, so every layer allocates a new one and the old and the new cache are both in memory until the next run starts. The pool cannot free buffers in the middle of a run: the run is recorded into a command buffer that still uses them.
 
 Give and take together let a KV cache go in and out of the worker while existing only once in GPU memory.
 
@@ -30,3 +31,4 @@ Give and take together let a KV cache go in and out of the worker while existing
 
 - Only workers from `ModelFile.CreateWorker` use it. `StreamingWorker` and `WorkerUtils` workers still use Inference Engine's storage.
 - On D3D12, Unity places every buffer under 32 MiB in 64 MiB heaps and does not give those heaps back. Tensors that get bigger every run leave holes in them. The pool can't fix that; see the KV cache page in tools.doji.transformers.
+- A buffer that a run frees stays in GPU memory until the GPU has run the work that uses it. If many runs are scheduled without waiting, the buffers they free add up. A caller that runs a model many times with tensors that grow, as chunked prefill does, waits for the GPU between runs.
