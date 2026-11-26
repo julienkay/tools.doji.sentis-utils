@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using Unity.InferenceEngine;
+using Layers = Unity.InferenceEngine.Layers;
 using UnityEngine;
 using static Unity.InferenceEngine.ComputeTensorData;
 
@@ -138,6 +140,45 @@ namespace Doji.AI {
         /// <c>cache_position</c>. The layer reads the first one on the CPU.</param>
         public static FunctionalTensor UpdateCache(FunctionalTensor past, FunctionalTensor states, FunctionalTensor cachePosition) {
             return FunctionalLayer.CacheUpdate(past, states, cachePosition);
+        }
+
+        /// <summary>
+        /// Replaces the Concat that appends new states to each named cache input of <paramref name="model"/>, on
+        /// axis 2 of (batch, heads, length, size), with <see cref="UpdateCache"/>, and adds the int input
+        /// <paramref name="cachePositionInput"/> of shape (tokens) that it reads: the positions of the new tokens,
+        /// as transformers' <c>cache_position</c>. With positions after the cache, the model computes what it
+        /// computed before. With positions inside a cache of fixed length, it writes the cache in place. A cache
+        /// input that another layer also reads stays as it is. Create the workers of the model after this.
+        /// </summary>
+        /// <returns>The number of replaced Concats. With none, the model gets no new input.</returns>
+        /// <exception cref="ArgumentException">The model already has an input named
+        /// <paramref name="cachePositionInput"/>.</exception>
+        public static int UseUpdateCache(Model model, ICollection<string> pastInputs, string cachePositionInput) {
+            if (model.inputs.Exists(i => i.name == cachePositionInput)) {
+                throw new ArgumentException($"The model already has an input named '{cachePositionInput}'.", nameof(cachePositionInput));
+            }
+            var graph = new GraphIndex(model);
+            var concats = new List<Layer>();
+            foreach (var input in model.inputs) {
+                if (!pastInputs.Contains(input.name) || input.shape.hasRank && input.shape.rank != 4 ||
+                    graph.Readers(input.index).Count != 1 || graph.IsOutput(input.index) ||
+                    graph.Readers(input.index)[0] is not (Layers.Concat concat, 0) ||
+                    concat.inputs.Length != 2 || concat.axis != 2 && concat.axis != -2) {
+                    continue;
+                }
+                concats.Add(concat);
+            }
+            if (concats.Count == 0) {
+                return 0;
+            }
+            int position = GraphIndex.AddInput(model, cachePositionInput, DataType.Int, new DynamicTensorShape(-1));
+            for (int i = 0; i < model.layers.Count; i++) {
+                if (concats.Contains(model.layers[i])) {
+                    var concat = model.layers[i];
+                    model.layers[i] = new Layers.CacheUpdate { outputs = new[] { concat.outputs[0] }, inputs = new[] { concat.inputs[0], concat.inputs[1], position } };
+                }
+            }
+            return concats.Count;
         }
     }
 }

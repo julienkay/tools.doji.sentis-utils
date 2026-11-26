@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using SentisFlatBuffer;
 using Unity.InferenceEngine;
+using Layers = Unity.InferenceEngine.Layers;
 using Unity.InferenceEngine.Google.FlatBuffers;
 using Unity.InferenceEngine.Layers;
 using Unity.Profiling;
@@ -111,9 +112,9 @@ namespace Doji.AI {
 
         /// <summary>
         /// The named float inputs, and the tensors that they reach, that can stay float16 with no cast: each is read
-        /// only by <see cref="CacheUpdate"/> as its cache, whose output is float16 too, or as the key or value of
-        /// <see cref="ScaledDotProductAttention"/> together with a float16 value or key, and is a model output only if
-        /// <paramref name="outputs"/> names it.
+        /// only by <see cref="CacheUpdate"/> as its cache, whose output is float16 too, as the key or value of
+        /// <see cref="ScaledDotProductAttention"/> together with a float16 value or key, or by Shape, and is a model
+        /// output only if <paramref name="outputs"/> names it.
         /// </summary>
         private static HashSet<int> NativeHalfTensors(Model model, ICollection<string> inputs, ICollection<string> outputs) {
             var readers = new Dictionary<int, List<(Layer layer, int slot)>>();
@@ -153,7 +154,7 @@ namespace Doji.AI {
                     foreach (var (layer, slot) in list) {
                         if (layer is CacheUpdate && slot == 0) {
                             open.Push(layer.outputs[0]);
-                        } else if (!(layer is ScaledDotProductAttention && (slot == 1 || slot == 2))) {
+                        } else if (!(layer is ScaledDotProductAttention && (slot == 1 || slot == 2)) && layer is not Layers.Shape) {
                             return null;
                         }
                     }

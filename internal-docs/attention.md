@@ -51,6 +51,18 @@ The source generator of Inference Engine adds the layer to the model loader and 
 
 The cache layout (batch, heads, length, size) keeps the rows of one head together, so a cache that grows cannot take new rows in place: the heads after the first one move. A cache of fixed length has room for all rows of each head, so it can.
 
+## Exported attention
+
+`Attention.UseScaledDotProductAttention` (`ModelFile.UseScaledDotProductAttention`) replaces the eager attention of an export of transformers with `ScaledDotProductAttention`, as transformers' `attn_implementation="sdpa"` computes it:
+
+1. **Find the pattern.** From each Softmax on the last axis: MatMul of the query with the key whose last two axes are swapped (a Transpose from an ONNX import, a MoveDim from `FunctionalTensor`), an optional ScalarMad (the scale, without bias), an optional mask Add, and the MatMul with the value. The middle results must be used only inside the chain.
+2. **Skip `repeat_kv`.** For grouped-query attention, the export repeats each key and value head: Unsqueeze on axis 2, Expand, Reshape. The layer reads each key head for its query heads, so the key and the value go in before the repeat. A Shape layer that reads the repeated tensor (for example the length of the keys for the mask) reads the unrepeated one instead, if only Selects of other axes than the heads read it.
+3. **Remove the rest.** The Transpose, the repeat and the eager layers are removed when nothing else reads them.
+
+So a decode step neither transposes nor repeats the cache in each layer.
+
+`Attention.UseUpdateCache` (`ModelFile.UseUpdateCache`) replaces the Concat that appends the new keys or values to each named cache input with `UpdateCache`, and adds an int input for the positions (`cache_position`). Inference Engine keeps the inputs at the indices 0 to count − 1, so each tensor from the new index on moves up by one. With positions after the cache, the model computes what the Concat did. A cache input that another layer also reads keeps its Concat.
+
 ## Limits
 
 - A model changed by slicing or flash attention can't be saved with `ModelWriter`. A model with `ScaledDotProductAttention` can.

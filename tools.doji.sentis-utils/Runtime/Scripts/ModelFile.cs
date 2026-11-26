@@ -139,6 +139,40 @@ namespace Doji.AI {
         public int UseFlashAttention() => Attention.UseFlashAttention(_model);
 
         /// <summary>
+        /// Runs each attention of the workers created after this with one <c>ScaledDotProductAttention</c> layer, as
+        /// <see cref="Attention.UseScaledDotProductAttention"/> does.
+        /// </summary>
+        /// <returns>The number of replaced attentions.</returns>
+        public int UseScaledDotProductAttention() => Attention.UseScaledDotProductAttention(_model);
+
+        /// <summary>
+        /// Writes the named cache inputs of the workers created after this with <c>UpdateCache</c> at the positions
+        /// of a new input, as <see cref="Attention.UseUpdateCache"/> does.
+        /// </summary>
+        /// <returns>The number of replaced Concats.</returns>
+        public int UseUpdateCache(ICollection<string> pastInputs, string cachePositionInput) =>
+            Attention.UseUpdateCache(_model, pastInputs, cachePositionInput);
+
+        /// <summary>
+        /// Changes the model description of the workers created after this, for example to reconnect layers or add
+        /// inputs. The weights stay in the file, so <paramref name="edit"/> must not add, remove or change
+        /// constants.
+        /// </summary>
+        /// <exception cref="InvalidOperationException"><paramref name="edit"/> changed the constants.</exception>
+        public void EditModel(Action<Model> edit) {
+            ThrowIfDisposed();
+            var constants = _model.constants.ToArray();
+            edit(_model);
+            bool same = _model.constants.Count == constants.Length;
+            for (int i = 0; same && i < constants.Length; i++) {
+                same = ReferenceEquals(_model.constants[i], constants[i]);
+            }
+            if (!same) {
+                throw new InvalidOperationException("The edit changed the constants of the model, whose weights are in the file.");
+            }
+        }
+
+        /// <summary>
         /// Makes the named inputs and outputs of the workers created after this float16, as
         /// <see cref="HalfPrecision.Apply"/> does.
         /// </summary>
