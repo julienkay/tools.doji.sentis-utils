@@ -93,8 +93,8 @@
 
 // O[m, n] = sum_k X[m, k] W[n, k], with W in the packed blocks of BlockQuant.cs. Each group computes ROWS rows n, with
 // LANES threads per row. The threads of a row take its units in turn: a unit is one 32-bit word of quantized values,
-// so neighbouring threads read neighbouring words. The VecMat kernels are for one row of X (M = 1), which they keep
-// in groupshared memory. The Gather kernels write rows of W as float32. The Tiled kernels are for many rows of X (a
+// so neighbouring threads read neighbouring words. The VecMat kernels are for one row of X (M = 1): each warp computes
+// RW rows, with units of several words per thread (see VECMAT). The Gather kernels write rows of W as float32. The Tiled kernels are for many rows of X (a
 // prompt): each group computes a tile of TILE x TILE outputs from chunks of TILE_K values of X and of W in
 // groupshared memory, so each value of W is dequantized once per tile of TILE rows of X.
 //
@@ -126,7 +126,6 @@
 #define LANES 32
 #define ROWS 4
 #define THREADS (LANES * ROWS)
-#define MAX_K 4096
 #define MT 4
 #define GATHER_THREADS 64
 
@@ -136,16 +135,15 @@ StructuredBuffer<int> Iptr;
 RWStructuredBuffer<float> Optr;
 uint M, K, N, GroupsX, Count;
 
-groupshared float xs[MAX_K];
 groupshared float partial[THREADS * MT];
 
-// f16tof32 may flush subnormal halves to zero, and K-quant scales are often subnormal.
+// f16tof32 may flush subnormal halves to zero, and K-quant scales are often subnormal. A normal half is its exponent
+// and mantissa moved to the float's positions, with the exponent bias of the float; a subnormal half is its mantissa
+// times 2^-24. Only the low 16 bits of h count. (The scales of the formats are finite: infinity and NaN don't matter.)
 float Half(uint h)
 {
-    h &= 0xFFFF;
-    bool subnormal = ((h >> 10) & 0x1F) == 0;
-    float v = subnormal ? (h & 0x3FF) * 5.9604645e-8 : f16tof32(h);
-    return (h & 0x8000) != 0 && subnormal ? -v : v;
+    float v = (h & 0x7C00) != 0 ? asfloat(((h & 0x7FFF) << 13) + 0x38000000) : (h & 0x3FF) * 5.9604645e-8;
+    return asfloat(asuint(v) | ((h & 0x8000) << 16));
 }
 
 int Int8(uint word, uint i) { return ((int)(word << (24 - 8 * i))) >> 24; }
@@ -166,11 +164,29 @@ float SumLanes(uint tid, uint lane, float value, uint slot)
     return partial[slot * THREADS + tid - lane];
 }
 
-void LoadX(uint tid)
-{
-    for (uint i = tid; i < K; i += THREADS) xs[i] = Xptr[i];
-    GroupMemoryBarrierWithGroupSync();
-}
+void LoadTablesQ8_0(uint tid, uint threads);
+void LoadTablesQ4_K(uint tid, uint threads);
+void LoadTablesQ6_K(uint tid, uint threads);
+void LoadTablesQ5_K(uint tid, uint threads);
+void LoadTablesF16(uint tid, uint threads);
+void LoadTablesQ4_0(uint tid, uint threads);
+void LoadTablesQ4_1(uint tid, uint threads);
+void LoadTablesQ5_0(uint tid, uint threads);
+void LoadTablesQ5_1(uint tid, uint threads);
+void LoadTablesQ2_K(uint tid, uint threads);
+void LoadTablesQ3_K(uint tid, uint threads);
+void LoadTablesTQ2_0(uint tid, uint threads);
+void LoadTablesIQ4_NL(uint tid, uint threads);
+void LoadTablesIQ4_XS(uint tid, uint threads);
+void LoadTablesMXFP4(uint tid, uint threads);
+void LoadTablesTQ1_0(uint tid, uint threads);
+void LoadTablesIQ2_XXS(uint tid, uint threads);
+void LoadTablesIQ2_XS(uint tid, uint threads);
+void LoadTablesIQ2_S(uint tid, uint threads);
+void LoadTablesIQ3_XXS(uint tid, uint threads);
+void LoadTablesIQ3_S(uint tid, uint threads);
+void LoadTablesIQ1_S(uint tid, uint threads);
+void LoadTablesIQ1_M(uint tid, uint threads);
 
 // ---- Q8_0 ----
 
@@ -186,8 +202,8 @@ float Q8Scale(uint row, uint block)
 // Byte i of a word, with constant shifts only: FXC (Direct3D 11) miscompiles the variable shifts of the Q4_K scales.
 uint ByteAt(uint word, uint i)
 {
-    uint4 bytes = uint4(word & 0xFF, (word >> 8) & 0xFF, (word >> 16) & 0xFF, word >> 24);
-    return bytes[i & 3];
+    i &= 3;
+    return i == 0 ? word & 0xFF : i == 1 ? (word >> 8) & 0xFF : i == 2 ? (word >> 16) & 0xFF : word >> 24;
 }
 
 // The 6-bit scale (x) and min (y) of sub-block j of the super-block at word base.
@@ -291,107 +307,6 @@ Q6Unit LoadQ6(uint n, uint u)
 // The low-bits value (i = 0..3) at kLo + i and the high one at kLo + 64 + i.
 int Q6Lo(Q6Unit unit, uint i) { return (int)((Byte(unit.ql, i) & 0xF) | (((Byte(unit.qh, i) >> unit.shiftLo) & 3) << 4)) - 32; }
 int Q6Hi(Q6Unit unit, uint i) { return (int)((Byte(unit.ql, i) >> 4) | (((Byte(unit.qh, i) >> (unit.shiftLo + 4)) & 3) << 4)) - 32; }
-
-// ---- One row of X ----
-
-[numthreads(THREADS, 1, 1)]
-void VecMatQ8_0(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
-{
-    uint lane = tid % LANES, n = Row(groupID, tid);
-    LoadX(tid);
-    float acc = 0;
-    if (n < N)
-    {
-        uint words = K / 4;
-        for (uint u = lane; u < words; u += LANES)
-        {
-            uint word = Wptr[n * words + u];
-            uint k = u * 4;
-            float dot = Int8(word, 0) * xs[k] + Int8(word, 1) * xs[k + 1] + Int8(word, 2) * xs[k + 2] + Int8(word, 3) * xs[k + 3];
-            acc += Q8Scale(n, u / 8) * dot;
-        }
-    }
-    float total = SumLanes(tid, lane, acc, 0);
-    if (lane == 0 && n < N) Optr[n] = total;
-}
-
-[numthreads(THREADS, 1, 1)]
-void VecMatQ4_K(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
-{
-    uint lane = tid % LANES, n = Row(groupID, tid);
-    LoadX(tid);
-    float acc = 0;
-    if (n < N)
-    {
-        for (uint u = lane; u < K / 8; u += LANES)
-        {
-            Q4Unit unit = LoadQ4(n, u);
-            float lo = 0, hi = 0, sumLo = 0, sumHi = 0;
-            [unroll] for (uint i = 0; i < 4; i++)
-            {
-                float a = xs[unit.k0 + i], b = xs[unit.k0 + 32 + i];
-                lo += ((unit.word >> (8 * i)) & 0xF) * a;
-                hi += ((unit.word >> (8 * i + 4)) & 0xF) * b;
-                sumLo += a;
-                sumHi += b;
-            }
-            acc += unit.d0 * lo + unit.d1 * hi - unit.m0 * sumLo - unit.m1 * sumHi;
-        }
-    }
-    float total = SumLanes(tid, lane, acc, 0);
-    if (lane == 0 && n < N) Optr[n] = total;
-}
-
-[numthreads(THREADS, 1, 1)]
-void VecMatQ6_K(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
-{
-    uint lane = tid % LANES, n = Row(groupID, tid);
-    LoadX(tid);
-    float acc = 0;
-    if (n < N)
-    {
-        for (uint u = lane; u < K / 8; u += LANES)
-        {
-            Q6Unit unit = LoadQ6(n, u);
-            float lo = 0, hi = 0;
-            [unroll] for (uint i = 0; i < 4; i++)
-            {
-                lo += Q6Lo(unit, i) * xs[unit.kLo + i];
-                hi += Q6Hi(unit, i) * xs[unit.kLo + 64 + i];
-            }
-            acc += unit.dLo * lo + unit.dHi * hi;
-        }
-    }
-    float total = SumLanes(tid, lane, acc, 0);
-    if (lane == 0 && n < N) Optr[n] = total;
-}
-
-[numthreads(THREADS, 1, 1)]
-void VecMatQ5_K(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
-{
-    uint lane = tid % LANES, n = Row(groupID, tid);
-    LoadX(tid);
-    float acc = 0;
-    if (n < N)
-    {
-        for (uint u = lane; u < K / 8; u += LANES)
-        {
-            Q5Unit unit = LoadQ5(n, u);
-            float lo = 0, hi = 0, sumLo = 0, sumHi = 0;
-            [unroll] for (uint i = 0; i < 4; i++)
-            {
-                float a = xs[unit.q4.k0 + i], b = xs[unit.q4.k0 + 32 + i];
-                lo += Q5Lo(unit, i) * a;
-                hi += Q5Hi(unit, i) * b;
-                sumLo += a;
-                sumHi += b;
-            }
-            acc += unit.q4.d0 * lo + unit.q4.d1 * hi - unit.q4.m0 * sumLo - unit.q4.m1 * sumHi;
-        }
-    }
-    float total = SumLanes(tid, lane, acc, 0);
-    if (lane == 0 && n < N) Optr[n] = total;
-}
 
 // ---- Several rows of X: MT rows at once, read from the buffer ----
 
@@ -602,6 +517,7 @@ float ValueF16(uint row, uint c)
 void Gather##FORMAT(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex) \
 { \
     uint row, c, o; \
+    LoadTables##FORMAT(tid, GATHER_THREADS); \
     if (GatherIndex(groupID, tid, row, c, o)) Optr[o] = Value##FORMAT(row, c); \
 }
 
@@ -668,25 +584,6 @@ TILED(Q5_K)
 TILED(F16)
 
 // ---- F16 ----
-
-[numthreads(THREADS, 1, 1)]
-void VecMatF16(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
-{
-    uint lane = tid % LANES, n = Row(groupID, tid);
-    LoadX(tid);
-    float acc = 0;
-    if (n < N)
-    {
-        uint words = K / 2;
-        for (uint u = lane; u < words; u += LANES)
-        {
-            uint word = Wptr[n * words + u];
-            acc += Half(word) * xs[2 * u] + Half(word >> 16) * xs[2 * u + 1];
-        }
-    }
-    float total = SumLanes(tid, lane, acc, 0);
-    if (lane == 0 && n < N) Optr[n] = total;
-}
 
 [numthreads(THREADS, 1, 1)]
 void MatMulF16(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
@@ -801,7 +698,8 @@ float4 Value4Q3_K(uint row, uint c)
 }
 
 // kvalues_iq4nl of ggml, for the 4-bit indices of IQ4_NL and IQ4_XS.
-static const float IQ4Values[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
+static const float IQ4ValuesInit[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
+groupshared float IQ4Values[16];
 
 // The table values of the low nibbles of the 4 bytes of a word.
 float4 IQ4(uint word) { return float4(IQ4Values[word & 0xF], IQ4Values[(word >> 8) & 0xF], IQ4Values[(word >> 16) & 0xF], IQ4Values[(word >> 24) & 0xF]); }
@@ -830,7 +728,8 @@ float4 Value4IQ4_XS(uint row, uint c)
 }
 
 // kvalues_mxfp4 of ggml: the E2M1 values of the 4-bit indices of MXFP4, doubled.
-static const float MXFP4Values[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+static const float MXFP4ValuesInit[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+groupshared float MXFP4Values[16];
 
 float4 MXFP4Nibbles(uint word) { return float4(MXFP4Values[word & 0xF], MXFP4Values[(word >> 8) & 0xF], MXFP4Values[(word >> 16) & 0xF], MXFP4Values[(word >> 24) & 0xF]); }
 
@@ -849,7 +748,8 @@ float ValueMXFP4(uint row, uint c) { return Value4MXFP4(row, c & ~3u)[c & 3]; }
 
 // ---- TQ1_0, TQ2_0: ternary values -1, 0, 1 ----
 
-static const uint Pow3[5] = { 1, 3, 9, 27, 81 };
+static const uint Pow3Init[5] = { 1, 3, 9, 27, 81 };
+groupshared uint Pow3[5];
 
 // Trit n of each byte of a word: the bytes hold trits in base 3 as fixed-point fractions, and the product with 3^n
 // (mod 256) brings trit n to the top.
@@ -884,7 +784,7 @@ float ValueIQ4_XS(uint row, uint c) { return Value4IQ4_XS(row, c & ~3u)[c & 3]; 
 // The grids of the IQ types of ggml (iq2xxs_grid, iq2xs_grid, iq2s_grid, iq3xxs_grid, iq3s_grid, iq1s_grid),
 // one 16-bit entry per grid point, two entries per word (entry e in the low half of word e / 2 when e is even).
 // An entry holds 8 values of 2 bits (IQ2, IQ1) or 4 values of 4 bits (IQ3): the indices into the values of the type.
-static const uint IQ2XXSGrid[128] = {
+static const uint IQ2XXSGridInit[128] = {
     0x00020000, 0x00080005, 0x0011000a, 0x00200014, 0x00280022, 0x0041002a, 0x00500044, 0x00610058,
     0x00800064, 0x008a0082, 0x010100a2, 0x01100104, 0x01400115, 0x01980184, 0x02020200, 0x02820222,
     0x04040401, 0x04210410, 0x04400424, 0x04480442, 0x04810460, 0x04900484, 0x050004a4, 0x05080502,
@@ -902,7 +802,8 @@ static const uint IQ2XXSGrid[128] = {
     0x85008460, 0x85948546, 0x86408609, 0x88028660, 0x8a118904, 0x90109004, 0x90409024, 0x911690a1,
     0x92459180, 0x94229400, 0x95519444, 0x99209881, 0xa050a002, 0xa109a085, 0xa418a200, 0xa904a850
 };
-static const uint IQ2XSGrid[256] = {
+groupshared uint IQ2XXSGrid[128];
+static const uint IQ2XSGridInit[256] = {
     0x00020000, 0x00080005, 0x0011000a, 0x00160014, 0x00200019, 0x00250022, 0x00410028, 0x00460044,
     0x00500049, 0x00550052, 0x00610058, 0x00800064, 0x00850082, 0x00910088, 0x00990094, 0x010100a0,
     0x01060104, 0x01100109, 0x01150112, 0x011a0118, 0x01240121, 0x01420140, 0x01480145, 0x01540151,
@@ -936,7 +837,8 @@ static const uint IQ2XSGrid[256] = {
     0xa008a002, 0xa020a00a, 0xa0a0a02a, 0xa159a151, 0xa200a1a6, 0xa208a202, 0xa280a22a, 0xa440a2a0,
     0xa665a495, 0xa80aa698, 0xa822a820, 0xa8a0a828, 0xa904a8a8, 0xa986a984, 0xaa2aaa28, 0xaaaaaa91
 };
-static const uint IQ2SGrid[512] = {
+groupshared uint IQ2XSGrid[256];
+static const uint IQ2SGridInit[512] = {
     0x00020000, 0x00080005, 0x0011000a, 0x00160014, 0x00200019, 0x00250022, 0x00410028, 0x00460044,
     0x00500049, 0x00550052, 0x00610058, 0x00660064, 0x00800069, 0x00850082, 0x00910088, 0x00a00094,
     0x00aa00a5, 0x01040101, 0x01090106, 0x01120110, 0x01180115, 0x01240121, 0x01420140, 0x01480145,
@@ -1002,7 +904,8 @@ static const uint IQ2SGrid[512] = {
     0xa165a140, 0xa20aa202, 0xa228a222, 0xa282a22a, 0xa28aa288, 0xa401a2a8, 0xa410a404, 0xa489a440,
     0xa500a4a4, 0xa651a519, 0xa828a80a, 0xa954a8a2, 0xaa08a986, 0xaa20aa0a, 0xaa28aa22, 0xaaaaaa88
 };
-static const uint IQ3XXSGrid[128] = {
+groupshared uint IQ2SGrid[512];
+static const uint IQ3XXSGridInit[128] = {
     0x00020000, 0x00110004, 0x00170013, 0x00220020, 0x00420031, 0x00750073, 0x01030101, 0x01120110,
     0x01250121, 0x01320130, 0x01540141, 0x02000170, 0x02040202, 0x02200211, 0x02310222, 0x02370233,
     0x02570251, 0x03010275, 0x03100307, 0x03250312, 0x04130370, 0x04440437, 0x04730457, 0x05010475,
@@ -1020,7 +923,8 @@ static const uint IQ3XXSGrid[128] = {
     0x62176161, 0x63306264, 0x64446336, 0x65526505, 0x67036633, 0x70036721, 0x70077005, 0x70327010,
     0x71267052, 0x72127140, 0x72527245, 0x73157300, 0x73607333, 0x74417421, 0x75027500, 0x76307524
 };
-static const uint IQ3SGrid[256] = {
+groupshared uint IQ3XXSGrid[128];
+static const uint IQ3SGridInit[256] = {
     0x00010000, 0x00050002, 0x00100007, 0x00120011, 0x00160014, 0x00210020, 0x00330025, 0x00420040,
     0x00470045, 0x00530051, 0x00620060, 0x00740071, 0x01000077, 0x01020101, 0x01100104, 0x01150111,
     0x01230120, 0x01310127, 0x01440135, 0x01650161, 0x02000172, 0x02050201, 0x02100207, 0x02160213,
@@ -1054,7 +958,8 @@ static const uint IQ3SGrid[256] = {
     0x70227020, 0x70407036, 0x70627054, 0x71117102, 0x71437124, 0x72017145, 0x72107204, 0x72217216,
     0x72517230, 0x73327302, 0x73537335, 0x74057401, 0x74207413, 0x75227450, 0x76027542, 0x77007631
 };
-static const uint IQ1SGrid[1024] = {
+groupshared uint IQ3SGrid[256];
+static const uint IQ1SGridInit[1024] = {
     0x00020000, 0x00080005, 0x0011000a, 0x00200015, 0x00280022, 0x0045002a, 0x00540051, 0x00650056,
     0x00820080, 0x008a0088, 0x00a00095, 0x00a800a2, 0x010400aa, 0x01110105, 0x01160114, 0x011a0119,
     0x01410125, 0x01490146, 0x01550152, 0x0161015a, 0x01660164, 0x01850168, 0x01940191, 0x01a50196,
@@ -1184,6 +1089,7 @@ static const uint IQ1SGrid[1024] = {
     0xa921a919, 0xa941a925, 0xa955a950, 0xa961a95a, 0xa969a966, 0xa996a990, 0xaa02aa00, 0xaa0aaa08,
     0xaa22aa20, 0xaa2aaa28, 0xaa54aa51, 0xaa80aa56, 0xaa88aa82, 0xaa95aa8a, 0xaaa2aaa0, 0xaaaaaaa8
 };
+groupshared uint IQ1SGrid[1024];
 
 // ---- IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S: grid points with signs ----
 
@@ -1333,6 +1239,33 @@ float4 Value4IQ1_M(uint row, uint c)
     return dl * IQ1Values(entry >> (8 * h), delta);
 }
 
+// The lookup tables of a format, copied to groupshared memory: the threads of a group read different entries,
+// which an immediate constant buffer serves one address at a time.
+#define NO_TABLES(FORMAT) void LoadTables##FORMAT(uint tid, uint threads) { }
+NO_TABLES(Q8_0)
+NO_TABLES(Q4_K)
+NO_TABLES(Q6_K)
+NO_TABLES(Q5_K)
+NO_TABLES(F16)
+NO_TABLES(Q4_0)
+NO_TABLES(Q4_1)
+NO_TABLES(Q5_0)
+NO_TABLES(Q5_1)
+NO_TABLES(Q2_K)
+NO_TABLES(Q3_K)
+NO_TABLES(TQ2_0)
+void LoadTablesIQ4_NL(uint tid, uint threads) { uint i; for (i = tid; i < 16; i += threads) IQ4Values[i] = IQ4ValuesInit[i]; GroupMemoryBarrierWithGroupSync(); }
+void LoadTablesIQ4_XS(uint tid, uint threads) { uint i; for (i = tid; i < 16; i += threads) IQ4Values[i] = IQ4ValuesInit[i]; GroupMemoryBarrierWithGroupSync(); }
+void LoadTablesMXFP4(uint tid, uint threads) { uint i; for (i = tid; i < 16; i += threads) MXFP4Values[i] = MXFP4ValuesInit[i]; GroupMemoryBarrierWithGroupSync(); }
+void LoadTablesTQ1_0(uint tid, uint threads) { uint i; for (i = tid; i < 5; i += threads) Pow3[i] = Pow3Init[i]; GroupMemoryBarrierWithGroupSync(); }
+void LoadTablesIQ2_XXS(uint tid, uint threads) { uint i; for (i = tid; i < 128; i += threads) IQ2XXSGrid[i] = IQ2XXSGridInit[i]; GroupMemoryBarrierWithGroupSync(); }
+void LoadTablesIQ2_XS(uint tid, uint threads) { uint i; for (i = tid; i < 256; i += threads) IQ2XSGrid[i] = IQ2XSGridInit[i]; GroupMemoryBarrierWithGroupSync(); }
+void LoadTablesIQ2_S(uint tid, uint threads) { uint i; for (i = tid; i < 512; i += threads) IQ2SGrid[i] = IQ2SGridInit[i]; GroupMemoryBarrierWithGroupSync(); }
+void LoadTablesIQ3_XXS(uint tid, uint threads) { uint i; for (i = tid; i < 128; i += threads) IQ3XXSGrid[i] = IQ3XXSGridInit[i]; GroupMemoryBarrierWithGroupSync(); }
+void LoadTablesIQ3_S(uint tid, uint threads) { uint i; for (i = tid; i < 256; i += threads) IQ3SGrid[i] = IQ3SGridInit[i]; GroupMemoryBarrierWithGroupSync(); }
+void LoadTablesIQ1_S(uint tid, uint threads) { uint i; for (i = tid; i < 1024; i += threads) IQ1SGrid[i] = IQ1SGridInit[i]; GroupMemoryBarrierWithGroupSync(); }
+void LoadTablesIQ1_M(uint tid, uint threads) { uint i; for (i = tid; i < 1024; i += threads) IQ1SGrid[i] = IQ1SGridInit[i]; GroupMemoryBarrierWithGroupSync(); }
+
 float ValueIQ1_S(uint row, uint c) { return Value4IQ1_S(row, c & ~3u)[c & 3]; }
 float ValueIQ1_M(uint row, uint c) { return Value4IQ1_M(row, c & ~3u)[c & 3]; }
 
@@ -1343,31 +1276,15 @@ float ValueQ5_1(uint row, uint c) { return Value4Q5_1(row, c & ~3u)[c & 3]; }
 float ValueQ2_K(uint row, uint c) { return Value4Q2_K(row, c & ~3u)[c & 3]; }
 float ValueQ3_K(uint row, uint c) { return Value4Q3_K(row, c & ~3u)[c & 3]; }
 
-float4 Xs4(uint k) { return float4(xs[k], xs[k + 1], xs[k + 2], xs[k + 3]); }
-
 float4 X4(uint i) { return float4(Xptr[i], Xptr[i + 1], Xptr[i + 2], Xptr[i + 3]); }
 
 // The threads of a row take its units of 4 values in turn.
-#define VECMAT4(FORMAT) \
-[numthreads(THREADS, 1, 1)] \
-void VecMat##FORMAT(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex) \
-{ \
-    uint lane = tid % LANES, n = Row(groupID, tid); \
-    LoadX(tid); \
-    float acc = 0; \
-    if (n < N) \
-    { \
-        for (uint u = lane; u < K / 4; u += LANES) acc += dot(Value4##FORMAT(n, 4 * u), Xs4(4 * u)); \
-    } \
-    float total = SumLanes(tid, lane, acc, 0); \
-    if (lane == 0 && n < N) Optr[n] = total; \
-}
-
 #define MATMUL4(FORMAT) \
 [numthreads(THREADS, 1, 1)] \
 void MatMul##FORMAT(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex) \
 { \
     uint lane = tid % LANES, n = Row(groupID, tid); \
+    LoadTables##FORMAT(tid, THREADS); \
     for (uint m0 = 0; m0 < M; m0 += MT) \
     { \
         float acc[MT]; \
@@ -1395,6 +1312,7 @@ void MatMul##FORMAT(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex) \
 void Tiled##FORMAT(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID, uint tid : SV_GroupIndex) \
 { \
     uint n0 = groupID.x * TILE, m0 = groupID.y * TILE; \
+    LoadTables##FORMAT(tid, TILE_SIDE * TILE_SIDE); \
     float acc[TILE_PER_THREAD][TILE_PER_THREAD]; \
     uint i, j, e; \
     [unroll] for (i = 0; i < TILE_PER_THREAD; i++) [unroll] for (j = 0; j < TILE_PER_THREAD; j++) acc[i][j] = 0; \
@@ -1432,7 +1350,236 @@ void Tiled##FORMAT(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID
     } \
 }
 
-#define KERNELS4(FORMAT) VECMAT4(FORMAT) MATMUL4(FORMAT) GATHER(FORMAT) TILED4(FORMAT)
+
+// ---- One row of X (M = 1): RW rows of W per warp ----
+
+// Each warp computes RW rows of W, and its threads take the units of a row in turn, so neighbouring threads read
+// neighbouring words. A thread reads the values of X of a unit once for all RW rows, and X is read from the buffer
+// (groupshared copies of X cost more than they saved). A unit is a few words that share their scales, so a thread
+// decodes the scales once for all its values. A unit covers at most 16 consecutive values of X: with 32, neighbouring
+// threads read X too far apart. Dot functions that read X themselves give the same loads for all RW rows, which the
+// compiler merges.
+#define RW 4
+
+struct XUnit
+{
+    float4 a, b, c, d;
+};
+
+// Units of 4 values (Value4).
+XUnit XUnit4(uint u) { XUnit x; x.a = X4(4 * u); x.b = 0; x.c = 0; x.d = 0; return x; }
+
+// Q8_0: units of one word, 4 values.
+float DotUnitQ8_0(uint row, uint u, XUnit x)
+{
+    uint word = Wptr[row * (K / 4) + u];
+    return Q8Scale(row, u / 8) * dot(float4(Int8(word, 0), Int8(word, 1), Int8(word, 2), Int8(word, 3)), x.a);
+}
+
+// Q5_K: units of one word of 4-bit values, 4 values at k0 and 4 at k0 + 32 (see LoadQ4).
+uint Q4K0(uint u) { uint w = u % 32; return (u / 32) * 256 + (w / 8) * 64 + (w % 8) * 4; }
+XUnit XUnitQ4_K(uint u) { uint k0 = Q4K0(u); XUnit x; x.a = X4(k0); x.b = X4(k0 + 32); x.c = 0; x.d = 0; return x; }
+
+XUnit XUnitQ5_K(uint u) { return XUnitQ4_K(u); }
+
+float DotUnitQ5_K(uint row, uint u, XUnit x)
+{
+    Q5Unit unit = LoadQ5(row, u);
+    float4 lo = float4(Q5Lo(unit, 0), Q5Lo(unit, 1), Q5Lo(unit, 2), Q5Lo(unit, 3));
+    float4 hi = float4(Q5Hi(unit, 0), Q5Hi(unit, 1), Q5Hi(unit, 2), Q5Hi(unit, 3));
+    return unit.q4.d0 * dot(lo, x.a) + unit.q4.d1 * dot(hi, x.b) - unit.q4.m0 * dot(x.a, 1) - unit.q4.m1 * dot(x.b, 1);
+}
+
+// F16: units of one word, 2 values.
+XUnit XUnitF16(uint u) { XUnit x; x.a = float4(Xptr[2 * u], Xptr[2 * u + 1], 0, 0); x.b = 0; x.c = 0; x.d = 0; return x; }
+float DotUnitF16(uint row, uint u, XUnit x) { uint word = Wptr[row * (K / 2) + u]; return Half(word) * x.a.x + Half(word >> 16) * x.a.y; }
+
+#define VECMAT(FORMAT, UNITS, XUNIT, DOT) \
+[numthreads(THREADS, 1, 1)] \
+void VecMat##FORMAT(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex) \
+{ \
+    uint lane = tid % LANES, n0 = Row(groupID, tid) * RW, r; \
+    LoadTables##FORMAT(tid, THREADS); \
+    float acc[RW]; \
+    [unroll] for (r = 0; r < RW; r++) acc[r] = 0; \
+    if (n0 < N) \
+    { \
+        for (uint u = lane; u < (UNITS); u += LANES) \
+        { \
+            XUnit x = XUNIT(u); \
+            [unroll] for (r = 0; r < RW; r++) acc[r] += DOT(min(n0 + r, N - 1), u, x); \
+        } \
+    } \
+    [unroll] for (r = 0; r < RW; r++) \
+    { \
+        float total = SumLanes(tid, lane, acc[r], r); \
+        if (lane == 0 && n0 + r < N) Optr[n0 + r] = total; \
+    } \
+}
+
+
+XUnit XUnit8(uint u) { XUnit x; x.a = X4(8 * u); x.b = X4(8 * u + 4); x.c = 0; x.d = 0; return x; }
+XUnit XUnitNone(uint u) { XUnit x; x.a = 0; x.b = 0; x.c = 0; x.d = 0; return x; }
+XUnit XUnit16(uint u) { XUnit x; x.a = X4(16 * u); x.b = X4(16 * u + 4); x.c = X4(16 * u + 8); x.d = X4(16 * u + 12); return x; }
+
+
+// IQ2_XXS, 16 values: grid points 2 (u % 2) and 2 (u % 2) + 1 of block ib = (u % 16) / 2.
+float DotUnit16IQ2_XXS(uint row, uint u, XUnit x)
+{
+    uint base = (row * (K / 256) + u / 16) * 17, ib = (u % 16) / 2, l = 2 * (u % 2);
+    uint q = Wptr[base + 2 * ib], aux = Wptr[base + 2 * ib + 1];
+    uint e0 = GRID_ENTRY(IQ2XXSGrid, ByteAt(q, l)), e1 = GRID_ENTRY(IQ2XXSGrid, ByteAt(q, l + 1));
+    uint s0 = KSigns((aux >> (7 * l)) & 127), s1 = KSigns((aux >> (7 * l + 7)) & 127);
+    float db = Half(Wptr[base + 16]) * (0.5 + (aux >> 28)) * 0.25;
+    return db * (dot(IQ2Values(e0) * Signs4(s0, 0), x.a) + dot(IQ2Values(e0 >> 8) * Signs4(s0, 4), x.b)
+        + dot(IQ2Values(e1) * Signs4(s1, 0), x.c) + dot(IQ2Values(e1 >> 8) * Signs4(s1, 4), x.d));
+}
+
+
+// Units of 16 values v = u % 16 of a super-block: 2 grid points of 8 values (IQ2), or 4 of 4 values (IQ3), that share
+// their scale.
+float DotUnit16IQ2_XS(uint row, uint u, XUnit x)
+{
+    uint base = (row * (K / 256) + u / 16) * 19, v = u % 16;
+    uint w = Wptr[base + v], q0 = w & 0xFFFF, q1 = w >> 16;
+    uint e0 = GRID_ENTRY(IQ2XSGrid, q0 & 511), e1 = GRID_ENTRY(IQ2XSGrid, q1 & 511);
+    uint s0 = KSigns(q0 >> 9), s1 = KSigns(q1 >> 9);
+    float db = Half(Wptr[base + 18]) * (0.5 + Nibble(base + 16, v)) * 0.25;
+    return db * (dot(IQ2Values(e0) * Signs4(s0, 0), x.a) + dot(IQ2Values(e0 >> 8) * Signs4(s0, 4), x.b)
+        + dot(IQ2Values(e1) * Signs4(s1, 0), x.c) + dot(IQ2Values(e1 >> 8) * Signs4(s1, 4), x.d));
+}
+
+float DotUnit16IQ2_S(uint row, uint u, XUnit x)
+{
+    uint base = (row * (K / 256) + u / 16) * 21, v = u % 16, b = 2 * (v % 2);
+    uint lw = Wptr[base + v / 2], sw = Wptr[base + 8 + v / 2];
+    uint qh = ByteAt(Wptr[base + 16 + v / 8], v / 2);
+    uint i0 = ByteAt(lw, b) | (((qh >> (2 * b)) & 3) << 8), i1 = ByteAt(lw, b + 1) | (((qh >> (2 * b + 2)) & 3) << 8);
+    uint e0 = GRID_ENTRY(IQ2SGrid, i0), e1 = GRID_ENTRY(IQ2SGrid, i1);
+    uint s0 = ByteAt(sw, b), s1 = ByteAt(sw, b + 1);
+    float db = Half(Wptr[base + 20]) * (0.5 + Nibble(base + 18, v)) * 0.25;
+    return db * (dot(IQ2Values(e0) * Signs4(s0, 0), x.a) + dot(IQ2Values(e0 >> 8) * Signs4(s0, 4), x.b)
+        + dot(IQ2Values(e1) * Signs4(s1, 0), x.c) + dot(IQ2Values(e1 >> 8) * Signs4(s1, 4), x.d));
+}
+
+float DotUnit16IQ3_XXS(uint row, uint u, XUnit x)
+{
+    uint base = (row * (K / 256) + u / 16) * 25, v = u % 16, l = 2 * (v % 2);
+    uint qw = Wptr[base + v], aux = Wptr[base + 16 + v / 2];
+    uint s0 = KSigns((aux >> (7 * l)) & 127), s1 = KSigns((aux >> (7 * l + 7)) & 127);
+    float db = Half(Wptr[base + 24]) * (0.5 + (aux >> 28)) * 0.5;
+    return db * (dot(IQ3XXSValues(GRID_ENTRY(IQ3XXSGrid, qw & 0xFF)) * Signs4(s0, 0), x.a)
+        + dot(IQ3XXSValues(GRID_ENTRY(IQ3XXSGrid, (qw >> 8) & 0xFF)) * Signs4(s0, 4), x.b)
+        + dot(IQ3XXSValues(GRID_ENTRY(IQ3XXSGrid, (qw >> 16) & 0xFF)) * Signs4(s1, 0), x.c)
+        + dot(IQ3XXSValues(GRID_ENTRY(IQ3XXSGrid, qw >> 24)) * Signs4(s1, 4), x.d));
+}
+
+float DotUnit16IQ3_S(uint row, uint u, XUnit x)
+{
+    uint base = (row * (K / 256) + u / 16) * 28, v = u % 16, b = 2 * (v % 2);
+    uint qw = Wptr[base + v], sw = Wptr[base + 18 + v / 2];
+    uint hb = ByteAt(Wptr[base + 16 + v / 8], v / 2) >> (4 * (v % 2));
+    uint s0 = ByteAt(sw, b), s1 = ByteAt(sw, b + 1);
+    float db = Half(Wptr[base + 27]) * (1 + 2 * Nibble(base + 26, v / 2));
+    return db * (dot(IQ3SValues(GRID_ENTRY(IQ3SGrid, (qw & 0xFF) | ((hb & 1) << 8))) * Signs4(s0, 0), x.a)
+        + dot(IQ3SValues(GRID_ENTRY(IQ3SGrid, ((qw >> 8) & 0xFF) | ((hb & 2) << 7))) * Signs4(s0, 4), x.b)
+        + dot(IQ3SValues(GRID_ENTRY(IQ3SGrid, ((qw >> 16) & 0xFF) | ((hb & 4) << 6))) * Signs4(s1, 0), x.c)
+        + dot(IQ3SValues(GRID_ENTRY(IQ3SGrid, (qw >> 24) | ((hb & 8) << 5))) * Signs4(s1, 4), x.d));
+}
+
+
+// IQ4_XS, 16 values: the low (v even) or high (v odd) nibbles of the 4 words of block ib = v / 2, v = u % 16.
+float DotUnit16IQ4_XS(uint row, uint u, XUnit x)
+{
+    uint base = (row * (K / 256) + u / 16) * 34, v = u % 16, ib = v / 2;
+    uint head = Wptr[base];
+    uint low = ByteAt(Wptr[base + 1], ib / 2);
+    low = (ib & 1) ? low >> 4 : low & 0xF;
+    uint high = ((head >> 16) >> (2 * ib)) & 3;
+    uint w0 = Wptr[base + 2 + 4 * ib], w1 = Wptr[base + 3 + 4 * ib], w2 = Wptr[base + 4 + 4 * ib], w3 = Wptr[base + 5 + 4 * ib];
+    if (v & 1) { w0 >>= 4; w1 >>= 4; w2 >>= 4; w3 >>= 4; }
+    float sum = dot(IQ4(w0), x.a) + dot(IQ4(w1), x.b) + dot(IQ4(w2), x.c) + dot(IQ4(w3), x.d);
+    return Half(head) * ((int)(low | (high << 4)) - 32) * sum;
+}
+
+// IQ4_NL and Q4_0, 16 values: the low (u even) or high (u odd) nibbles of the 4 words of block u / 2.
+float DotUnit16IQ4_NL(uint row, uint u, XUnit x)
+{
+    uint block = row * (K / 32) + u / 2;
+    uint w0 = Wptr[block * 4], w1 = Wptr[block * 4 + 1], w2 = Wptr[block * 4 + 2], w3 = Wptr[block * 4 + 3];
+    if (u & 1) { w0 >>= 4; w1 >>= 4; w2 >>= 4; w3 >>= 4; }
+    uint scale = Wptr[N * K / 8 + block / 2];
+    float sum = dot(IQ4(w0), x.a) + dot(IQ4(w1), x.b) + dot(IQ4(w2), x.c) + dot(IQ4(w3), x.d);
+    return Half((block & 1) ? scale >> 16 : scale) * sum;
+}
+
+float DotUnit16Q4_0(uint row, uint u, XUnit x)
+{
+    uint block = row * (K / 32) + u / 2;
+    uint w0 = Wptr[block * 4], w1 = Wptr[block * 4 + 1], w2 = Wptr[block * 4 + 2], w3 = Wptr[block * 4 + 3];
+    if (u & 1) { w0 >>= 4; w1 >>= 4; w2 >>= 4; w3 >>= 4; }
+    uint scale = Wptr[N * K / 8 + block / 2];
+    float sum = dot(Nibbles(w0) - 8, x.a) + dot(Nibbles(w1) - 8, x.b) + dot(Nibbles(w2) - 8, x.c) + dot(Nibbles(w3) - 8, x.d);
+    return Half((block & 1) ? scale >> 16 : scale) * sum;
+}
+
+
+// Q4_K, 4 words: words 4 + 8p + 4h .. + 3 (p = (u % 8) / 2, h = u % 2) of a super-block, 16 values of sub-block 2p (low
+// nibbles) and 16 of sub-block 2p + 1 (high nibbles), with one decoding of their scales and mins.
+float DotUnit4WQ4_K(uint row, uint u, XUnit unused)
+{
+    uint base = (row * (K / 256) + u / 8) * 36, p = (u % 8) / 2, h = u % 2;
+    uint k = (u / 8) * 256 + 64 * p + 16 * h;
+    uint head = Wptr[base];
+    uint2 sm0 = ScaleMin(base, 2 * p), sm1 = ScaleMin(base, 2 * p + 1);
+    float lo = 0, hi = 0, sumLo = 0, sumHi = 0;
+    [unroll] for (uint j = 0; j < 4; j++)
+    {
+        uint word = Wptr[base + 4 + 8 * p + 4 * h + j];
+        float4 a = X4(k + 4 * j), b = X4(k + 32 + 4 * j);
+        lo += dot(Nibbles(word), a);
+        hi += dot(Nibbles(word >> 4), b);
+        sumLo += dot(a, 1);
+        sumHi += dot(b, 1);
+    }
+    return Half(head) * (sm0.x * lo + sm1.x * hi) - Half(head >> 16) * (sm0.y * sumLo + sm1.y * sumHi);
+}
+
+// Q6_K, 4 words: words 4g .. 4g + 3 (g = u % 8) of the low bits of a super-block, which share their scales (see LoadQ6).
+float DotUnit4WQ6_K(uint row, uint u, XUnit unused)
+{
+    uint base = (row * (K / 256) + u / 8) * 53, g = u % 8, h = g / 4, b = (g % 4) * 16;
+    bool upper = b >= 32;
+    uint l = upper ? b - 32 : b;
+    uint k = (u / 8) * 256 + 128 * h + b;
+    uint scLo = h * 8 + l / 16 + (upper ? 2 : 0), scHi = scLo + 4;
+    float lo = 0, hi = 0;
+    [unroll] for (uint j = 0; j < 4; j++)
+    {
+        uint ql = Wptr[base + 4 * g + j], qh = Wptr[base + 32 + h * 8 + l / 4 + j];
+        if (upper) qh >>= 2;
+        lo += dot(Nibbles(ql) + 16 * Crumbs(qh) - 32, X4(k + 4 * j));
+        hi += dot(Nibbles(ql >> 4) + 16 * Crumbs(qh >> 4) - 32, X4(k + 64 + 4 * j));
+    }
+    float d = Half(Wptr[base + 52]);
+    return d * (Int8(Wptr[base + 48 + scLo / 4], scLo % 4) * lo + Int8(Wptr[base + 48 + scHi / 4], scHi % 4) * hi);
+}
+
+#define DOT4(FORMAT) float DotUnit4##FORMAT(uint row, uint u, XUnit x) { return dot(Value4##FORMAT(row, 4 * u), x.a); }
+#define VECMAT4(FORMAT) DOT4(FORMAT) VECMAT(FORMAT, K / 4, XUnit4, DotUnit4##FORMAT)
+
+// Units of 8 values: two calls of Value4. With FXC, this gave wrong sums for Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL, IQ4_XS,
+// MXFP4 and TQ1_0 (correct with VECMAT4), so only the formats that the tests check with it use it.
+#define DOT8(FORMAT) float DotUnit8##FORMAT(uint row, uint u, XUnit x) { return dot(Value4##FORMAT(row, 8 * u), x.a) + dot(Value4##FORMAT(row, 8 * u + 4), x.b); }
+#define VECMAT8(FORMAT) DOT8(FORMAT) VECMAT(FORMAT, K / 8, XUnit8, DotUnit8##FORMAT)
+
+VECMAT(Q8_0, K / 4, XUnit4, DotUnitQ8_0)
+VECMAT(Q4_K, K / 32, XUnitNone, DotUnit4WQ4_K)
+VECMAT(Q5_K, K / 8, XUnitQ5_K, DotUnitQ5_K)
+VECMAT(Q6_K, K / 32, XUnitNone, DotUnit4WQ6_K)
+VECMAT(F16, K / 2, XUnitF16, DotUnitF16)
+
+#define KERNELS4(FORMAT) MATMUL4(FORMAT) GATHER(FORMAT) TILED4(FORMAT)
 
 KERNELS4(Q4_0)
 KERNELS4(Q4_1)
@@ -1452,3 +1599,21 @@ KERNELS4(IQ1_M)
 KERNELS4(MXFP4)
 KERNELS4(TQ1_0)
 KERNELS4(TQ2_0)
+VECMAT(Q4_0, K / 16, XUnit16, DotUnit16Q4_0)
+VECMAT4(Q4_1)
+VECMAT4(Q5_0)
+VECMAT4(Q5_1)
+VECMAT8(Q2_K)
+VECMAT8(Q3_K)
+VECMAT(IQ4_NL, K / 16, XUnit16, DotUnit16IQ4_NL)
+VECMAT(IQ4_XS, K / 16, XUnit16, DotUnit16IQ4_XS)
+VECMAT(IQ2_XXS, K / 16, XUnit16, DotUnit16IQ2_XXS)
+VECMAT(IQ2_XS, K / 16, XUnit16, DotUnit16IQ2_XS)
+VECMAT(IQ2_S, K / 16, XUnit16, DotUnit16IQ2_S)
+VECMAT(IQ3_XXS, K / 16, XUnit16, DotUnit16IQ3_XXS)
+VECMAT(IQ3_S, K / 16, XUnit16, DotUnit16IQ3_S)
+VECMAT8(IQ1_S)
+VECMAT8(IQ1_M)
+VECMAT4(MXFP4)
+VECMAT4(TQ1_0)
+VECMAT8(TQ2_0)

@@ -111,8 +111,8 @@ namespace Unity.InferenceEngine.Layers {
 
     internal static unsafe class BlockQuantKernels {
 
-        // Rows of the weight per thread group, and the largest k that the M = 1 kernels keep in groupshared memory.
-        private const int RowsPerGroup = 4, MaxSharedK = 4096, GatherThreads = 64, Tile = 64;
+        // Warps per thread group: one row of the weight each, or VecMatRowsPerWarp rows in the M = 1 kernels.
+        private const int RowsPerGroup = 4, VecMatRowsPerWarp = 4, GatherThreads = 64, Tile = 64;
 
         /// <summary>The fewest rows of input for which the tiled kernels run instead of the MatMul kernels.</summary>
         internal static int TiledMinRows = 8;
@@ -149,8 +149,9 @@ namespace Unity.InferenceEngine.Layers {
                 tcb.DispatchCompute(tiled.shader, tiled.kernelIndex, (n + Tile - 1) / Tile, (m + Tile - 1) / Tile, 1);
                 return;
             }
-            var fn = m == 1 && k <= MaxSharedK ? Function(s_VecMat, "VecMat", format) : Function(s_MatMul, "MatMul", format);
-            var (groupsX, groupsY) = Groups((n + RowsPerGroup - 1) / RowsPerGroup);
+            var fn = m == 1 ? Function(s_VecMat, "VecMat", format) : Function(s_MatMul, "MatMul", format);
+            int rows = m == 1 ? RowsPerGroup * VecMatRowsPerWarp : RowsPerGroup;
+            var (groupsX, groupsY) = Groups((n + rows - 1) / rows);
             var cb = gpu.GetCommandBuffer();
             cb.SetComputeIntParam(fn.shader, MID, m);
             cb.SetComputeIntParam(fn.shader, KID, k);
