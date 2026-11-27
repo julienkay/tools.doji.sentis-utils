@@ -42,6 +42,14 @@
 #pragma kernel TiledQ5_1
 #pragma kernel TiledQ2_K
 #pragma kernel TiledQ3_K
+#pragma kernel VecMatIQ4_NL
+#pragma kernel VecMatIQ4_XS
+#pragma kernel MatMulIQ4_NL
+#pragma kernel MatMulIQ4_XS
+#pragma kernel GatherIQ4_NL
+#pragma kernel GatherIQ4_XS
+#pragma kernel TiledIQ4_NL
+#pragma kernel TiledIQ4_XS
 
 // O[m, n] = sum_k X[m, k] W[n, k], with W in the packed blocks of BlockQuant.cs. Each group computes ROWS rows n, with
 // LANES threads per row. The threads of a row take its units in turn: a unit is one 32-bit word of quantized values,
@@ -62,8 +70,11 @@
 //   Q5_1: 6 words per block of 32: d and m, 1 word of fifth bits, 4 words of 4-bit values.
 //   Q2_K: 21 words per block of 256: 4 words of 4-bit scales and mins, 16 words of 2-bit values, d and dmin.
 //   Q3_K: 28 words per block of 256: 8 words of high bits, 16 words of 2-bit values, 3 words of 6-bit scales, d.
+//   IQ4_NL: as Q4_0, with the 4-bit values as indices into a table of 16 values.
+//   IQ4_XS: 34 words per block of 256: d and the high bits of the scales, 1 word of low bits of the scales, 32 words
+//     of 4-bit indices (4 per block of 32).
 //
-// The formats Q4_0 to Q3_K share one set of kernels: Value4<FORMAT>(row, c) dequantizes the 4 values c .. c + 3
+// The formats Q4_0 to Q3_K, IQ4_NL and IQ4_XS share one set of kernels: Value4<FORMAT>(row, c) dequantizes the 4 values c .. c + 3
 // (c a multiple of 4), which share a scale, from one word of quantized values.
 
 #define LANES 32
@@ -743,6 +754,38 @@ float4 Value4Q3_K(uint row, uint c)
     return d * (Crumbs(q) + 4 * Bits(high) - 4);
 }
 
+// kvalues_iq4nl of ggml, for the 4-bit indices of IQ4_NL and IQ4_XS.
+static const float IQ4Values[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
+
+// The table values of the low nibbles of the 4 bytes of a word.
+float4 IQ4(uint word) { return float4(IQ4Values[word & 0xF], IQ4Values[(word >> 8) & 0xF], IQ4Values[(word >> 16) & 0xF], IQ4Values[(word >> 24) & 0xF]); }
+
+float4 Value4IQ4_NL(uint row, uint c)
+{
+    uint block = row * (K / 32) + c / 32, j = c % 32;
+    uint word = Wptr[block * 4 + (j % 16) / 4];
+    uint scale = Wptr[N * K / 8 + block / 2];
+    float d = Half((block & 1) ? scale >> 16 : scale);
+    return d * IQ4(j < 16 ? word : word >> 4);
+}
+
+// Block ib = r / 32 of the super-block: 6-bit scale with the low 4 bits in nibble ib of the word of low bits, the high
+// 2 bits in bits 2 ib of the high half of the first word.
+float4 Value4IQ4_XS(uint row, uint c)
+{
+    uint base = (row * (K / 256) + c / 256) * 34, r = c % 256;
+    uint ib = r / 32, j = r % 32;
+    uint head = Wptr[base], word = Wptr[base + 2 + ib * 4 + (j % 16) / 4];
+    uint low = ByteAt(Wptr[base + 1], ib / 2);
+    low = (ib & 1) ? low >> 4 : low & 0xF;
+    uint high = ((head >> 16) >> (2 * ib)) & 3;
+    float d = Half(head) * ((int)(low | (high << 4)) - 32);
+    return d * IQ4(j < 16 ? word : word >> 4);
+}
+
+float ValueIQ4_NL(uint row, uint c) { return Value4IQ4_NL(row, c & ~3u)[c & 3]; }
+float ValueIQ4_XS(uint row, uint c) { return Value4IQ4_XS(row, c & ~3u)[c & 3]; }
+
 float ValueQ4_0(uint row, uint c) { return Value4Q4_0(row, c & ~3u)[c & 3]; }
 float ValueQ4_1(uint row, uint c) { return Value4Q4_1(row, c & ~3u)[c & 3]; }
 float ValueQ5_0(uint row, uint c) { return Value4Q5_0(row, c & ~3u)[c & 3]; }
@@ -847,3 +890,5 @@ KERNELS4(Q5_0)
 KERNELS4(Q5_1)
 KERNELS4(Q2_K)
 KERNELS4(Q3_K)
+KERNELS4(IQ4_NL)
+KERNELS4(IQ4_XS)

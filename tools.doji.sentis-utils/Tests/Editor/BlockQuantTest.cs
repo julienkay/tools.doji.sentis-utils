@@ -17,7 +17,7 @@ namespace Doji.AI.Editor.Tests {
         private static readonly BlockQuantFormat[] Formats = {
             BlockQuantFormat.Q8_0, BlockQuantFormat.Q4_K, BlockQuantFormat.Q6_K, BlockQuantFormat.Q5_K, BlockQuantFormat.F16,
             BlockQuantFormat.Q4_0, BlockQuantFormat.Q4_1, BlockQuantFormat.Q5_0, BlockQuantFormat.Q5_1, BlockQuantFormat.Q2_K,
-            BlockQuantFormat.Q3_K,
+            BlockQuantFormat.Q3_K, BlockQuantFormat.IQ4_NL, BlockQuantFormat.IQ4_XS,
         };
 
         // 37 rows: not a multiple of the 4 rows of a GPU thread group.
@@ -57,6 +57,8 @@ namespace Doji.AI.Editor.Tests {
                         break;
                     case BlockQuantFormat.Q4_0:
                     case BlockQuantFormat.Q5_0:
+                    case BlockQuantFormat.IQ4_NL:
+                    case BlockQuantFormat.IQ4_XS:
                         SetHalf(bytes, o, scale);
                         break;
                     case BlockQuantFormat.Q4_1:
@@ -246,9 +248,39 @@ namespace Doji.AI.Editor.Tests {
                         }
                     }
                     break;
+                case BlockQuantFormat.IQ4_NL:
+                    // dequantize_row_iq4_nl: d, qs[16].
+                    for (int b = 0; b < count / 32; b++) {
+                        int o = b * 18;
+                        float d = Half(q, o);
+                        for (int j = 0; j < 16; j++) {
+                            y[b * 32 + j] = d * IQ4Values[q[o + 2 + j] & 0xF];
+                            y[b * 32 + j + 16] = d * IQ4Values[q[o + 2 + j] >> 4];
+                        }
+                    }
+                    break;
+                case BlockQuantFormat.IQ4_XS:
+                    // dequantize_row_iq4_xs: d, scales_h, scales_l[4], qs[128].
+                    for (int b = 0; b < count / 256; b++) {
+                        int o = b * 136, qs = o + 8;
+                        float d = Half(q, o);
+                        int scalesH = q[o + 2] | (q[o + 3] << 8);
+                        for (int ib = 0; ib < 8; ib++, qs += 16) {
+                            int ls = ((q[o + 4 + ib / 2] >> (4 * (ib % 2))) & 0xF) | (((scalesH >> (2 * ib)) & 3) << 4);
+                            float dl = d * (ls - 32);
+                            for (int j = 0; j < 16; j++) {
+                                y[b * 256 + ib * 32 + j] = dl * IQ4Values[q[qs + j] & 0xF];
+                                y[b * 256 + ib * 32 + j + 16] = dl * IQ4Values[q[qs + j] >> 4];
+                            }
+                        }
+                    }
+                    break;
             }
             return y;
         }
+
+        // kvalues_iq4nl of ggml-common.h.
+        private static readonly int[] IQ4Values = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
 
         private static void ScaleMinK4(int j, byte[] q, int o, out int d, out int m) {
             if (j < 4) {
@@ -348,6 +380,8 @@ namespace Doji.AI.Editor.Tests {
             Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.Q4_1, 64, 3), Is.EqualTo(6 * 20));
             Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.Q2_K, 256, 3), Is.EqualTo(3 * 84));
             Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.Q3_K, 512, 3), Is.EqualTo(6 * 112));
+            Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.IQ4_NL, 32, 1), Is.EqualTo(20));
+            Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.IQ4_XS, 256, 3), Is.EqualTo(3 * 136));
             Assert.Throws<ArgumentException>(() => BlockQuant.Pack(BlockQuantFormat.Q8_0, new byte[33], 32, 1));
         }
 

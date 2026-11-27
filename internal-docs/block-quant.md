@@ -6,7 +6,7 @@ The F16 format holds plain float16 values in the same layers. A float16 weight t
 
 ## Formats
 
-`BlockQuantFormat` has the ggml types that GGUF files use: Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K and F16. Q4_K_M files hold Q4_K, Q5_K, Q6_K and Q8_0 tensors. Q2_K and Q3_K files also hold Q2_K and Q3_K tensors. Q4_0, Q4_1, Q5_0 and Q5_1 are the older ggml types, and many GGUF files still use them. A weight has n rows of k values, as a linear layer of n outputs and k inputs, which is the layout of GGUF files and of `torch.nn.Linear`. k must be a multiple of the block size (32 for Q8_0, Q4_0, Q4_1, Q5_0 and Q5_1, 256 for the K-quants, 2 for F16).
+`BlockQuantFormat` has the ggml types that GGUF files use: Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS and F16. Q4_K_M files hold Q4_K, Q5_K, Q6_K and Q8_0 tensors. Q2_K and Q3_K files also hold Q2_K and Q3_K tensors. Q4_0, Q4_1, Q5_0 and Q5_1 are the older ggml types, and many GGUF files still use them. IQ4_NL and IQ4_XS hold 4-bit indices into a table of 16 non-uniform values (`kvalues_iq4nl`). Q2_K and Q3_K_M files of Qwen2.5 hold IQ4_NL tensors for the matrices whose rows are not a multiple of 256. A weight has n rows of k values, as a linear layer of n outputs and k inputs, which is the layout of GGUF files and of `torch.nn.Linear`. k must be a multiple of the block size (32 for Q8_0, Q4_0, Q4_1, Q5_0, Q5_1 and IQ4_NL, 256 for the K-quants and IQ4_XS, 2 for F16).
 
 `BlockQuant.Pack` turns ggml blocks into an int tensor that compute shaders read as 32-bit words:
 
@@ -23,6 +23,8 @@ The F16 format holds plain float16 values in the same layers. A float16 weight t
 | Q5_1 | 24 bytes: float16 scale and min, 4 bytes of fifth bits, 16 bytes of 4-bit values | The blocks as they are. |
 | Q2_K | 84 bytes: 16 bytes of 4-bit scales and mins, 64 bytes of 2-bit values, d, dmin | The blocks as they are. |
 | Q3_K | 110 bytes: 32 bytes of high bits, 64 bytes of 2-bit values, 12 bytes of 6-bit scales, d | Each block and 2 zero bytes (28 words). |
+| IQ4_NL | 18 bytes: float16 scale, 16 bytes of 4-bit indices | All 4-bit indices (16 bytes per block), then all scales, as Q4_0. |
+| IQ4_XS | 136 bytes: d, 2 bytes of high scale bits, 4 bytes of low scale bits, 128 bytes of 4-bit indices | The blocks as they are. |
 
 ## Layers
 
@@ -40,7 +42,7 @@ Both are in `Unity.InferenceEngine.Layers` with `[Operator]`, so a `.sentis` fil
 - `Tiled*` for 8 rows of input or more (a prompt): each group of 16 x 16 threads computes a tile of 64 x 64 outputs. For each chunk of 16 values of k, the group writes 64 rows of the input and 64 dequantized rows of W to groupshared memory, and each thread adds 4 x 4 products per value. So each value of W is dequantized once per 64 input rows, not once per 4. `Value*(row, c)` dequantizes one value, as `Gather*` does.
 - `Gather*`: one thread per output value.
 
-Q4_0, Q4_1, Q5_0, Q5_1, Q2_K and Q3_K share one set of kernels (the `KERNELS4` macro). Each format has `Value4*(row, c)`, which dequantizes 4 consecutive values from one word of quantized values; the 4 values share a scale in all these formats. The `VecMat*` and `MatMul*` kernels take units of 4 values in turn, the tiled kernels write 4 values of W to groupshared memory at a time, and `Gather*` picks one of the 4. The kernels of the other formats were written first and read a word of 8 values (K-quants) per unit.
+Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, IQ4_NL and IQ4_XS share one set of kernels (the `KERNELS4` macro). Each format has `Value4*(row, c)`, which dequantizes 4 consecutive values from one word of quantized values; the 4 values share a scale in all these formats. The `VecMat*` and `MatMul*` kernels take units of 4 values in turn, the tiled kernels write 4 values of W to groupshared memory at a time, and `Gather*` picks one of the 4. The kernels of the other formats were written first and read a word of 8 values (K-quants) per unit.
 
 The `MatMul*` kernels read each value of W once per 4 input rows. A prompt chunk of 256 rows through a large head (Qwen2.5, 151936 x 896) was then one dispatch of several seconds, and Windows reset the GPU (D3D12 `887a0006`, device removed). The tiled kernels finish that dispatch in a small part of the time.
 
