@@ -17,7 +17,8 @@ namespace Doji.AI.Editor.Tests {
         private static readonly BlockQuantFormat[] Formats = {
             BlockQuantFormat.Q8_0, BlockQuantFormat.Q4_K, BlockQuantFormat.Q6_K, BlockQuantFormat.Q5_K, BlockQuantFormat.F16,
             BlockQuantFormat.Q4_0, BlockQuantFormat.Q4_1, BlockQuantFormat.Q5_0, BlockQuantFormat.Q5_1, BlockQuantFormat.Q2_K,
-            BlockQuantFormat.Q3_K, BlockQuantFormat.IQ4_NL, BlockQuantFormat.IQ4_XS,
+            BlockQuantFormat.Q3_K, BlockQuantFormat.IQ4_NL, BlockQuantFormat.IQ4_XS, BlockQuantFormat.IQ2_XXS,
+            BlockQuantFormat.IQ2_XS, BlockQuantFormat.IQ2_S, BlockQuantFormat.IQ3_XXS, BlockQuantFormat.IQ3_S,
         };
 
         // 37 rows: not a multiple of the 4 rows of a GPU thread group.
@@ -59,6 +60,11 @@ namespace Doji.AI.Editor.Tests {
                     case BlockQuantFormat.Q5_0:
                     case BlockQuantFormat.IQ4_NL:
                     case BlockQuantFormat.IQ4_XS:
+                    case BlockQuantFormat.IQ2_XXS:
+                    case BlockQuantFormat.IQ2_XS:
+                    case BlockQuantFormat.IQ2_S:
+                    case BlockQuantFormat.IQ3_XXS:
+                    case BlockQuantFormat.IQ3_S:
                         SetHalf(bytes, o, scale);
                         break;
                     case BlockQuantFormat.Q4_1:
@@ -275,9 +281,110 @@ namespace Doji.AI.Editor.Tests {
                         }
                     }
                     break;
+                case BlockQuantFormat.IQ2_XXS:
+                    // dequantize_row_iq2_xxs: d, qs[64] as 8 pairs of words: 4 grid indices, then 4 sign indices and a scale.
+                    for (int b = 0; b < count / 256; b++) {
+                        int o = b * 66;
+                        float d = Half(q, o);
+                        for (int ib = 0; ib < 8; ib++) {
+                            uint g = BitConverter.ToUInt32(q, o + 2 + 8 * ib), aux = BitConverter.ToUInt32(q, o + 6 + 8 * ib);
+                            float db = d * (0.5f + (aux >> 28)) * 0.25f;
+                            for (int l = 0; l < 4; l++) {
+                                int entry = GridEntry(IQGridsReference.IQ2XXS, (int)((g >> (8 * l)) & 0xFF));
+                                int signs = KSigns((int)((aux >> (7 * l)) & 127));
+                                for (int j = 0; j < 8; j++) {
+                                    y[b * 256 + ib * 32 + l * 8 + j] = db * IQ2Map[(entry >> (2 * j)) & 3] * Sign(signs, j);
+                                }
+                            }
+                        }
+                    }
+                    break;
+                case BlockQuantFormat.IQ2_XS:
+                    // dequantize_row_iq2_xs: d, qs[32] (9-bit grid index, 7-bit sign index), scales[8].
+                    for (int b = 0; b < count / 256; b++) {
+                        int o = b * 74;
+                        float d = Half(q, o);
+                        for (int e = 0; e < 32; e++) {
+                            int qs = q[o + 2 + 2 * e] | (q[o + 3 + 2 * e] << 8), s = e / 2;
+                            float db = d * (0.5f + ((q[o + 66 + s / 2] >> (4 * (s & 1))) & 0xF)) * 0.25f;
+                            int entry = GridEntry(IQGridsReference.IQ2XS, qs & 511), signs = KSigns(qs >> 9);
+                            for (int j = 0; j < 8; j++) {
+                                y[b * 256 + e * 8 + j] = db * IQ2Map[(entry >> (2 * j)) & 3] * Sign(signs, j);
+                            }
+                        }
+                    }
+                    break;
+                case BlockQuantFormat.IQ2_S:
+                    // dequantize_row_iq2_s: d, qs[32], signs[32], qh[8], scales[8].
+                    for (int b = 0; b < count / 256; b++) {
+                        int o = b * 82;
+                        float d = Half(q, o);
+                        for (int e = 0; e < 32; e++) {
+                            int s = e / 2;
+                            float db = d * (0.5f + ((q[o + 74 + s / 2] >> (4 * (s & 1))) & 0xF)) * 0.25f;
+                            int index = q[o + 2 + e] | (((q[o + 66 + e / 4] >> (2 * (e % 4))) & 3) << 8);
+                            int entry = GridEntry(IQGridsReference.IQ2S, index);
+                            for (int j = 0; j < 8; j++) {
+                                y[b * 256 + e * 8 + j] = db * IQ2Map[(entry >> (2 * j)) & 3] * Sign(q[o + 34 + e], j);
+                            }
+                        }
+                    }
+                    break;
+                case BlockQuantFormat.IQ3_XXS:
+                    // dequantize_row_iq3_xxs: d, qs[64] (grid indices), 8 words of 4 sign indices and a scale.
+                    for (int b = 0; b < count / 256; b++) {
+                        int o = b * 98;
+                        float d = Half(q, o);
+                        for (int ib = 0; ib < 8; ib++) {
+                            uint aux = BitConverter.ToUInt32(q, o + 66 + 4 * ib);
+                            float db = d * (0.5f + (aux >> 28)) * 0.5f;
+                            for (int l = 0; l < 4; l++) {
+                                int signs = KSigns((int)((aux >> (7 * l)) & 127));
+                                for (int h = 0; h < 2; h++) {
+                                    int entry = GridEntry(IQGridsReference.IQ3XXS, q[o + 2 + ib * 8 + l * 2 + h]);
+                                    for (int j = 0; j < 4; j++) {
+                                        y[b * 256 + ib * 32 + l * 8 + h * 4 + j] = db * IQ3XXSMap[(entry >> (4 * j)) & 0xF] * Sign(signs, h * 4 + j);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    break;
+                case BlockQuantFormat.IQ3_S:
+                    // dequantize_row_iq3_s: d, qs[64], qh[8], signs[32], scales[4].
+                    for (int b = 0; b < count / 256; b++) {
+                        int o = b * 110;
+                        float d = Half(q, o);
+                        for (int e = 0; e < 64; e++) {
+                            int ib = e / 8;
+                            float db = d * (1 + 2 * ((q[o + 106 + ib / 2] >> (4 * (ib & 1))) & 0xF));
+                            int index = q[o + 2 + e] | (((q[o + 66 + e / 8] >> (e % 8)) & 1) << 8);
+                            int entry = GridEntry(IQGridsReference.IQ3S, index);
+                            for (int j = 0; j < 4; j++) {
+                                y[b * 256 + e * 4 + j] = db * (2 * ((entry >> (4 * j)) & 0xF) + 1) * Sign(q[o + 74 + e / 2], (e & 1) * 4 + j);
+                            }
+                        }
+                    }
+                    break;
             }
             return y;
         }
+
+        // The grid values of the IQ2 and IQ3_XXS types, entry e of a grid, and the signs of ksigns_iq2xs.
+        private static readonly float[] IQ2Map = { 8, 25, 43 };
+        private static readonly float[] IQ3XXSMap = { 4, 12, 20, 28, 36, 44, 52, 62 };
+
+        private static int GridEntry(uint[] grid, int e) => (int)((grid[e >> 1] >> (16 * (e & 1))) & 0xFFFF);
+
+        private static int KSigns(int index) {
+            int bits = 0;
+            for (int i = index; i != 0; i >>= 1) {
+                bits += i & 1;
+            }
+            return index | ((bits & 1) << 7);
+        }
+
+        private static float Sign(int signs, int j) => ((signs >> j) & 1) != 0 ? -1f : 1f;
 
         // kvalues_iq4nl of ggml-common.h.
         private static readonly int[] IQ4Values = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
@@ -382,6 +489,8 @@ namespace Doji.AI.Editor.Tests {
             Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.Q3_K, 512, 3), Is.EqualTo(6 * 112));
             Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.IQ4_NL, 32, 1), Is.EqualTo(20));
             Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.IQ4_XS, 256, 3), Is.EqualTo(3 * 136));
+            Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.IQ2_XXS, 256, 3), Is.EqualTo(3 * 68));
+            Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.IQ3_S, 512, 3), Is.EqualTo(6 * 112));
             Assert.Throws<ArgumentException>(() => BlockQuant.Pack(BlockQuantFormat.Q8_0, new byte[33], 32, 1));
         }
 
