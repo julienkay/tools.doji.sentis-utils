@@ -1554,7 +1554,17 @@ groupshared float4 tileW4[TILE_K * TROW];
 // threads read neighbouring float4s. For each chunk of TILE_K values of k, the group writes the chunk of X and the
 // dequantized chunk of W to groupshared memory, 4 rows (of X) or 4 columns (of W) per float4, so a thread reads 4
 // values at a time. Each thread dequantizes 4 x 4 values of W: TSIDE x TSIDE equals (TILE / 4) x (TILE_K / 4).
-// 128 x 64 tiles and TILE_K = 32 were slower. K is a multiple of TILE_K.
+// 128 x 64 and 128 x 128 tiles, and TILE_K = 32, were slower. K is a multiple of TILE_K. Each thread loads the next chunk into
+// registers before it computes with the current one, so the loads and the dequantization overlap the products.
+#define X_SLOTS (TILE_K * TILE / 4 / (TSIDE * TSIDE))
+#define X_SLOT_ROWS (TSIDE * TSIDE / TILE_K)
+#define TILE_LOAD(FORMAT, KC) \
+    [unroll] for (e = 0; e < X_SLOTS; e++) \
+    { \
+        uint m = m0 + 4 * (xr4 + e * X_SLOT_ROWS); \
+        [unroll] for (i = 0; i < 4; i++) xv[e][i] = m + i < M ? Xptr[(m + i) * K + (KC) + xk] : 0; \
+    } \
+    [unroll] for (i = 0; i < 4; i++) w[i] = Value4##FORMAT(min(n + i, N - 1), (KC) + 4 * k4);
 #define TILED4(FORMAT) \
 [numthreads(TSIDE, TSIDE, 1)] \
 void Tiled##FORMAT(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID, uint tid : SV_GroupIndex) \
@@ -1564,22 +1574,16 @@ void Tiled##FORMAT(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID
     float4 acc[TT][2]; \
     uint i, e; \
     [unroll] for (i = 0; i < TT; i++) { acc[i][0] = 0; acc[i][1] = 0; } \
+    uint k4 = tid % (TILE_K / 4), n4 = tid / (TILE_K / 4), n = n0 + 4 * n4; \
+    uint xk = tid % TILE_K, xr4 = tid / TILE_K; \
+    float4 xv[X_SLOTS], w[4]; \
+    TILE_LOAD(FORMAT, 0) \
     for (uint k0 = 0; k0 < K; k0 += TILE_K) \
     { \
-        for (e = tid; e < TILE_K * TILE / 4; e += TSIDE * TSIDE) \
-        { \
-            uint kk = e % TILE_K, r4 = e / TILE_K, m = m0 + 4 * r4; \
-            float4 v; \
-            [unroll] for (i = 0; i < 4; i++) v[i] = m + i < M ? Xptr[(m + i) * K + k0 + kk] : 0; \
-            tileX4[kk * TROW + r4] = v; \
-        } \
-        { \
-            uint k4 = tid % (TILE_K / 4), n4 = tid / (TILE_K / 4), n = n0 + 4 * n4, c = k0 + 4 * k4; \
-            float4 w0 = Value4##FORMAT(min(n, N - 1), c), w1 = Value4##FORMAT(min(n + 1, N - 1), c); \
-            float4 w2 = Value4##FORMAT(min(n + 2, N - 1), c), w3 = Value4##FORMAT(min(n + 3, N - 1), c); \
-            [unroll] for (i = 0; i < 4; i++) tileW4[(4 * k4 + i) * TROW + n4] = float4(w0[i], w1[i], w2[i], w3[i]); \
-        } \
+        [unroll] for (e = 0; e < X_SLOTS; e++) tileX4[xk * TROW + xr4 + e * X_SLOT_ROWS] = xv[e]; \
+        [unroll] for (i = 0; i < 4; i++) tileW4[(4 * k4 + i) * TROW + n4] = float4(w[0][i], w[1][i], w[2][i], w[3][i]); \
         GroupMemoryBarrierWithGroupSync(); \
+        if (k0 + TILE_K < K) { TILE_LOAD(FORMAT, k0 + TILE_K) } \
         [unroll] for (uint kk = 0; kk < TILE_K; kk++) \
         { \
             float4 a0 = tileX4[kk * TROW + threadID.y], a1 = tileX4[kk * TROW + TSIDE + threadID.y]; \

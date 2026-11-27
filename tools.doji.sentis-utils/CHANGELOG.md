@@ -42,7 +42,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Changed
 
-- `BlockQuant.MatMul` with 8 rows of input or more (a prompt) is faster for all formats. The tiled kernels keep the tiles in groupshared memory as float4 values, and each thread computes 8 x 8 outputs.
+- `BlockQuant.MatMul` with 8 rows of input or more (a prompt) is faster for all formats. The tiled kernels keep the tiles in groupshared memory as float4 values, each thread computes 8 x 8 outputs, and each thread loads the next chunk of the input and the weights while it computes with the current one.
 - The float16 outputs of `HalfPrecision.Apply` round to the nearest float16, with ties to even, as torch's `.half()`. Before, they could round toward zero: on an NVIDIA GPU with D3D, values came out one float16 step too small.
 - `Ops.TakeOwnership` and `Ops.WaveOwnership` throw an `ObjectDisposedException` for a disposed tensor.
 - `ModelFile.CreateWorker` and `WorkerUtils.CreateWorkerWithWeightsOnGpu` upload the weights through two small staging buffers and a copy kernel. Before, each upload used `ComputeBuffer.SetData`, whose staging memory the graphics driver frees only some frames later, so loading a model without frames between needed RAM for all of its weights at once.
