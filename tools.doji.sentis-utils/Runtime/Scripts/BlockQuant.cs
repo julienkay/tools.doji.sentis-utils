@@ -117,7 +117,7 @@ namespace Unity.InferenceEngine.Layers {
         /// <summary>The fewest rows of input for which the tiled kernels run instead of the MatMul kernels.</summary>
         internal static int TiledMinRows = 8;
 
-        private const int FormatCount = (int)BlockQuantFormat.MXFP4 + 1;
+        private const int FormatCount = (int)BlockQuantFormat.TQ2_0 + 1;
 
         private static ComputeShader s_Shader;
         private static readonly ComputeFunction[] s_MatMul = new ComputeFunction[FormatCount], s_VecMat = new ComputeFunction[FormatCount],
@@ -290,6 +290,10 @@ namespace Doji.AI {
         IQ1_M = 19,
         /// <summary>Blocks of 32 values: a power-of-two scale (E8M0) and 32 4-bit E2M1 values.</summary>
         MXFP4 = 20,
+        /// <summary>Super-blocks of 256 ternary values (-1, 0, 1), 5 or 4 per byte in base 3, and a float16 scale.</summary>
+        TQ1_0 = 21,
+        /// <summary>Super-blocks of 256 ternary values (-1, 0, 1), 2 bits each, and a float16 scale.</summary>
+        TQ2_0 = 22,
     }
 
     /// <summary>
@@ -306,7 +310,7 @@ namespace Doji.AI {
     /// <item>Q5_0: the 4-bit values of all blocks (16 bytes each), then the fifth bits of all blocks (4 bytes
     /// each), then the float16 scales of all blocks.</item>
     /// <item>Q4_1, Q5_1, Q2_K, Q4_K, Q5_K and IQ4_XS: the ggml blocks (20, 24, 84, 144, 176 and 136 bytes) as they are.</item>
-    /// <item>Q3_K and Q6_K: the ggml blocks (110 and 210 bytes), each followed by 2 zero bytes.</item>
+    /// <item>Q3_K, Q6_K, TQ1_0 and TQ2_0: the ggml blocks (110, 210, 54 and 66 bytes), each followed by 2 zero bytes.</item>
     /// <item>IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ1_S: each ggml block (66, 74, 82, 98, 110 and 50 bytes) with its
     /// float16 scale d moved from the start to the end, followed by 2 zero bytes, so the other bytes start on a whole int.</item>
     /// <item>IQ1_M: the ggml blocks (56 bytes) as they are.</item>
@@ -346,12 +350,16 @@ namespace Doji.AI {
             BlockQuantFormat.IQ1_S => 50,
             BlockQuantFormat.IQ1_M => 56,
             BlockQuantFormat.MXFP4 => 17,
+            BlockQuantFormat.TQ1_0 => 54,
+            BlockQuantFormat.TQ2_0 => 66,
             _ => throw new ArgumentOutOfRangeException(nameof(format)),
         };
 
         private static int PackedBlockBytes(BlockQuantFormat format) => format switch {
             BlockQuantFormat.Q6_K => 212,
             BlockQuantFormat.Q3_K => 112,
+            BlockQuantFormat.TQ1_0 => 56,
+            BlockQuantFormat.TQ2_0 => 68,
             BlockQuantFormat.IQ2_XXS or BlockQuantFormat.IQ2_XS or BlockQuantFormat.IQ2_S or BlockQuantFormat.IQ3_XXS or
                 BlockQuantFormat.IQ3_S or BlockQuantFormat.IQ1_S => GgmlBlockBytes(format) + 2,
             _ => GgmlBlockBytes(format),
@@ -508,6 +516,20 @@ namespace Doji.AI {
                     }
                     break;
                 }
+                case BlockQuantFormat.TQ1_0: {
+                    int blocks = k / 256;
+                    for (int b = 0; b < blocks; b++) {
+                        DequantizeTQ1(packed + ((long)row * blocks + b) * 56, destination + b * 256);
+                    }
+                    break;
+                }
+                case BlockQuantFormat.TQ2_0: {
+                    int blocks = k / 256;
+                    for (int b = 0; b < blocks; b++) {
+                        DequantizeTQ2(packed + ((long)row * blocks + b) * 68, destination + b * 256);
+                    }
+                    break;
+                }
                 case BlockQuantFormat.IQ4_NL: {
                     int blocks = k / 32;
                     byte* qs = packed + (long)row * blocks * 16;
@@ -613,6 +635,42 @@ namespace Doji.AI {
                 int hi = (qs[j] >> 4) | (int)((high >> (j + 16)) & 1) << 4;
                 y[j] = d * lo + m;
                 y[j + 16] = d * hi + m;
+            }
+        }
+
+        // The trit of a byte that holds trits in base 3 as a fixed-point fraction, after the byte is multiplied by 3^n
+        // (mod 256) to bring trit n to the top: -1, 0 or 1.
+        private static int Trit(int b, int pow3) => ((((b * pow3) & 0xFF) * 3) >> 8) - 1;
+
+        // dequantize_row_tq1_0: qs[48] (5 trits per byte: the first 32 bytes give values n * 32 + m, the next 16 bytes
+        // values 160 + n * 16 + m), qh[4] (4 trits per byte, values 240 + n * 4 + m), d.
+        private static void DequantizeTQ1(byte* block, float* y) {
+            float d = math.f16tof32(*(ushort*)(block + 52));
+            int pow3 = 1;
+            for (int n = 0; n < 5; n++, pow3 *= 3) {
+                for (int m = 0; m < 32; m++) {
+                    y[n * 32 + m] = d * Trit(block[m], pow3);
+                }
+                for (int m = 0; m < 16; m++) {
+                    y[160 + n * 16 + m] = d * Trit(block[32 + m], pow3);
+                }
+                if (n < 4) {
+                    for (int m = 0; m < 4; m++) {
+                        y[240 + n * 4 + m] = d * Trit(block[48 + m], pow3);
+                    }
+                }
+            }
+        }
+
+        // dequantize_row_tq2_0: qs[64] (value j * 128 + l * 32 + m is crumb l of byte j * 32 + m, minus 1), d.
+        private static void DequantizeTQ2(byte* block, float* y) {
+            float d = math.f16tof32(*(ushort*)(block + 64));
+            for (int j = 0; j < 2; j++) {
+                for (int l = 0; l < 4; l++) {
+                    for (int m = 0; m < 32; m++) {
+                        y[j * 128 + l * 32 + m] = d * (((block[j * 32 + m] >> (2 * l)) & 3) - 1);
+                    }
+                }
             }
         }
 
@@ -728,7 +786,7 @@ namespace Doji.AI {
         }
 
         internal static void Validate(BlockQuantFormat format, Tensor<int> weight, int k, int n) {
-            if (format < BlockQuantFormat.Q8_0 || format > BlockQuantFormat.MXFP4) {
+            if (format < BlockQuantFormat.Q8_0 || format > BlockQuantFormat.TQ2_0) {
                 throw new NotSupportedException($"Unknown block format {(int)format}.");
             }
             if (!Fits(format, k) || weight == null || weight.shape.length * 4L != PackedByteCount(format, k, n)) {
@@ -837,7 +895,9 @@ namespace Doji.AI {
                         break;
                     }
                     case BlockQuantFormat.Q6_K:
-                    case BlockQuantFormat.Q3_K: {
+                    case BlockQuantFormat.Q3_K:
+                    case BlockQuantFormat.TQ1_0:
+                    case BlockQuantFormat.TQ2_0: {
                         int bytes = GgmlBlockBytes(Format);
                         for (int b = 0; b < blocks; b++) {
                             long i = (long)row * blocks + b;

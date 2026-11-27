@@ -82,6 +82,14 @@
 #pragma kernel MatMulMXFP4
 #pragma kernel GatherMXFP4
 #pragma kernel TiledMXFP4
+#pragma kernel VecMatTQ1_0
+#pragma kernel MatMulTQ1_0
+#pragma kernel GatherTQ1_0
+#pragma kernel TiledTQ1_0
+#pragma kernel VecMatTQ2_0
+#pragma kernel MatMulTQ2_0
+#pragma kernel GatherTQ2_0
+#pragma kernel TiledTQ2_0
 
 // O[m, n] = sum_k X[m, k] W[n, k], with W in the packed blocks of BlockQuant.cs. Each group computes ROWS rows n, with
 // LANES threads per row. The threads of a row take its units in turn: a unit is one 32-bit word of quantized values,
@@ -109,6 +117,8 @@
 //     with d moved to the end, so the other bytes start at word 0. The grids are in the shader (IQ2XXSGrid ..).
 //   IQ1_M: 14 words per block of 256, the ggml block as it is.
 //   MXFP4: the 4-bit values of all blocks of 32 (4 words each), then the E8M0 scales of all blocks (four per word).
+//   TQ1_0: 14 words per block of 256: 12 words of 5 trits per byte, 1 word of 4 trits per byte, d, 2 zero bytes.
+//   TQ2_0: 17 words per block of 256: 16 words of 2-bit values, d, 2 zero bytes.
 //
 // The formats Q4_0 to Q3_K and the IQ formats share one set of kernels: Value4<FORMAT>(row, c) dequantizes the 4 values c .. c + 3
 // (c a multiple of 4), which share a scale, from one word of quantized values.
@@ -836,6 +846,39 @@ float4 Value4MXFP4(uint row, uint c)
 
 float ValueIQ4_NL(uint row, uint c) { return Value4IQ4_NL(row, c & ~3u)[c & 3]; }
 float ValueMXFP4(uint row, uint c) { return Value4MXFP4(row, c & ~3u)[c & 3]; }
+
+// ---- TQ1_0, TQ2_0: ternary values -1, 0, 1 ----
+
+static const uint Pow3[5] = { 1, 3, 9, 27, 81 };
+
+// Trit n of each byte of a word: the bytes hold trits in base 3 as fixed-point fractions, and the product with 3^n
+// (mod 256) brings trit n to the top.
+float4 Trits(uint word, uint pow3)
+{
+    uint4 b = ((uint4(word, word >> 8, word >> 16, word >> 24) & 0xFF) * pow3) & 0xFF;
+    return float4((b * 3) >> 8) - 1.0;
+}
+
+// Values 0 .. 159: trit n = r / 32 of the bytes of words 0 .. 7; values 160 .. 239: trit (r - 160) / 16 of words
+// 8 .. 11; values 240 .. 255: trit (r - 240) / 4 of word 12.
+float4 Value4TQ1_0(uint row, uint c)
+{
+    uint base = (row * (K / 256) + c / 256) * 14, r = c % 256;
+    uint w = r < 160 ? (r % 32) / 4 : (r < 240 ? 8 + (r % 16) / 4 : 12);
+    uint n = r < 160 ? r / 32 : (r < 240 ? (r - 160) / 16 : (r - 240) / 4);
+    return Half(Wptr[base + 13]) * Trits(Wptr[base + w], Pow3[n]);
+}
+
+// Value j * 128 + l * 32 + m is crumb l of byte j * 32 + m.
+float4 Value4TQ2_0(uint row, uint c)
+{
+    uint base = (row * (K / 256) + c / 256) * 17, r = c % 256;
+    uint word = Wptr[base + (r / 128) * 8 + (r % 32) / 4];
+    return Half(Wptr[base + 16]) * (Crumbs(word >> (2 * ((r % 128) / 32))) - 1);
+}
+
+float ValueTQ1_0(uint row, uint c) { return Value4TQ1_0(row, c & ~3u)[c & 3]; }
+float ValueTQ2_0(uint row, uint c) { return Value4TQ2_0(row, c & ~3u)[c & 3]; }
 float ValueIQ4_XS(uint row, uint c) { return Value4IQ4_XS(row, c & ~3u)[c & 3]; }
 
 // The grids of the IQ types of ggml (iq2xxs_grid, iq2xs_grid, iq2s_grid, iq3xxs_grid, iq3s_grid, iq1s_grid),
@@ -1407,3 +1450,5 @@ KERNELS4(IQ3_S)
 KERNELS4(IQ1_S)
 KERNELS4(IQ1_M)
 KERNELS4(MXFP4)
+KERNELS4(TQ1_0)
+KERNELS4(TQ2_0)

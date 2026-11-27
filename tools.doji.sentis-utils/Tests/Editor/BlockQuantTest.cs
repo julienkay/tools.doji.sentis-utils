@@ -19,7 +19,7 @@ namespace Doji.AI.Editor.Tests {
             BlockQuantFormat.Q4_0, BlockQuantFormat.Q4_1, BlockQuantFormat.Q5_0, BlockQuantFormat.Q5_1, BlockQuantFormat.Q2_K,
             BlockQuantFormat.Q3_K, BlockQuantFormat.IQ4_NL, BlockQuantFormat.IQ4_XS, BlockQuantFormat.IQ2_XXS,
             BlockQuantFormat.IQ2_XS, BlockQuantFormat.IQ2_S, BlockQuantFormat.IQ3_XXS, BlockQuantFormat.IQ3_S, BlockQuantFormat.IQ1_S,
-            BlockQuantFormat.IQ1_M, BlockQuantFormat.MXFP4,
+            BlockQuantFormat.IQ1_M, BlockQuantFormat.MXFP4, BlockQuantFormat.TQ1_0, BlockQuantFormat.TQ2_0,
         };
 
         // 37 rows: not a multiple of the 4 rows of a GPU thread group.
@@ -92,6 +92,12 @@ namespace Doji.AI.Editor.Tests {
                         break;
                     case BlockQuantFormat.Q3_K:
                         SetHalf(bytes, o + 108, scale);
+                        break;
+                    case BlockQuantFormat.TQ1_0:
+                        SetHalf(bytes, o + 52, scale);
+                        break;
+                    case BlockQuantFormat.TQ2_0:
+                        SetHalf(bytes, o + 64, scale);
                         break;
                 }
             }
@@ -279,6 +285,41 @@ namespace Doji.AI.Editor.Tests {
                         }
                     }
                     break;
+                case BlockQuantFormat.TQ1_0:
+                    // dequantize_row_tq1_0: qs[48] (5 trits per byte), qh[4] (4 trits per byte), d.
+                    for (int b = 0; b < count / 256; b++) {
+                        int o = b * 54;
+                        float d = Half(q, o + 52);
+                        int pow3 = 1;
+                        for (int n = 0; n < 5; n++, pow3 *= 3) {
+                            for (int m = 0; m < 32; m++) {
+                                y[b * 256 + n * 32 + m] = d * TernaryTrit(q[o + m], pow3);
+                            }
+                            for (int m = 0; m < 16; m++) {
+                                y[b * 256 + 160 + n * 16 + m] = d * TernaryTrit(q[o + 32 + m], pow3);
+                            }
+                            if (n < 4) {
+                                for (int m = 0; m < 4; m++) {
+                                    y[b * 256 + 240 + n * 4 + m] = d * TernaryTrit(q[o + 48 + m], pow3);
+                                }
+                            }
+                        }
+                    }
+                    break;
+                case BlockQuantFormat.TQ2_0:
+                    // dequantize_row_tq2_0: qs[64], d.
+                    for (int b = 0; b < count / 256; b++) {
+                        int o = b * 66;
+                        float d = Half(q, o + 64);
+                        for (int j = 0; j < 2; j++) {
+                            for (int l = 0; l < 4; l++) {
+                                for (int m = 0; m < 32; m++) {
+                                    y[b * 256 + j * 128 + l * 32 + m] = d * (((q[o + j * 32 + m] >> (2 * l)) & 3) - 1);
+                                }
+                            }
+                        }
+                    }
+                    break;
                 case BlockQuantFormat.MXFP4:
                     // dequantize_row_mxfp4: e (E8M0), qs[16]; the values of kvalues_mxfp4 times ggml_e8m0_to_fp32_half(e).
                     for (int b = 0; b < count / 32; b++) {
@@ -453,6 +494,8 @@ namespace Doji.AI.Editor.Tests {
 
         // kvalues_iq4nl of ggml-common.h.
         private static readonly int[] IQ4Values = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
+        private static int TernaryTrit(int b, int pow3) => (((b * pow3) & 0xFF) * 3 >> 8) - 1;
+
         private static readonly int[] MXFP4Values = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
 
         private static void ScaleMinK4(int j, byte[] q, int o, out int d, out int m) {
@@ -560,6 +603,8 @@ namespace Doji.AI.Editor.Tests {
             Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.IQ1_S, 256, 3), Is.EqualTo(3 * 52));
             Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.IQ1_M, 256, 3), Is.EqualTo(3 * 56));
             Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.MXFP4, 32, 3), Is.EqualTo(52));
+            Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.TQ1_0, 256, 3), Is.EqualTo(3 * 56));
+            Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.TQ2_0, 256, 3), Is.EqualTo(3 * 68));
             Assert.Throws<ArgumentException>(() => BlockQuant.Pack(BlockQuantFormat.Q8_0, new byte[33], 32, 1));
         }
 
