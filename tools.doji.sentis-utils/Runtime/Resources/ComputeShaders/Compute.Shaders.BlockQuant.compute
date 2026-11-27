@@ -527,61 +527,13 @@ GATHER(Q6_K)
 GATHER(Q5_K)
 GATHER(F16)
 
-// ---- Many rows of X: tiles of TILE x TILE outputs ----
+// ---- Many rows of X: tiles of TILE x TILE outputs (see TILED4) ----
 
 #define TILE 64
 #define TILE_K 16
-#define TILE_SIDE 16
-#define TILE_PER_THREAD (TILE / TILE_SIDE)
-
-groupshared float tileX[TILE_K * TILE];
-groupshared float tileW[TILE_K * TILE];
-
-// Group (x, y) computes outputs n0 .. n0 + TILE - 1 of rows m0 .. m0 + TILE - 1 of X. Thread (tx, ty) computes
-// TILE_PER_THREAD x TILE_PER_THREAD outputs, TILE_SIDE apart, so neighbouring threads read neighbouring values.
-#define TILED(FORMAT) \
-[numthreads(TILE_SIDE, TILE_SIDE, 1)] \
-void Tiled##FORMAT(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID, uint tid : SV_GroupIndex) \
-{ \
-    uint n0 = groupID.x * TILE, m0 = groupID.y * TILE; \
-    float acc[TILE_PER_THREAD][TILE_PER_THREAD]; \
-    uint i, j; \
-    [unroll] for (i = 0; i < TILE_PER_THREAD; i++) [unroll] for (j = 0; j < TILE_PER_THREAD; j++) acc[i][j] = 0; \
-    for (uint k0 = 0; k0 < K; k0 += TILE_K) \
-    { \
-        for (uint e = tid; e < TILE * TILE_K; e += TILE_SIDE * TILE_SIDE) \
-        { \
-            uint r = e / TILE_K, kk = e % TILE_K, k = k0 + kk; \
-            uint m = m0 + r, n = n0 + r; \
-            tileX[kk * TILE + r] = m < M && k < K ? Xptr[m * K + k] : 0; \
-            tileW[kk * TILE + r] = n < N && k < K ? Value##FORMAT(n, k) : 0; \
-        } \
-        GroupMemoryBarrierWithGroupSync(); \
-        [unroll] for (uint kk2 = 0; kk2 < TILE_K; kk2++) \
-        { \
-            float a[TILE_PER_THREAD], b[TILE_PER_THREAD]; \
-            [unroll] for (i = 0; i < TILE_PER_THREAD; i++) a[i] = tileX[kk2 * TILE + threadID.y + TILE_SIDE * i]; \
-            [unroll] for (j = 0; j < TILE_PER_THREAD; j++) b[j] = tileW[kk2 * TILE + threadID.x + TILE_SIDE * j]; \
-            [unroll] for (i = 0; i < TILE_PER_THREAD; i++) [unroll] for (j = 0; j < TILE_PER_THREAD; j++) acc[i][j] += a[i] * b[j]; \
-        } \
-        GroupMemoryBarrierWithGroupSync(); \
-    } \
-    [unroll] for (i = 0; i < TILE_PER_THREAD; i++) \
-    { \
-        uint m = m0 + threadID.y + TILE_SIDE * i; \
-        [unroll] for (j = 0; j < TILE_PER_THREAD; j++) \
-        { \
-            uint n = n0 + threadID.x + TILE_SIDE * j; \
-            if (m < M && n < N) Optr[m * N + n] = acc[i][j]; \
-        } \
-    } \
-}
-
-TILED(Q8_0)
-TILED(Q4_K)
-TILED(Q6_K)
-TILED(Q5_K)
-TILED(F16)
+// Outputs per thread along each side of a tile, and threads along each side.
+#define TT 8
+#define TSIDE (TILE / TT)
 
 // ---- F16 ----
 
@@ -1306,49 +1258,6 @@ void MatMul##FORMAT(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex) \
     } \
 }
 
-// As TILED, with the values of W written to groupshared memory 4 at a time. K is a multiple of TILE_K.
-#define TILED4(FORMAT) \
-[numthreads(TILE_SIDE, TILE_SIDE, 1)] \
-void Tiled##FORMAT(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID, uint tid : SV_GroupIndex) \
-{ \
-    uint n0 = groupID.x * TILE, m0 = groupID.y * TILE; \
-    LoadTables##FORMAT(tid, TILE_SIDE * TILE_SIDE); \
-    float acc[TILE_PER_THREAD][TILE_PER_THREAD]; \
-    uint i, j, e; \
-    [unroll] for (i = 0; i < TILE_PER_THREAD; i++) [unroll] for (j = 0; j < TILE_PER_THREAD; j++) acc[i][j] = 0; \
-    for (uint k0 = 0; k0 < K; k0 += TILE_K) \
-    { \
-        for (e = tid; e < TILE * TILE_K; e += TILE_SIDE * TILE_SIDE) \
-        { \
-            uint r = e / TILE_K, kk = e % TILE_K, m = m0 + r; \
-            tileX[kk * TILE + r] = m < M ? Xptr[m * K + k0 + kk] : 0; \
-        } \
-        for (e = tid; e < TILE * TILE_K / 4; e += TILE_SIDE * TILE_SIDE) \
-        { \
-            uint r = e / (TILE_K / 4), kk = (e % (TILE_K / 4)) * 4, n = n0 + r; \
-            float4 w = n < N ? Value4##FORMAT(n, k0 + kk) : 0; \
-            [unroll] for (i = 0; i < 4; i++) tileW[(kk + i) * TILE + r] = w[i]; \
-        } \
-        GroupMemoryBarrierWithGroupSync(); \
-        [unroll] for (uint kk2 = 0; kk2 < TILE_K; kk2++) \
-        { \
-            float a[TILE_PER_THREAD], b[TILE_PER_THREAD]; \
-            [unroll] for (i = 0; i < TILE_PER_THREAD; i++) a[i] = tileX[kk2 * TILE + threadID.y + TILE_SIDE * i]; \
-            [unroll] for (j = 0; j < TILE_PER_THREAD; j++) b[j] = tileW[kk2 * TILE + threadID.x + TILE_SIDE * j]; \
-            [unroll] for (i = 0; i < TILE_PER_THREAD; i++) [unroll] for (j = 0; j < TILE_PER_THREAD; j++) acc[i][j] += a[i] * b[j]; \
-        } \
-        GroupMemoryBarrierWithGroupSync(); \
-    } \
-    [unroll] for (i = 0; i < TILE_PER_THREAD; i++) \
-    { \
-        uint m = m0 + threadID.y + TILE_SIDE * i; \
-        [unroll] for (j = 0; j < TILE_PER_THREAD; j++) \
-        { \
-            uint n = n0 + threadID.x + TILE_SIDE * j; \
-            if (m < M && n < N) Optr[m * N + n] = acc[i][j]; \
-        } \
-    } \
-}
 
 
 // ---- One row of X (M = 1): RW rows of W per warp ----
@@ -1579,6 +1488,121 @@ VECMAT(Q5_K, K / 8, XUnitQ5_K, DotUnitQ5_K)
 VECMAT(Q6_K, K / 32, XUnitNone, DotUnit4WQ6_K)
 VECMAT(F16, K / 2, XUnitF16, DotUnitF16)
 
+
+// ---- Value4 of Q8_0, Q4_K, Q5_K, Q6_K and F16, for the tiled kernels ----
+
+float4 Value4Q8_0(uint row, uint c)
+{
+    uint word = Wptr[(row * K + c) / 4];
+    return Q8Scale(row, c / 32) * float4(Int8(word, 0), Int8(word, 1), Int8(word, 2), Int8(word, 3));
+}
+
+float4 Value4F16(uint row, uint c)
+{
+    uint index = (row * K + c) / 2;
+    uint w0 = Wptr[index], w1 = Wptr[index + 1];
+    return float4(Half(w0), Half(w0 >> 16), Half(w1), Half(w1 >> 16));
+}
+
+// Values l .. l + 3 (l = c % 32) of sub-block j of a super-block: bytes p * 32 + l .. + 3 (p = j / 2), low nibbles for
+// even j, high ones for odd j.
+float4 Value4Q4_K(uint row, uint c)
+{
+    uint base = (row * (K / 256) + c / 256) * 36;
+    uint j = (c % 256) / 32, l = c % 32;
+    uint word = Wptr[base + 4 + ((j / 2) * 32 + l) / 4];
+    uint head = Wptr[base];
+    uint2 sm = ScaleMin(base, j);
+    return Half(head) * sm.x * Nibbles((j & 1) ? word >> 4 : word) - Half(head >> 16) * sm.y;
+}
+
+// As Q4_K, with the fifth bits: bit j of bytes l .. l + 3 of the 32 fifth-bit bytes.
+float4 Value4Q5_K(uint row, uint c)
+{
+    uint base = (row * (K / 256) + c / 256) * 44;
+    uint j = (c % 256) / 32, l = c % 32;
+    uint word = Wptr[base + 12 + ((j / 2) * 32 + l) / 4];
+    uint qh = Wptr[base + 4 + l / 4];
+    uint head = Wptr[base];
+    uint2 sm = ScaleMin(base, j);
+    float4 q = Nibbles((j & 1) ? word >> 4 : word) + 16 * Bits(qh >> j);
+    return Half(head) * sm.x * q - Half(head >> 16) * sm.y;
+}
+
+// Values l .. l + 3 of quarter q of half h of a super-block (see ValueQ6_K).
+float4 Value4Q6_K(uint row, uint c)
+{
+    uint base = (row * (K / 256) + c / 256) * 53;
+    uint h = (c % 256) / 128, r = c % 128, quarter = r / 32, l = r % 32;
+    uint ql = Wptr[base + (h * 64 + l + ((quarter & 1) ? 32 : 0)) / 4];
+    uint qh = Wptr[base + 32 + (h * 32 + l) / 4];
+    uint sc = h * 8 + l / 16 + 2 * quarter;
+    float d = Half(Wptr[base + 52]) * Int8(Wptr[base + 48 + sc / 4], sc % 4);
+    return d * (Nibbles(quarter >= 2 ? ql >> 4 : ql) + 16 * Crumbs(qh >> (2 * quarter)) - 32);
+}
+
+// ---- Many rows of X: tiles of TILE x TILE outputs, for all formats ----
+
+// Float4s per row of a tile (one value of k), with one float4 of padding, so threads that write neighbouring rows use
+// different banks.
+#define TROW (TILE / 4 + 1)
+groupshared float4 tileX4[TILE_K * TROW];
+groupshared float4 tileW4[TILE_K * TROW];
+
+// Group (x, y) computes outputs n0 .. n0 + TILE - 1 of rows m0 .. m0 + TILE - 1 of X, with TSIDE x TSIDE threads. Thread
+// (tx, ty) computes rows 4 ty .. 4 ty + 3 and TILE / 2 + 4 ty .. + 3, and the same columns of tx, so neighbouring
+// threads read neighbouring float4s. For each chunk of TILE_K values of k, the group writes the chunk of X and the
+// dequantized chunk of W to groupshared memory, 4 rows (of X) or 4 columns (of W) per float4, so a thread reads 4
+// values at a time. Each thread dequantizes 4 x 4 values of W: TSIDE x TSIDE equals (TILE / 4) x (TILE_K / 4).
+// 128 x 64 tiles and TILE_K = 32 were slower. K is a multiple of TILE_K.
+#define TILED4(FORMAT) \
+[numthreads(TSIDE, TSIDE, 1)] \
+void Tiled##FORMAT(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID, uint tid : SV_GroupIndex) \
+{ \
+    uint n0 = groupID.x * TILE, m0 = groupID.y * TILE; \
+    LoadTables##FORMAT(tid, TSIDE * TSIDE); \
+    float4 acc[TT][2]; \
+    uint i, e; \
+    [unroll] for (i = 0; i < TT; i++) { acc[i][0] = 0; acc[i][1] = 0; } \
+    for (uint k0 = 0; k0 < K; k0 += TILE_K) \
+    { \
+        for (e = tid; e < TILE_K * TILE / 4; e += TSIDE * TSIDE) \
+        { \
+            uint kk = e % TILE_K, r4 = e / TILE_K, m = m0 + 4 * r4; \
+            float4 v; \
+            [unroll] for (i = 0; i < 4; i++) v[i] = m + i < M ? Xptr[(m + i) * K + k0 + kk] : 0; \
+            tileX4[kk * TROW + r4] = v; \
+        } \
+        { \
+            uint k4 = tid % (TILE_K / 4), n4 = tid / (TILE_K / 4), n = n0 + 4 * n4, c = k0 + 4 * k4; \
+            float4 w0 = Value4##FORMAT(min(n, N - 1), c), w1 = Value4##FORMAT(min(n + 1, N - 1), c); \
+            float4 w2 = Value4##FORMAT(min(n + 2, N - 1), c), w3 = Value4##FORMAT(min(n + 3, N - 1), c); \
+            [unroll] for (i = 0; i < 4; i++) tileW4[(4 * k4 + i) * TROW + n4] = float4(w0[i], w1[i], w2[i], w3[i]); \
+        } \
+        GroupMemoryBarrierWithGroupSync(); \
+        [unroll] for (uint kk = 0; kk < TILE_K; kk++) \
+        { \
+            float4 a0 = tileX4[kk * TROW + threadID.y], a1 = tileX4[kk * TROW + TSIDE + threadID.y]; \
+            float4 b0 = tileW4[kk * TROW + threadID.x], b1 = tileW4[kk * TROW + TSIDE + threadID.x]; \
+            float a[TT] = { a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w }; \
+            [unroll] for (i = 0; i < TT; i++) { acc[i][0] += a[i] * b0; acc[i][1] += a[i] * b1; } \
+        } \
+        GroupMemoryBarrierWithGroupSync(); \
+    } \
+    [unroll] for (i = 0; i < TT; i++) \
+    { \
+        uint m = m0 + 4 * threadID.y + i % 4 + (i / 4) * (TILE / 2); \
+        if (m < M) \
+        { \
+            [unroll] for (uint c = 0; c < TT; c++) \
+            { \
+                uint n = n0 + 4 * threadID.x + c % 4 + (c / 4) * (TILE / 2); \
+                if (n < N) Optr[m * N + n] = acc[i][c / 4][c % 4]; \
+            } \
+        } \
+    } \
+}
+
 #define KERNELS4(FORMAT) MATMUL4(FORMAT) GATHER(FORMAT) TILED4(FORMAT)
 
 KERNELS4(Q4_0)
@@ -1617,3 +1641,8 @@ VECMAT8(IQ1_M)
 VECMAT4(MXFP4)
 VECMAT4(TQ1_0)
 VECMAT8(TQ2_0)
+TILED4(Q8_0)
+TILED4(Q4_K)
+TILED4(Q6_K)
+TILED4(Q5_K)
+TILED4(F16)
