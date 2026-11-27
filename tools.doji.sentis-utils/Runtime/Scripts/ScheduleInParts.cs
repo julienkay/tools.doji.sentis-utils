@@ -76,6 +76,9 @@ namespace Doji.AI {
             if (commandBuffer != null) {
                 Graphics.ExecuteCommandBuffer(commandBuffer);
                 commandBuffer.Clear();
+                // Submits the part to the GPU now. On Direct3D 12, Unity otherwise sends the parts as one submission,
+                // and Windows resets the GPU (TDR, "device removed") when one submission runs longer than 2 s.
+                GL.Flush();
             }
         }
     }
