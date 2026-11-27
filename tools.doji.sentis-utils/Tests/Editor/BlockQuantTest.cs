@@ -19,7 +19,7 @@ namespace Doji.AI.Editor.Tests {
             BlockQuantFormat.Q4_0, BlockQuantFormat.Q4_1, BlockQuantFormat.Q5_0, BlockQuantFormat.Q5_1, BlockQuantFormat.Q2_K,
             BlockQuantFormat.Q3_K, BlockQuantFormat.IQ4_NL, BlockQuantFormat.IQ4_XS, BlockQuantFormat.IQ2_XXS,
             BlockQuantFormat.IQ2_XS, BlockQuantFormat.IQ2_S, BlockQuantFormat.IQ3_XXS, BlockQuantFormat.IQ3_S, BlockQuantFormat.IQ1_S,
-            BlockQuantFormat.IQ1_M,
+            BlockQuantFormat.IQ1_M, BlockQuantFormat.MXFP4,
         };
 
         // 37 rows: not a multiple of the 4 rows of a GPU thread group.
@@ -77,6 +77,10 @@ namespace Doji.AI.Editor.Tests {
                         }
                         break;
                     }
+                    case BlockQuantFormat.MXFP4:
+                        // The E8M0 exponent: the subnormal scale 2^-127 in the first block of a row, else 2^-10 .. 2^-1.
+                        bytes[o] = (byte)(subnormal ? 1 : 118 + random.Next(10));
+                        break;
                     case BlockQuantFormat.Q4_1:
                     case BlockQuantFormat.Q5_1:
                         SetHalf(bytes, o, scale);
@@ -275,6 +279,17 @@ namespace Doji.AI.Editor.Tests {
                         }
                     }
                     break;
+                case BlockQuantFormat.MXFP4:
+                    // dequantize_row_mxfp4: e (E8M0), qs[16]; the values of kvalues_mxfp4 times ggml_e8m0_to_fp32_half(e).
+                    for (int b = 0; b < count / 32; b++) {
+                        int o = b * 17, e = q[o];
+                        float d = BitConverter.Int32BitsToSingle(e < 2 ? 0x00200000 << e : (e - 1) << 23);
+                        for (int j = 0; j < 16; j++) {
+                            y[b * 32 + j] = d * MXFP4Values[q[o + 1 + j] & 0xF];
+                            y[b * 32 + j + 16] = d * MXFP4Values[q[o + 1 + j] >> 4];
+                        }
+                    }
+                    break;
                 case BlockQuantFormat.IQ4_XS:
                     // dequantize_row_iq4_xs: d, scales_h, scales_l[4], qs[128].
                     for (int b = 0; b < count / 256; b++) {
@@ -438,6 +453,7 @@ namespace Doji.AI.Editor.Tests {
 
         // kvalues_iq4nl of ggml-common.h.
         private static readonly int[] IQ4Values = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
+        private static readonly int[] MXFP4Values = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
 
         private static void ScaleMinK4(int j, byte[] q, int o, out int d, out int m) {
             if (j < 4) {
@@ -543,6 +559,7 @@ namespace Doji.AI.Editor.Tests {
             Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.IQ3_S, 512, 3), Is.EqualTo(6 * 112));
             Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.IQ1_S, 256, 3), Is.EqualTo(3 * 52));
             Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.IQ1_M, 256, 3), Is.EqualTo(3 * 56));
+            Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.MXFP4, 32, 3), Is.EqualTo(52));
             Assert.Throws<ArgumentException>(() => BlockQuant.Pack(BlockQuantFormat.Q8_0, new byte[33], 32, 1));
         }
 

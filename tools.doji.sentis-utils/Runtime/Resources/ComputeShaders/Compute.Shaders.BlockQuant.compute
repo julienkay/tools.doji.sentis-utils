@@ -78,6 +78,10 @@
 #pragma kernel MatMulIQ1_M
 #pragma kernel GatherIQ1_M
 #pragma kernel TiledIQ1_M
+#pragma kernel VecMatMXFP4
+#pragma kernel MatMulMXFP4
+#pragma kernel GatherMXFP4
+#pragma kernel TiledMXFP4
 
 // O[m, n] = sum_k X[m, k] W[n, k], with W in the packed blocks of BlockQuant.cs. Each group computes ROWS rows n, with
 // LANES threads per row. The threads of a row take its units in turn: a unit is one 32-bit word of quantized values,
@@ -104,6 +108,7 @@
 //   IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S: the ggml block (17, 19, 21, 25, 28 and 13 words with the padding)
 //     with d moved to the end, so the other bytes start at word 0. The grids are in the shader (IQ2XXSGrid ..).
 //   IQ1_M: 14 words per block of 256, the ggml block as it is.
+//   MXFP4: the 4-bit values of all blocks of 32 (4 words each), then the E8M0 scales of all blocks (four per word).
 //
 // The formats Q4_0 to Q3_K and the IQ formats share one set of kernels: Value4<FORMAT>(row, c) dequantizes the 4 values c .. c + 3
 // (c a multiple of 4), which share a scale, from one word of quantized values.
@@ -814,7 +819,23 @@ float4 Value4IQ4_XS(uint row, uint c)
     return d * IQ4(j < 16 ? word : word >> 4);
 }
 
+// kvalues_mxfp4 of ggml: the E2M1 values of the 4-bit indices of MXFP4, doubled.
+static const float MXFP4Values[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+
+float4 MXFP4Nibbles(uint word) { return float4(MXFP4Values[word & 0xF], MXFP4Values[(word >> 8) & 0xF], MXFP4Values[(word >> 16) & 0xF], MXFP4Values[(word >> 24) & 0xF]); }
+
+// The scale is 2^(e - 128), half of the E8M0 scale e because the values are doubled (ggml_e8m0_to_fp32_half).
+float4 Value4MXFP4(uint row, uint c)
+{
+    uint block = row * (K / 32) + c / 32, j = c % 32;
+    uint word = Wptr[block * 4 + (j % 16) / 4];
+    uint e = ByteAt(Wptr[N * K / 8 + block / 4], block);
+    float d = asfloat(e < 2 ? 0x00200000u << e : (e - 1) << 23);
+    return d * MXFP4Nibbles(j < 16 ? word : word >> 4);
+}
+
 float ValueIQ4_NL(uint row, uint c) { return Value4IQ4_NL(row, c & ~3u)[c & 3]; }
+float ValueMXFP4(uint row, uint c) { return Value4MXFP4(row, c & ~3u)[c & 3]; }
 float ValueIQ4_XS(uint row, uint c) { return Value4IQ4_XS(row, c & ~3u)[c & 3]; }
 
 // The grids of the IQ types of ggml (iq2xxs_grid, iq2xs_grid, iq2s_grid, iq3xxs_grid, iq3s_grid, iq1s_grid),
@@ -1385,3 +1406,4 @@ KERNELS4(IQ3_XXS)
 KERNELS4(IQ3_S)
 KERNELS4(IQ1_S)
 KERNELS4(IQ1_M)
+KERNELS4(MXFP4)

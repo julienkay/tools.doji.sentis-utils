@@ -117,7 +117,7 @@ namespace Unity.InferenceEngine.Layers {
         /// <summary>The fewest rows of input for which the tiled kernels run instead of the MatMul kernels.</summary>
         internal static int TiledMinRows = 8;
 
-        private const int FormatCount = (int)BlockQuantFormat.IQ1_M + 1;
+        private const int FormatCount = (int)BlockQuantFormat.MXFP4 + 1;
 
         private static ComputeShader s_Shader;
         private static readonly ComputeFunction[] s_MatMul = new ComputeFunction[FormatCount], s_VecMat = new ComputeFunction[FormatCount],
@@ -288,6 +288,8 @@ namespace Doji.AI {
         IQ1_S = 18,
         /// <summary>As IQ1_S, with a scale per 16 values and a delta per 8 values.</summary>
         IQ1_M = 19,
+        /// <summary>Blocks of 32 values: a power-of-two scale (E8M0) and 32 4-bit E2M1 values.</summary>
+        MXFP4 = 20,
     }
 
     /// <summary>
@@ -300,6 +302,7 @@ namespace Doji.AI {
     /// <list type="bullet">
     /// <item>Q8_0: the int8 values of all rows (n * k bytes), then the float16 scales of all blocks.</item>
     /// <item>Q4_0 and IQ4_NL: the 4-bit values of all blocks (16 bytes each), then the float16 scales of all blocks.</item>
+    /// <item>MXFP4: the 4-bit values of all blocks (16 bytes each), then the E8M0 scales of all blocks (1 byte each).</item>
     /// <item>Q5_0: the 4-bit values of all blocks (16 bytes each), then the fifth bits of all blocks (4 bytes
     /// each), then the float16 scales of all blocks.</item>
     /// <item>Q4_1, Q5_1, Q2_K, Q4_K, Q5_K and IQ4_XS: the ggml blocks (20, 24, 84, 144, 176 and 136 bytes) as they are.</item>
@@ -315,7 +318,7 @@ namespace Doji.AI {
 
         /// <summary>The number of values in one block.</summary>
         public static int BlockSize(BlockQuantFormat format) => format switch {
-            BlockQuantFormat.Q8_0 or BlockQuantFormat.Q4_0 or BlockQuantFormat.Q4_1 or BlockQuantFormat.Q5_0 or BlockQuantFormat.Q5_1 or BlockQuantFormat.IQ4_NL => 32,
+            BlockQuantFormat.Q8_0 or BlockQuantFormat.Q4_0 or BlockQuantFormat.Q4_1 or BlockQuantFormat.Q5_0 or BlockQuantFormat.Q5_1 or BlockQuantFormat.IQ4_NL or BlockQuantFormat.MXFP4 => 32,
             BlockQuantFormat.F16 => 2,
             _ => 256,
         };
@@ -342,6 +345,7 @@ namespace Doji.AI {
             BlockQuantFormat.IQ3_S => 110,
             BlockQuantFormat.IQ1_S => 50,
             BlockQuantFormat.IQ1_M => 56,
+            BlockQuantFormat.MXFP4 => 17,
             _ => throw new ArgumentOutOfRangeException(nameof(format)),
         };
 
@@ -513,6 +517,15 @@ namespace Doji.AI {
                     }
                     break;
                 }
+                case BlockQuantFormat.MXFP4: {
+                    int blocks = k / 32;
+                    byte* qs = packed + (long)row * blocks * 16;
+                    byte* scales = packed + (long)n * blocks * 16 + (long)row * blocks;
+                    for (int b = 0; b < blocks; b++) {
+                        DequantizeMXFP4(qs + b * 16, scales[b], destination + b * 32);
+                    }
+                    break;
+                }
                 case BlockQuantFormat.IQ4_XS: {
                     int blocks = k / 256;
                     for (int b = 0; b < blocks; b++) {
@@ -569,6 +582,22 @@ namespace Doji.AI {
                 y[j + 16] = d * IQ4Value(qs[j] >> 4);
             }
         }
+
+        // A block of 32 values of MXFP4: as IQ4_NL, with the entries of kvalues_mxfp4 (the E2M1 values, doubled) and
+        // the scale 2^(e - 128), half of the E8M0 scale e (ggml_e8m0_to_fp32_half).
+        private static void DequantizeMXFP4(byte* qs, int e, float* y) {
+            float d = math.asfloat(e < 2 ? 0x00200000u << e : (uint)(e - 1) << 23);
+            for (int j = 0; j < 16; j++) {
+                y[j] = d * MXFP4Value(qs[j] & 0xF);
+                y[j + 16] = d * MXFP4Value(qs[j] >> 4);
+            }
+        }
+
+        // kvalues_mxfp4 of ggml.
+        private static int MXFP4Value(int i) => i switch {
+            0 => 0, 1 => 1, 2 => 2, 3 => 3, 4 => 4, 5 => 6, 6 => 8, 7 => 12,
+            8 => 0, 9 => -1, 10 => -2, 11 => -3, 12 => -4, 13 => -6, 14 => -8, _ => -12,
+        };
 
         // kvalues_iq4nl of ggml.
         private static int IQ4Value(int i) => i switch {
@@ -699,7 +728,7 @@ namespace Doji.AI {
         }
 
         internal static void Validate(BlockQuantFormat format, Tensor<int> weight, int k, int n) {
-            if (format < BlockQuantFormat.Q8_0 || format > BlockQuantFormat.IQ1_M) {
+            if (format < BlockQuantFormat.Q8_0 || format > BlockQuantFormat.MXFP4) {
                 throw new NotSupportedException($"Unknown block format {(int)format}.");
             }
             if (!Fits(format, k) || weight == null || weight.shape.length * 4L != PackedByteCount(format, k, n)) {
@@ -754,6 +783,23 @@ namespace Doji.AI {
                         if (row == N - 1) {
                             // The padding to a whole int.
                             for (long i = total * bytes; i < PackedByteCount(Format, K, N); i++) {
+                                Dst[i] = 0;
+                            }
+                        }
+                        break;
+                    }
+                    case BlockQuantFormat.MXFP4: {
+                        long total = (long)N * blocks;
+                        byte* qs = Dst + (long)row * blocks * 16;
+                        byte* scales = Dst + total * 16 + (long)row * blocks;
+                        for (int b = 0; b < blocks; b++) {
+                            byte* block = Src + ((long)row * blocks + b) * 17;
+                            scales[b] = block[0];
+                            UnsafeUtility.MemCpy(qs + b * 16, block + 1, 16);
+                        }
+                        if (row == N - 1) {
+                            // The padding to a whole int.
+                            for (long i = total * 17; i < PackedByteCount(Format, K, N); i++) {
                                 Dst[i] = 0;
                             }
                         }
