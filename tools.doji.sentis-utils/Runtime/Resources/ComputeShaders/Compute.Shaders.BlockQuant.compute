@@ -70,6 +70,14 @@
 #pragma kernel MatMulIQ3_S
 #pragma kernel GatherIQ3_S
 #pragma kernel TiledIQ3_S
+#pragma kernel VecMatIQ1_S
+#pragma kernel MatMulIQ1_S
+#pragma kernel GatherIQ1_S
+#pragma kernel TiledIQ1_S
+#pragma kernel VecMatIQ1_M
+#pragma kernel MatMulIQ1_M
+#pragma kernel GatherIQ1_M
+#pragma kernel TiledIQ1_M
 
 // O[m, n] = sum_k X[m, k] W[n, k], with W in the packed blocks of BlockQuant.cs. Each group computes ROWS rows n, with
 // LANES threads per row. The threads of a row take its units in turn: a unit is one 32-bit word of quantized values,
@@ -93,8 +101,9 @@
 //   IQ4_NL: as Q4_0, with the 4-bit values as indices into a table of 16 values.
 //   IQ4_XS: 34 words per block of 256: d and the high bits of the scales, 1 word of low bits of the scales, 32 words
 //     of 4-bit indices (4 per block of 32).
-//   IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S: the ggml block (17, 19, 21, 25 and 28 words with the padding) with d
-//     moved to the end, so the other bytes start at word 0. The grids are in the shader (IQ2XXSGrid ..).
+//   IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S: the ggml block (17, 19, 21, 25, 28 and 13 words with the padding)
+//     with d moved to the end, so the other bytes start at word 0. The grids are in the shader (IQ2XXSGrid ..).
+//   IQ1_M: 14 words per block of 256, the ggml block as it is.
 //
 // The formats Q4_0 to Q3_K and the IQ formats share one set of kernels: Value4<FORMAT>(row, c) dequantizes the 4 values c .. c + 3
 // (c a multiple of 4), which share a scale, from one word of quantized values.
@@ -1218,6 +1227,51 @@ float ValueIQ2_S(uint row, uint c) { return Value4IQ2_S(row, c & ~3u)[c & 3]; }
 float ValueIQ3_XXS(uint row, uint c) { return Value4IQ3_XXS(row, c & ~3u)[c & 3]; }
 float ValueIQ3_S(uint row, uint c) { return Value4IQ3_S(row, c & ~3u)[c & 3]; }
 
+// ---- IQ1_S, IQ1_M: grid points of -1, 0, 1 with a delta ----
+
+// The values -1, 0, 1 of the 4 crumbs of a byte, plus delta: 4 values of an IQ1 grid point.
+float4 IQ1Values(uint q, float delta)
+{
+    uint4 x = uint4(q, q >> 2, q >> 4, q >> 6) & 3;
+    return float4(x) - 1.0 + delta;
+}
+
+// 13 words per block of 256: 8 words of the low 8 bits of 32 grid indices (8 values each), 4 words of 8 uint16 (one
+// per 32 values: the high 3 bits of 4 indices, a 3-bit scale, the sign of the delta), d.
+float4 Value4IQ1_S(uint row, uint c)
+{
+    uint base = (row * (K / 256) + c / 256) * 13, r = c % 256;
+    uint e = r / 8, ib = r / 32, h = (r % 8) / 4;
+    uint qh = (Wptr[base + 8 + ib / 2] >> (16 * (ib & 1))) & 0xFFFF;
+    uint index = ByteAt(Wptr[base + e / 4], e) | (((qh >> (3 * (e % 4))) & 7) << 8);
+    float dl = Half(Wptr[base + 12]) * (2 * ((qh >> 12) & 7) + 1);
+    float delta = (qh & 0x8000) != 0 ? -0.125 : 0.125;
+    uint entry = GRID_ENTRY(IQ1SGrid, index);
+    return dl * IQ1Values(entry >> (8 * h), delta);
+}
+
+// 14 words per block of 256: 8 words of the low 8 bits of 32 grid indices, 4 words of a nibble per index (the high 3
+// bits and the sign of the delta), 2 words of 4 uint16 (3-bit scales of 16 values, and the 4 parts of d in their top
+// 4 bits).
+float4 Value4IQ1_M(uint row, uint c)
+{
+    uint base = (row * (K / 256) + c / 256) * 14, r = c % 256;
+    uint e = r / 8, h = (r % 8) / 4, s = r / 16;
+    uint nibble = (ByteAt(Wptr[base + 8 + e / 8], e / 2) >> (4 * (e & 1))) & 0xF;
+    uint index = ByteAt(Wptr[base + e / 4], e) | ((nibble & 7) << 8);
+    uint s01 = Wptr[base + 12], s23 = Wptr[base + 13];
+    uint dBits = ((s01 >> 12) & 0xF) | ((s01 >> 24) & 0xF0) | ((s23 >> 4) & 0xF00) | ((s23 >> 16) & 0xF000);
+    uint scales = (s / 4) < 2 ? s01 : s23;
+    uint scale = ((scales >> (16 * ((s / 4) & 1))) >> (3 * (s % 4))) & 7;
+    float dl = Half(dBits) * (2 * scale + 1);
+    float delta = (nibble & 8) != 0 ? -0.125 : 0.125;
+    uint entry = GRID_ENTRY(IQ1SGrid, index);
+    return dl * IQ1Values(entry >> (8 * h), delta);
+}
+
+float ValueIQ1_S(uint row, uint c) { return Value4IQ1_S(row, c & ~3u)[c & 3]; }
+float ValueIQ1_M(uint row, uint c) { return Value4IQ1_M(row, c & ~3u)[c & 3]; }
+
 float ValueQ4_0(uint row, uint c) { return Value4Q4_0(row, c & ~3u)[c & 3]; }
 float ValueQ4_1(uint row, uint c) { return Value4Q4_1(row, c & ~3u)[c & 3]; }
 float ValueQ5_0(uint row, uint c) { return Value4Q5_0(row, c & ~3u)[c & 3]; }
@@ -1329,3 +1383,5 @@ KERNELS4(IQ2_XS)
 KERNELS4(IQ2_S)
 KERNELS4(IQ3_XXS)
 KERNELS4(IQ3_S)
+KERNELS4(IQ1_S)
+KERNELS4(IQ1_M)

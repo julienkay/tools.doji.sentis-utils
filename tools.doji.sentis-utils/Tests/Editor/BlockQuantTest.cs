@@ -18,7 +18,8 @@ namespace Doji.AI.Editor.Tests {
             BlockQuantFormat.Q8_0, BlockQuantFormat.Q4_K, BlockQuantFormat.Q6_K, BlockQuantFormat.Q5_K, BlockQuantFormat.F16,
             BlockQuantFormat.Q4_0, BlockQuantFormat.Q4_1, BlockQuantFormat.Q5_0, BlockQuantFormat.Q5_1, BlockQuantFormat.Q2_K,
             BlockQuantFormat.Q3_K, BlockQuantFormat.IQ4_NL, BlockQuantFormat.IQ4_XS, BlockQuantFormat.IQ2_XXS,
-            BlockQuantFormat.IQ2_XS, BlockQuantFormat.IQ2_S, BlockQuantFormat.IQ3_XXS, BlockQuantFormat.IQ3_S,
+            BlockQuantFormat.IQ2_XS, BlockQuantFormat.IQ2_S, BlockQuantFormat.IQ3_XXS, BlockQuantFormat.IQ3_S, BlockQuantFormat.IQ1_S,
+            BlockQuantFormat.IQ1_M,
         };
 
         // 37 rows: not a multiple of the 4 rows of a GPU thread group.
@@ -65,8 +66,17 @@ namespace Doji.AI.Editor.Tests {
                     case BlockQuantFormat.IQ2_S:
                     case BlockQuantFormat.IQ3_XXS:
                     case BlockQuantFormat.IQ3_S:
+                    case BlockQuantFormat.IQ1_S:
                         SetHalf(bytes, o, scale);
                         break;
+                    case BlockQuantFormat.IQ1_M: {
+                        // The float16 scale in the top 4 bits of the 4 uint16 scales.
+                        ushort h = (ushort)Mathf.FloatToHalf(scale);
+                        for (int i = 0; i < 4; i++) {
+                            bytes[o + 49 + 2 * i] = (byte)((bytes[o + 49 + 2 * i] & 0x0F) | (((h >> (4 * i)) & 0xF) << 4));
+                        }
+                        break;
+                    }
                     case BlockQuantFormat.Q4_1:
                     case BlockQuantFormat.Q5_1:
                         SetHalf(bytes, o, scale);
@@ -366,6 +376,46 @@ namespace Doji.AI.Editor.Tests {
                         }
                     }
                     break;
+                case BlockQuantFormat.IQ1_S:
+                    // dequantize_row_iq1_s: d, qs[32], qh[8] (uint16: high index bits, scale, delta sign).
+                    for (int b = 0; b < count / 256; b++) {
+                        int o = b * 50;
+                        float d = Half(q, o);
+                        for (int ib = 0; ib < 8; ib++) {
+                            int qh = q[o + 34 + 2 * ib] | (q[o + 35 + 2 * ib] << 8);
+                            float dl = d * (2 * ((qh >> 12) & 7) + 1);
+                            float delta = (qh & 0x8000) != 0 ? -0.125f : 0.125f;
+                            for (int l = 0; l < 4; l++) {
+                                int entry = GridEntry(IQGridsReference.IQ1S, q[o + 2 + ib * 4 + l] | (((qh >> (3 * l)) & 7) << 8));
+                                for (int j = 0; j < 8; j++) {
+                                    y[b * 256 + ib * 32 + l * 8 + j] = dl * ((float)(((entry >> (2 * j)) & 3) - 1) + delta);
+                                }
+                            }
+                        }
+                    }
+                    break;
+                case BlockQuantFormat.IQ1_M:
+                    // dequantize_row_iq1_m: qs[32], qh[16] (a nibble per index), scales[8] (4 uint16 with d in the top bits).
+                    for (int b = 0; b < count / 256; b++) {
+                        int o = b * 56;
+                        var sc = new int[4];
+                        for (int i = 0; i < 4; i++) {
+                            sc[i] = q[o + 48 + 2 * i] | (q[o + 49 + 2 * i] << 8);
+                        }
+                        int dBits = (sc[0] >> 12) | ((sc[1] >> 8) & 0xF0) | ((sc[2] >> 4) & 0xF00) | (sc[3] & 0xF000);
+                        float d = Mathf.HalfToFloat((ushort)dBits);
+                        for (int e = 0; e < 32; e++) {
+                            int s = e / 2;
+                            float dl = d * (2 * ((sc[s / 4] >> (3 * (s % 4))) & 7) + 1);
+                            int nibble = (q[o + 32 + e / 2] >> (4 * (e & 1))) & 0xF;
+                            float delta = (nibble & 8) != 0 ? -0.125f : 0.125f;
+                            int entry = GridEntry(IQGridsReference.IQ1S, q[o + e] | ((nibble & 7) << 8));
+                            for (int j = 0; j < 8; j++) {
+                                y[b * 256 + e * 8 + j] = dl * ((float)(((entry >> (2 * j)) & 3) - 1) + delta);
+                            }
+                        }
+                    }
+                    break;
             }
             return y;
         }
@@ -491,6 +541,8 @@ namespace Doji.AI.Editor.Tests {
             Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.IQ4_XS, 256, 3), Is.EqualTo(3 * 136));
             Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.IQ2_XXS, 256, 3), Is.EqualTo(3 * 68));
             Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.IQ3_S, 512, 3), Is.EqualTo(6 * 112));
+            Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.IQ1_S, 256, 3), Is.EqualTo(3 * 52));
+            Assert.That(BlockQuant.PackedByteCount(BlockQuantFormat.IQ1_M, 256, 3), Is.EqualTo(3 * 56));
             Assert.Throws<ArgumentException>(() => BlockQuant.Pack(BlockQuantFormat.Q8_0, new byte[33], 32, 1));
         }
 

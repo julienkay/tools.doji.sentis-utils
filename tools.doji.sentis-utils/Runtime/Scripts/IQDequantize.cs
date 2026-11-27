@@ -115,5 +115,50 @@ namespace Doji.AI {
                 }
             }
         }
+
+        // The shift of the grid values of IQ1_S and IQ1_M (IQ1S_DELTA).
+        private const float IQ1Delta = 0.125f;
+
+        // d, qs[32] (the low 8 bits of the indices into iq1s_grid, 8 values each), qh[8] (uint16, one per 32 values:
+        // the high 3 bits of 4 indices, a 3-bit scale and the sign of the delta). Values d * (2 scale + 1) * (grid + delta),
+        // with the grid values -1, 0, 1.
+        internal static void IQ1_S(byte* b, float* y) {
+            float d = H(b);
+            byte* qs = b + 2;
+            ushort* qh = (ushort*)(b + 34);
+            for (int ib = 0; ib < 8; ib++) {
+                float dl = d * (2 * ((qh[ib] >> 12) & 7) + 1);
+                float delta = (qh[ib] & 0x8000) != 0 ? -IQ1Delta : IQ1Delta;
+                for (int l = 0; l < 4; l++) {
+                    int index = qs[ib * 4 + l] | (((qh[ib] >> (3 * l)) & 7) << 8);
+                    uint entry = Entry(IQGrids.IQ1S[index >> 1], index);
+                    for (int j = 0; j < 8; j++) {
+                        y[ib * 32 + l * 8 + j] = dl * ((float)((int)((entry >> (2 * j)) & 3) - 1) + delta);
+                    }
+                }
+            }
+        }
+
+        // qs[32] (the low 8 bits of the indices into iq1s_grid), qh[16] (a nibble per index: the high 3 bits and the
+        // sign of the delta), scales[8] (4 uint16: 3-bit scales of 16 values each, and the 4 parts of the float16 d in
+        // their top 4 bits). Values d * (2 scale + 1) * (grid + delta).
+        internal static void IQ1_M(byte* b, float* y) {
+            byte* qs = b;
+            byte* qh = b + 32;
+            ushort* sc = (ushort*)(b + 48);
+            ushort dBits = (ushort)((sc[0] >> 12) | ((sc[1] >> 8) & 0xF0) | ((sc[2] >> 4) & 0xF00) | (sc[3] & 0xF000));
+            float d = math.f16tof32(dBits);
+            for (int e = 0; e < 32; e++) {
+                int s = e / 2;
+                float dl = d * (2 * ((sc[s / 4] >> (3 * (s % 4))) & 7) + 1);
+                int nibble = (qh[e / 2] >> (4 * (e & 1))) & 0xF;
+                float delta = (nibble & 8) != 0 ? -IQ1Delta : IQ1Delta;
+                int index = qs[e] | ((nibble & 7) << 8);
+                uint entry = Entry(IQGrids.IQ1S[index >> 1], index);
+                for (int j = 0; j < 8; j++) {
+                    y[e * 8 + j] = dl * ((float)((int)((entry >> (2 * j)) & 3) - 1) + delta);
+                }
+            }
+        }
     }
 }
