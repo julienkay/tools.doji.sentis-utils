@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Added
 
+- `FunctionalReshape.ReshapeLike`, which reshapes a tensor of a `FunctionalGraph` to the shape of another at run time, as `x.reshape(y.shape)` in torch.
+- `FunctionalReshape.PixelShuffle`, the channel order of torch's `pixel_shuffle`. Inference Engine's `Functional.PixelShuffle` uses the order of ONNX `DepthToSpace` in DCR mode, so it gives another result than torch when the output has more than one channel.
 - `Ops.NonZero`, which returns the indices of the non-zero elements like ONNX NonZero, with shape (rank, count).
 - `Ops.ThrowIfDisposed`, to check a tensor before a worker reads it. A worker that reads a disposed tensor gives wrong values with no exception.
 - `WorkerUtils.CreateWorkerWithWeightsOnGpu`, which uploads a model's weights to the GPU in chunks and frees their CPU copy, so the weights are not in RAM and on the GPU at the same time. This also frees the RAM of a model loaded from a `.sentis` file.
