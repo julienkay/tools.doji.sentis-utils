@@ -21,6 +21,40 @@ namespace Doji.AI {
     }
 
     /// <summary>
+    /// The tensors of a weights file as weights of a <see cref="FunctionalGraph"/>, whatever the file format
+    /// (for example GGUF or safetensors). A model builder written against this interface loads from every format that
+    /// implements it. Tensor names are those of the file: a builder maps them itself.
+    /// </summary>
+    public interface IWeights {
+
+        /// <summary>Whether the file has the tensor <paramref name="name"/>.</summary>
+        bool Has(string name);
+
+        /// <summary>The row-major shape of the tensor <paramref name="name"/>, as PyTorch gives it.</summary>
+        int[] Shape(string name);
+
+        /// <summary>
+        /// The tensor <paramref name="name"/> as float, in its row-major shape, or reshaped to <paramref name="shape"/>.
+        /// </summary>
+        FunctionalTensor Weight(string name, params int[] shape);
+
+        /// <summary>
+        /// <c>x @ Wᵀ</c> for the linear weight <paramref name="name"/> of shape [out, in], as PyTorch's
+        /// <c>nn.Linear</c> stores it. A format may keep the weight quantized on the device.
+        /// </summary>
+        FunctionalTensor MatMul(FunctionalTensor x, string name);
+
+        /// <summary>The rows <paramref name="ids"/> of the embedding table <paramref name="name"/>.</summary>
+        FunctionalTensor Embedding(string name, FunctionalTensor ids);
+
+        /// <summary>
+        /// Compiles the graph to a <see cref="ModelFile"/> whose weights come from the file, as
+        /// <see cref="ExternalWeights.Compile"/> does. Add the outputs to the graph first.
+        /// </summary>
+        ModelFile Compile();
+    }
+
+    /// <summary>
     /// Weights of a <see cref="FunctionalGraph"/> whose data comes from an <see cref="IWeightSource"/> instead of
     /// managed arrays. Build the graph with <see cref="Add"/> for each weight, then <see cref="Compile"/> it to a
     /// <see cref="ModelFile"/>, which reads each weight from the source when it creates a worker.
