@@ -138,6 +138,16 @@ namespace Doji.AI.Editor.Tests {
             Assert.That(test.Run(test.CreateModel(), backend), Is.EqualTo(test.Expected()).Within(1e-4f));
         }
 
+        /// <summary>
+        /// More than 65535 query rows of all heads (2 x 4 x 8200) run the flash kernel, as a 1024 x 1024 image of a
+        /// diffusion transformer with 24 heads does.
+        /// </summary>
+        [Test]
+        public void Run_GivesTheAttentionForManyQueries([ValueSource(nameof(Backends))] BackendType backend) {
+            var test = new Case(8200, 40, 8, 8, MaskKind.None);
+            Assert.That(test.Run(test.CreateModel(), backend), Is.EqualTo(test.Expected()).Within(1e-4f));
+        }
+
         /// <summary>A size above the largest of the kernels uses MatMul and Softmax.</summary>
         [Test]
         public void Run_GivesTheAttentionForALargeSize([ValueSource(nameof(Backends))] BackendType backend) {

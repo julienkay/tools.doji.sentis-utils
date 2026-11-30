@@ -101,8 +101,11 @@ namespace Unity.InferenceEngine.Layers {
                 }
             }
 
-            if (ctx.backend is GPUComputeBackend gpu && size <= MaxSize && valueSize <= MaxSize && batch * heads * queries <= 65535) {
-                if (queries <= SplitMaxQueries) {
+            // The thread group counts of a dispatch are at most 65535 per axis: Split has one group row per query
+            // row of all heads, Flash one per head and one column per 64 queries.
+            if (ctx.backend is GPUComputeBackend gpu && size <= MaxSize && valueSize <= MaxSize
+                && batch * heads <= 65535 && (queries + FlashQueries - 1) / FlashQueries <= 65535) {
+                if (queries <= SplitMaxQueries && batch * heads * queries <= 65535) {
                     Split(ctx, gpu, query, key, value, mask, maskStrides, output);
                     return;
                 }
