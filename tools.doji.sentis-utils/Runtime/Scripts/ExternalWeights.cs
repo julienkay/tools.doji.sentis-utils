@@ -40,7 +40,8 @@ namespace Doji.AI {
 
         /// <summary>
         /// <c>x @ Wᵀ</c> for the linear weight <paramref name="name"/> of shape [out, in], as PyTorch's
-        /// <c>nn.Linear</c> stores it. A format may keep the weight quantized on the device.
+        /// <c>nn.Linear</c> stores it, or [out, in, 1, 1] of a 1x1 convolution. A format may keep the weight quantized
+        /// on the device.
         /// </summary>
         FunctionalTensor MatMul(FunctionalTensor x, string name);
 
