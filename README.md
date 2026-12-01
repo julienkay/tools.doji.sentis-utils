@@ -1,49 +1,56 @@
-<a href="https://www.doji-tech.com/">
-  <img src="https://www.doji-tech.com/assets/favicon.ico" alt="doji logo" title="Doji" align="right" height="70" />
-</a>
-
 # Sentis Utils
-A small collection of utility scripts and extensions for Unity Sentis
 
-[OpenUPM]
+Memory and speed features for Unity Inference Engine (formerly Sentis): weights that stay in the file, flash attention, quantized GGUF weights on the GPU, and long runs spread over frames.
 
-### Installation
+[OpenUPM](https://openupm.com/packages/tools.doji.sentis-utils/) · [Documentation](https://docs.doji-tech.com/tools.doji.sentis-utils/) · [Changelog](tools.doji.sentis-utils/CHANGELOG.md) · [More packages](https://www.doji-tech.com/)
+
+## Installation
 
 <details>
-  <summary> via OpenUPM </summary>
-  
- 1. In `Edit -> Project Settings -> Package Manager`, add a new scoped registry:
+<summary>Install from OpenUPM</summary>
 
-        Name: Doji
-        URL: https://package.openupm.com
-        Scope(s): com.doji
- 
-  4. In the Package Manager install `tools.doji.sentis-utils` either by name or select it in the list under `Package Manager -> My Registries`
-  5. For the time being,  you also have to use a custom fork of Sentis: In the package Manager -> `Package Manager -> Install package from git URL-> https://github.com/julienkay/com.unity.sentis.git`
+1. In **Edit > Project Settings > Package Manager**, add a scoped registry:
+   - Name: `OpenUPM`
+   - URL: `https://package.openupm.com`
+   - Scope: `tools.doji`
+2. In **Window > Package Manager**, open **My Registries** and install **Sentis Utils**.
+
+Or, with the [OpenUPM CLI](https://openupm.com/docs/getting-started-cli.html): `openupm add tools.doji.sentis-utils`
 
 </details>
 
-## About
+## Usage
 
-- Brings back an Ops class similar to what was available in previous Sentis versions. Unlike with the IBackend class it has the convenience of not needing to figure out the shape and allocate the output tensor when doing operations. In terms of memory management it will not reuse any memory and the consumer is responsible to call Flush() to free the memory of all the temporary tensors.
+```csharp
+using Doji.AI;
+using Unity.InferenceEngine;
 
-- It also includes some more operations that are either not implemented in Sentis or could do with an API that is more convenient or more pytorch-like for easier porting of pytorch-based pre-/postprocessing code. 
-  - Quantile()
-  - Sort()
-  - Concatenate() as an alias for Concat()
-  - overloads for Concatenate that take individual Tensors instead of arrays (e.g. Concat(t1, t1))
-  - RepeatInterleaved (although not implemented for all shapes yet)
-  - Split() that matches the arguments of numpy.split or torch.chunk (i.e. providing a sections parameter rather than requiring start & end parameter). It also takes a preallocated list to store the resulting chunks in.
-  - SplitHalf(): returns the two output tensors as a tuple.
-  - python-like slicing operators: Overloads for the Slice() method that use C# indices and ranges rather than ReadOnlySpan. When you would do tensor[:, -1, :] with a pytorch tensor you can now do ops.Slice(tensor, .., ^1, ..)
+using var file = ModelFile.Open("model.sentis");
+file.UseFlashAttention();
+using Worker worker = file.CreateWorker(BackendType.GPUCompute);
+```
 
-Some not-so-great aspects:
-- need to use Reflection to access the internal TensorShape.Split() method to get the shape when splitting tensors
+`ModelFile` reads only the model description. `CreateWorker` reads the weights one at a time and uploads each one straight to the GPU, so a large model never has a copy in managed memory, or in RAM and on the GPU at once.
 
-**Used by**
-- [tools.doji.transformers]
-- [tools.doji.diffusers]
+Also in the package:
 
-[OpenUPM]: https://openupm.com/packages/tools.doji.sentis-utils
-[tools.doji.transformers]: https://github.com/julienkay/tools.doji.diffusers
-[tools.doji.diffusers]: https://github.com/julienkay/tools.doji.diffusers
+- `BlockQuant`: linear and embedding layers that keep the quantized weights of GGUF files on the GPU, from Q8_0 and the K-quants to the IQ types.
+- `Attention.ScaledDotProductAttention` and `Attention.UpdateCache`: attention and KV cache layers as in torch and transformers.
+- `ScheduleInParts`: spreads one run of a worker over frames, and keeps long runs under the GPU timeout of Direct3D 12.
+- `Ops`: tensor operations in the style of torch, for pre- and postprocessing.
+
+[Transformers](https://github.com/julienkay/tools.doji.transformers) and [Diffusers](https://github.com/julienkay/tools.doji.diffusers) build on these features.
+
+## Development
+
+Open `projects/SentisUtils` in Unity to work on the package and run its EditMode tests. `internal-docs/` explains how each feature works with Inference Engine.
+
+## Acknowledgements
+
+- [FlashAttention](https://github.com/Dao-AILab/flash-attention), the tiled attention algorithm behind `UseFlashAttention`.
+- [llama.cpp](https://github.com/ggml-org/llama.cpp) and ggml, whose quantization formats `BlockQuant` reads.
+- [PyTorch](https://pytorch.org/), [transformers](https://github.com/huggingface/transformers) and [diffusers](https://github.com/huggingface/diffusers), whose APIs and memory techniques the layers follow.
+
+---
+
+<sub>Made by [Doji Technologies](https://www.doji-tech.com/)</sub>
