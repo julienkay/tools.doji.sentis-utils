@@ -39,7 +39,7 @@ Also in the package:
 - `ScheduleInParts`: spreads one run of a worker over frames, and keeps long runs under the GPU timeout of Direct3D 12.
 - `Ops`: tensor operations in the style of torch, for pre- and postprocessing.
 
-[Transformers](https://github.com/julienkay/tools.doji.transformers) and [Diffusers](https://github.com/julienkay/tools.doji.diffusers) build on these features.
+[Transformers](https://github.com/julienkay/tools.doji.transformers) and [Diffusers](https://github.com/julienkay/tools.doji.diffusers) build on these features, and [AI Model Hub](https://github.com/julienkay/tools.doji.model-hub) loads models with them.
 
 ## Development
 
