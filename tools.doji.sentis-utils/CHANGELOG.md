@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-01
+
 ### Added
 
 - `FunctionalReshape.ReshapeLike`, which reshapes a tensor of a `FunctionalGraph` to the shape of another at run time, as `x.reshape(y.shape)` in torch.
@@ -45,6 +47,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Changed
 
+- The package is now `tools.doji.sentis-utils` (was `com.doji.sentis-utils`). Remove `com.doji.sentis-utils` from your project and install `tools.doji.sentis-utils`. The scoped registry needs the `tools.doji` scope.
 - `BlockQuant.MatMul` with 8 rows of input or more (a prompt) is faster for all formats. The tiled kernels keep the tiles in groupshared memory as float4 values, each thread computes 8 x 8 outputs, and each thread loads the next chunk of the input and the weights while it computes with the current one.
 - The float16 outputs of `HalfPrecision.Apply` round to the nearest float16, with ties to even, as torch's `.half()`. Before, they could round toward zero: on an NVIDIA GPU with D3D, values came out one float16 step too small.
 - `Ops.TakeOwnership` and `Ops.WaveOwnership` throw an `ObjectDisposedException` for a disposed tensor.
