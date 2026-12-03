@@ -109,6 +109,54 @@ namespace Unity.InferenceEngine.Layers {
         }
     }
 
+    [Operator(category = "Custom")]
+    [Inputs(names = new[] { "input", "weight", "indices" })]
+    partial class BlockQuantExpertMatMul : Layer {
+
+        public int format;
+        public int k;
+        public int n;
+        public int experts;
+
+        internal static PartialTensor InferPartial(PartialTensor input, PartialTensor weight, PartialTensor indices, int format, int k, int n, int experts) {
+            var shape = DynamicTensorShape.DynamicOfRank(3);
+            shape[2] = DynamicTensorDim.Int(n);
+            if (indices.shape.hasRank) {
+                shape[0] = indices.shape[0];
+                shape[1] = indices.shape[1];
+            }
+            return PartialTensor.Create(DataType.Float, shape);
+        }
+
+        internal override void Execute(ExecutionContext ctx) {
+            var input = ctx.storage.GetTensor(inputs[0]) as Tensor<float>;
+            var weight = ctx.storage.GetTensor(inputs[1]) as Tensor<int>;
+            var indices = ctx.storage.GetTensor(inputs[2]) as Tensor<int>;
+            var fmt = (BlockQuantFormat)format;
+            BlockQuant.Validate(fmt, weight, k, checked(n * experts));
+            if (indices.shape.rank != 2 || input.shape.rank != 3 || input.shape[0] != indices.shape[0] ||
+                (input.shape[1] != 1 && input.shape[1] != indices.shape[1]) || input.shape[2] != k) {
+                throw new ArgumentException($"Incompatible expert input {input.shape} and indices {indices.shape}.");
+            }
+
+            var shape = new TensorShape(indices.shape[0], indices.shape[1], n);
+            var output = ctx.storage.AllocateTensorAndStore(outputs[0], shape, DataType.Float, ctx.backend.backendType) as Tensor<float>;
+            if (shape.HasZeroDims()) {
+                return;
+            }
+            int repeat = indices.shape[1] / input.shape[1];
+            if (ctx.backend is GPUComputeBackend gpu) {
+                BlockQuantKernels.ExpertMatMul(gpu, fmt, input, weight, indices, output, k, n, experts, repeat);
+                return;
+            }
+            if (ctx.backend is CPUBackend) {
+                BlockQuantKernels.ExpertMatMulOnCpu(fmt, input, weight, indices, output, k, n, experts, repeat);
+                return;
+            }
+            throw new NotSupportedException($"BlockQuantExpertMatMul does not support the {ctx.backend.backendType} backend.");
+        }
+    }
+
     internal static unsafe class BlockQuantKernels {
 
         // Warps per thread group: one row of the weight each, or VecMatRowsPerWarp rows in the M = 1 kernels.
@@ -121,10 +169,12 @@ namespace Unity.InferenceEngine.Layers {
 
         private static ComputeShader s_Shader;
         private static readonly ComputeFunction[] s_MatMul = new ComputeFunction[FormatCount], s_VecMat = new ComputeFunction[FormatCount],
-            s_Gather = new ComputeFunction[FormatCount], s_Tiled = new ComputeFunction[FormatCount];
+            s_Gather = new ComputeFunction[FormatCount], s_Tiled = new ComputeFunction[FormatCount],
+            s_ExpertMatMul = new ComputeFunction[FormatCount];
         private static readonly int XID = Shader.PropertyToID("Xptr"), WID = Shader.PropertyToID("Wptr"), OID = Shader.PropertyToID("Optr"),
             IID = Shader.PropertyToID("Iptr"), MID = Shader.PropertyToID("M"), KID = Shader.PropertyToID("K"), NID = Shader.PropertyToID("N"),
-            GroupsXID = Shader.PropertyToID("GroupsX"), CountID = Shader.PropertyToID("Count");
+            GroupsXID = Shader.PropertyToID("GroupsX"), CountID = Shader.PropertyToID("Count"),
+            ExpertRowsID = Shader.PropertyToID("ExpertRows"), RepeatID = Shader.PropertyToID("Repeat");
 
         private static ComputeFunction Function(ComputeFunction[] cache, string prefix, BlockQuantFormat format) {
             s_Shader ??= Resources.Load<ComputeShader>("ComputeShaders/Compute.Shaders.BlockQuant");
@@ -163,6 +213,25 @@ namespace Unity.InferenceEngine.Layers {
             cb.DispatchCompute(fn.shader, fn.kernelIndex, groupsX, groupsY, 1);
         }
 
+        public static void ExpertMatMul(GPUComputeBackend gpu, BlockQuantFormat format, Tensor<float> input, Tensor<int> weight,
+            Tensor<int> indices, Tensor<float> output, int k, int n, int experts, int repeat) {
+            var fn = Function(s_ExpertMatMul, "ExpertMatMul", format);
+            int tiles = (n + RowsPerGroup * VecMatRowsPerWarp - 1) / (RowsPerGroup * VecMatRowsPerWarp);
+            var (groupsX, groupsY) = Groups(checked(indices.shape.length * tiles));
+            var cb = gpu.GetCommandBuffer();
+            cb.SetComputeIntParam(fn.shader, KID, k);
+            cb.SetComputeIntParam(fn.shader, NID, n * experts);
+            cb.SetComputeIntParam(fn.shader, ExpertRowsID, n);
+            cb.SetComputeIntParam(fn.shader, RepeatID, repeat);
+            cb.SetComputeIntParam(fn.shader, CountID, indices.shape.length);
+            cb.SetComputeIntParam(fn.shader, GroupsXID, groupsX);
+            cb.SetTensorAsBuffer(fn, XID, Pin(input));
+            cb.SetTensorAsBuffer(fn, WID, Pin(weight));
+            cb.SetTensorAsBuffer(fn, IID, Pin(indices));
+            cb.SetTensorAsBuffer(fn, OID, Pin(output));
+            cb.DispatchCompute(fn.shader, fn.kernelIndex, groupsX, groupsY, 1);
+        }
+
         public static void Gather(GPUComputeBackend gpu, BlockQuantFormat format, Tensor<int> weight, Tensor<int> indices, Tensor<float> output, int k, int n) {
             var fn = Function(s_Gather, "Gather", format);
             int count = indices.shape.length;
@@ -188,6 +257,40 @@ namespace Unity.InferenceEngine.Layers {
             new MatMulJob {
                 Format = format, X = (float*)Data(input), W = (byte*)Data(weight), O = (float*)Data(output), M = m, K = k, N = n,
             }.Schedule(n, 8).Complete();
+        }
+
+        public static void ExpertMatMulOnCpu(BlockQuantFormat format, Tensor<float> input, Tensor<int> weight,
+            Tensor<int> indices, Tensor<float> output, int k, int n, int experts, int repeat) {
+            new ExpertMatMulJob {
+                Format = format, X = (float*)Data(input), W = (byte*)Data(weight), I = (int*)Data(indices),
+                O = (float*)Data(output), K = k, N = n, Experts = experts, Repeat = repeat,
+            }.Schedule(indices.shape.length, 1).Complete();
+        }
+
+        [BurstCompile]
+        private struct ExpertMatMulJob : IJobParallelFor {
+            public BlockQuantFormat Format;
+            [NativeDisableUnsafePtrRestriction] public float* X;
+            [NativeDisableUnsafePtrRestriction] public byte* W;
+            [NativeDisableUnsafePtrRestriction] public int* I;
+            [NativeDisableUnsafePtrRestriction] public float* O;
+            public int K, N, Experts, Repeat;
+
+            public void Execute(int route) {
+                int expert = math.clamp(I[route], 0, Experts - 1);
+                var x = X + (long)(route / Repeat) * K;
+                var output = O + (long)route * N;
+                var w = (float*)UnsafeUtility.Malloc(K * 4L, 16, Allocator.Temp);
+                for (int row = 0; row < N; row++) {
+                    BlockQuant.DequantizeRow(Format, W, K, N * Experts, expert * N + row, w);
+                    float sum = 0;
+                    for (int col = 0; col < K; col++) {
+                        sum += x[col] * w[col];
+                    }
+                    output[row] = sum;
+                }
+                UnsafeUtility.Free(w, Allocator.Temp);
+            }
         }
 
         public static void GatherOnCpu(BlockQuantFormat format, Tensor<int> weight, Tensor<int> indices, Tensor<float> output, int k, int n) {
@@ -784,6 +887,16 @@ namespace Doji.AI {
         /// </summary>
         public static FunctionalTensor Gather(FunctionalTensor weight, FunctionalTensor indices, BlockQuantFormat format, int k, int n) {
             return FunctionalLayer.BlockQuantGather(weight, indices, (int)format, k, n);
+        }
+
+        /// <summary>
+        /// Applies one packed expert matrix to each selected route. The weight packs experts * n rows of k values
+        /// in expert order. Indices have shape (tokens, routes). Input has shape (tokens, 1 or routes, k).
+        /// The output has shape (tokens, routes, n).
+        /// </summary>
+        public static FunctionalTensor ExpertMatMul(FunctionalTensor input, FunctionalTensor weight, FunctionalTensor indices,
+            BlockQuantFormat format, int k, int n, int experts) {
+            return FunctionalLayer.BlockQuantExpertMatMul(input, weight, indices, (int)format, k, n, experts);
         }
 
         internal static void Validate(BlockQuantFormat format, Tensor<int> weight, int k, int n) {

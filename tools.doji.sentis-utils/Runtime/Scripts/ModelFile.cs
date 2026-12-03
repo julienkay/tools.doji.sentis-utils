@@ -184,8 +184,9 @@ namespace Doji.AI {
         /// <see cref="BlockQuant"/>.
         /// </summary>
         public bool HasHalfPrecisionWeights => _model.constants.Exists(c => c.dataType == DataType.Short) ||
-            _model.layers.Exists(l => l is Unity.InferenceEngine.Layers.BlockQuantMatMul { format: (int)BlockQuantFormat.F16 } ||
-                l is Unity.InferenceEngine.Layers.BlockQuantGather { format: (int)BlockQuantFormat.F16 });
+            _model.layers.Exists(l => l is Unity.InferenceEngine.Layers.BlockQuantMatMul { format: (int)BlockQuantFormat.F16 } or
+                Unity.InferenceEngine.Layers.BlockQuantGather { format: (int)BlockQuantFormat.F16 } or
+                Unity.InferenceEngine.Layers.BlockQuantExpertMatMul { format: (int)BlockQuantFormat.F16 });
 
         /// <summary>
         /// Whether a copy of the weights stays in native memory, so <see cref="CreateWorker"/> uploads them from

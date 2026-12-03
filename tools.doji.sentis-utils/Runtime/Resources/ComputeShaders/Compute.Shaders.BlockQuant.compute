@@ -1,3 +1,26 @@
+#pragma kernel ExpertMatMulQ8_0
+#pragma kernel ExpertMatMulQ4_K
+#pragma kernel ExpertMatMulQ6_K
+#pragma kernel ExpertMatMulQ5_K
+#pragma kernel ExpertMatMulF16
+#pragma kernel ExpertMatMulQ4_0
+#pragma kernel ExpertMatMulQ4_1
+#pragma kernel ExpertMatMulQ5_0
+#pragma kernel ExpertMatMulQ5_1
+#pragma kernel ExpertMatMulQ2_K
+#pragma kernel ExpertMatMulQ3_K
+#pragma kernel ExpertMatMulIQ4_NL
+#pragma kernel ExpertMatMulIQ4_XS
+#pragma kernel ExpertMatMulIQ2_XXS
+#pragma kernel ExpertMatMulIQ2_XS
+#pragma kernel ExpertMatMulIQ2_S
+#pragma kernel ExpertMatMulIQ3_XXS
+#pragma kernel ExpertMatMulIQ3_S
+#pragma kernel ExpertMatMulIQ1_S
+#pragma kernel ExpertMatMulIQ1_M
+#pragma kernel ExpertMatMulMXFP4
+#pragma kernel ExpertMatMulTQ1_0
+#pragma kernel ExpertMatMulTQ2_0
 #pragma kernel MatMulQ8_0
 #pragma kernel MatMulQ4_K
 #pragma kernel MatMulQ6_K
@@ -133,7 +156,7 @@ StructuredBuffer<float> Xptr;
 StructuredBuffer<uint> Wptr;
 StructuredBuffer<int> Iptr;
 RWStructuredBuffer<float> Optr;
-uint M, K, N, GroupsX, Count;
+uint M, K, N, GroupsX, Count, ExpertRows, Repeat;
 
 groupshared float partial[THREADS * MT];
 
@@ -1650,3 +1673,93 @@ TILED4(Q4_K)
 TILED4(Q6_K)
 TILED4(Q5_K)
 TILED4(F16)
+
+
+#define EXPERT_VALUES(FORMAT) \
+float4 ExpertValues##FORMAT(uint row, uint col) { return Value4##FORMAT(row, col); }
+
+float4 ExpertValuesF16(uint row, uint col)
+{
+    uint index = (row * K + col) / 2;
+    uint first = Wptr[index];
+    uint second = col + 3 < K ? Wptr[index + 1] : 0;
+    return float4(Half(first), Half(first >> 16), Half(second), Half(second >> 16));
+}
+
+EXPERT_VALUES(Q8_0)
+EXPERT_VALUES(Q4_K)
+EXPERT_VALUES(Q6_K)
+EXPERT_VALUES(Q5_K)
+EXPERT_VALUES(Q4_0)
+EXPERT_VALUES(Q4_1)
+EXPERT_VALUES(Q5_0)
+EXPERT_VALUES(Q5_1)
+EXPERT_VALUES(Q2_K)
+EXPERT_VALUES(Q3_K)
+EXPERT_VALUES(IQ4_NL)
+EXPERT_VALUES(IQ4_XS)
+EXPERT_VALUES(IQ2_XXS)
+EXPERT_VALUES(IQ2_XS)
+EXPERT_VALUES(IQ2_S)
+EXPERT_VALUES(IQ3_XXS)
+EXPERT_VALUES(IQ3_S)
+EXPERT_VALUES(IQ1_S)
+EXPERT_VALUES(IQ1_M)
+EXPERT_VALUES(MXFP4)
+EXPERT_VALUES(TQ1_0)
+EXPERT_VALUES(TQ2_0)
+
+// Each group uses one selected expert. N counts rows across all experts so split scale planes retain their offsets.
+#define EXPERT_MATMUL(FORMAT) \
+[numthreads(THREADS, 1, 1)] \
+void ExpertMatMul##FORMAT(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex) \
+{ \
+    uint tiles = (ExpertRows + THREADS / LANES * RW - 1) / (THREADS / LANES * RW); \
+    uint group = groupID.x + groupID.y * GroupsX, route = group / tiles; \
+    if (route >= Count) return; \
+    uint lane = tid % LANES, row = ((group % tiles) * (THREADS / LANES) + tid / LANES) * RW; \
+    uint expert = (uint)clamp(Iptr[route], 0, (int)(N / ExpertRows) - 1); \
+    uint inputOffset = (route / Repeat) * K; \
+    LoadTables##FORMAT(tid, THREADS); \
+    uint r; \
+    float acc[RW]; \
+    [unroll] for (r = 0; r < RW; r++) acc[r] = 0; \
+    if (row < ExpertRows) \
+    { \
+        for (uint col = 4 * lane; col < K; col += 4 * LANES) \
+        { \
+            float4 x = col + 3 < K ? X4(inputOffset + col) : float4(Xptr[inputOffset + col], Xptr[inputOffset + col + 1], 0, 0); \
+            [unroll] for (r = 0; r < RW; r++) \
+                acc[r] += dot(x, ExpertValues##FORMAT(expert * ExpertRows + min(row + r, ExpertRows - 1), col)); \
+        } \
+    } \
+    [unroll] for (r = 0; r < RW; r++) \
+    { \
+        float total = SumLanes(tid, lane, acc[r], r); \
+        if (lane == 0 && row + r < ExpertRows) Optr[route * ExpertRows + row + r] = total; \
+    } \
+}
+
+EXPERT_MATMUL(Q8_0)
+EXPERT_MATMUL(Q4_K)
+EXPERT_MATMUL(Q6_K)
+EXPERT_MATMUL(Q5_K)
+EXPERT_MATMUL(F16)
+EXPERT_MATMUL(Q4_0)
+EXPERT_MATMUL(Q4_1)
+EXPERT_MATMUL(Q5_0)
+EXPERT_MATMUL(Q5_1)
+EXPERT_MATMUL(Q2_K)
+EXPERT_MATMUL(Q3_K)
+EXPERT_MATMUL(IQ4_NL)
+EXPERT_MATMUL(IQ4_XS)
+EXPERT_MATMUL(IQ2_XXS)
+EXPERT_MATMUL(IQ2_XS)
+EXPERT_MATMUL(IQ2_S)
+EXPERT_MATMUL(IQ3_XXS)
+EXPERT_MATMUL(IQ3_S)
+EXPERT_MATMUL(IQ1_S)
+EXPERT_MATMUL(IQ1_M)
+EXPERT_MATMUL(MXFP4)
+EXPERT_MATMUL(TQ1_0)
+EXPERT_MATMUL(TQ2_0)

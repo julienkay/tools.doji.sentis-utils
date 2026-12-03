@@ -550,6 +550,50 @@ namespace Doji.AI.Editor.Tests {
         }
 
         [Test]
+        public void ExpertMatMul_UsesTheSelectedWeight([ValueSource(nameof(Backends))] BackendType backend,
+            [ValueSource(nameof(Formats))] BlockQuantFormat format, [Values(false, true)] bool shareInput) {
+            const int tokens = 2, routes = 3, experts = 4;
+            int k = format == BlockQuantFormat.F16 ? 34 : 256;
+            int inputRoutes = shareInput ? 1 : routes;
+            byte[] blocks = Blocks(format, k, N * experts, 1);
+            float[] w = Dequantize(format, blocks, k * N * experts);
+            float[] x = Values(tokens * inputRoutes * k, 2);
+            int[] ids = { 3, 0, 3, 1, 2, 0 };
+            var packedShape = BlockQuant.PackedShape(format, k, N * experts);
+            var inputShape = new TensorShape(tokens, inputRoutes, k);
+            var indexShape = new TensorShape(tokens, routes);
+
+            var graph = new FunctionalGraph();
+            var input = graph.AddInput<float>(inputShape);
+            var weight = graph.AddInput<int>(packedShape);
+            var indices = graph.AddInput<int>(indexShape);
+            var model = graph.Compile(BlockQuant.ExpertMatMul(input, weight, indices, format, k, N, experts));
+
+            using var worker = new Worker(model, backend);
+            using var tx = new Tensor<float>(inputShape, x);
+            using var tw = new Tensor<int>(packedShape, BlockQuant.Pack(format, blocks, k, N * experts));
+            using var ti = new Tensor<int>(indexShape, ids);
+            worker.Schedule(tx, tw, ti);
+            using var output = (worker.PeekOutput() as Tensor<float>).ReadbackAndClone();
+            Assert.That(output.shape, Is.EqualTo(new TensorShape(tokens, routes, N)));
+            float[] actual = output.DownloadToArray();
+            for (int route = 0; route < ids.Length; route++) {
+                int inputOffset = (shareInput ? route / routes : route) * k;
+                for (int row = 0; row < N; row++) {
+                    int weightOffset = (ids[route] * N + row) * k;
+                    double expected = 0, magnitude = 0;
+                    for (int col = 0; col < k; col++) {
+                        double product = (double)x[inputOffset + col] * w[weightOffset + col];
+                        expected += product;
+                        magnitude += Math.Abs(product);
+                    }
+                    Assert.That(actual[route * N + row], Is.EqualTo(expected).Within(1e-5 * magnitude + 1e-7),
+                        $"route {route}, output {row}");
+                }
+            }
+        }
+
+        [Test]
         public void Gather_GivesTheDequantizedRows([ValueSource(nameof(Backends))] BackendType backend,
             [ValueSource(nameof(Formats))] BlockQuantFormat format) {
             const int k = 512;

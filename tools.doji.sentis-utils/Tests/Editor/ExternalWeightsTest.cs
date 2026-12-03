@@ -106,6 +106,19 @@ namespace Doji.AI.Editor.Tests {
         }
 
         [Test]
+        public void HasHalfPrecisionWeights_RecognizesPackedExperts() {
+            var graph = new FunctionalGraph();
+            var x = graph.AddInput<float>(new DynamicTensorShape(-1, 1, In), "x");
+            var indices = graph.AddInput<int>(new DynamicTensorShape(-1, 1), "indices");
+            var weights = new ExternalWeights(graph, new Source());
+            var weight = weights.Add("matrix", DataType.Int, BlockQuant.PackedShape(BlockQuantFormat.F16, In, Out));
+            graph.AddOutput(BlockQuant.ExpertMatMul(x, weight, indices, BlockQuantFormat.F16, In, Out, experts: 1), "y");
+
+            using var file = weights.Compile();
+            Assert.That(file.HasHalfPrecisionWeights, Is.True);
+        }
+
+        [Test]
         public void KeepWeightsInMemory_ReadsEachWeightOnce() {
             var source = new Source();
             using var file = Build(source);
