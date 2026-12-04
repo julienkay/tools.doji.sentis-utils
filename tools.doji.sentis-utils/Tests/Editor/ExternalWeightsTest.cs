@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 using NUnit.Framework;
 using Unity.Collections;
 using Unity.InferenceEngine;
@@ -19,6 +21,7 @@ namespace Doji.AI.Editor.Tests {
             public readonly int[] Indices = { 4, 1 };
             public readonly List<string> Reads = new();
             public bool Disposed;
+            public Action OnRead;
 
             public Source() {
                 var random = new System.Random(0);
@@ -33,6 +36,7 @@ namespace Doji.AI.Editor.Tests {
 
             public void Read(string key, NativeArray<byte> destination) {
                 Reads.Add(key);
+                OnRead?.Invoke();
                 switch (key) {
                     case "matrix":
                         var halves = destination.Reinterpret<ushort>(1);
@@ -103,6 +107,26 @@ namespace Doji.AI.Editor.Tests {
             Assert.That(file.HasHalfPrecisionWeights, Is.True);
             using var worker = file.CreateWorker(backend);
             AssertRun(worker, source);
+        }
+
+        [Test]
+        public async Task CreateWorkerAsync_CanRetryAfterCancellingAnUpload() {
+            var source = new Source();
+            using var file = Build(source);
+            using var cancellation = new CancellationTokenSource();
+            source.OnRead = cancellation.Cancel;
+            try {
+                using var unused = await file.CreateWorkerAsync(BackendType.GPUCompute, _ => Task.CompletedTask, cancellation.Token);
+                Assert.Fail("Worker creation ignored cancellation.");
+            } catch (OperationCanceledException) {
+                Assert.That(cancellation.IsCancellationRequested, Is.True);
+            }
+
+            source.OnRead = null;
+            using var worker = await file.CreateWorkerAsync(BackendType.GPUCompute, _ => Task.CompletedTask);
+            AssertRun(worker, source);
+            file.Dispose();
+            Assert.That(source.Disposed, Is.True);
         }
 
         [Test]

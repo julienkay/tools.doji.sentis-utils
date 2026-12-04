@@ -30,3 +30,5 @@ A `ModelFile` can also get its weights from an `IWeightSource` instead of a `.se
 - A model changed by these features (custom layers) cannot be saved again. Call `LoadModel()` to get the plain model.
 
 `WorkerUtils.GetGpuWeightBufferBytes` sums each GPU constant buffer's element count times its stride. This includes padding in the buffers and packed weight layouts. The count covers model constant buffers only.
+
+`ModelFile.CreateWorkerAsync` uses the same weight path as `CreateWorker`. It can yield between weights through the caller's next-update callback. Call it on the Unity thread and keep the file open until the task ends. On cancellation, it finishes pending reads and GPU copies, frees staging buffers, and disposes the partial worker.

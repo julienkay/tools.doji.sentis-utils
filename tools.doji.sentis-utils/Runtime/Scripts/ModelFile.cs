@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
 using Unity.Collections;
 using Unity.Collections.LowLevel.Unsafe;
 using Unity.InferenceEngine;
@@ -225,30 +227,35 @@ namespace Doji.AI {
         /// into native memory. Other backends load the whole model, which needs a .sentis file.
         /// </summary>
         public Worker CreateWorker(BackendType backendType) {
+            Worker worker = BeginWorker(backendType, out var loadWeights);
+            try {
+                foreach (var _ in loadWeights) { }
+                return worker;
+            } catch {
+                worker.Dispose();
+                throw;
+            }
+        }
+
+        private Worker BeginWorker(BackendType backendType, out IEnumerable<int> loadWeights) {
             ThrowIfDisposed();
             if (backendType != BackendType.GPUCompute && backendType != BackendType.CPU) {
+                loadWeights = Array.Empty<int>();
                 return new Worker(LoadModel(), backendType);
             }
 
             var storage = new FittedModelStorage();
             var weights = new List<int>();
             Worker worker = CreatePlaceholderWorker(backendType, storage, weights);
-            try {
-                if (backendType == BackendType.GPUCompute) {
-                    Upload(storage, weights);
-                } else {
-                    foreach (int i in weights) {
-                        Tensor tensor = storage.GetTensor(_model.constants[i].index);
-                        var data = new CPUTensorData(tensor.count);
-                        tensor.AdoptTensorData(data, disposePrevious: true, disposeIsDelayed: false);
-                        Copy(i, data.array.RawPtr);
-                    }
-                }
-            } catch {
-                worker.Dispose();
-                throw;
-            }
+            loadWeights = backendType == BackendType.GPUCompute ? Upload(storage, weights) : LoadCpuWeights(storage, weights);
             return worker;
+        }
+
+        private void LoadCpuWeight(IModelStorage storage, int i) {
+            Tensor tensor = storage.GetTensor(_model.constants[i].index);
+            var data = new CPUTensorData(tensor.count);
+            tensor.AdoptTensorData(data, disposePrevious: true, disposeIsDelayed: false);
+            Copy(i, data.array.RawPtr);
         }
 
         /// <summary>
@@ -264,8 +271,17 @@ namespace Doji.AI {
                     weights.Add(i);
                 }
             }
+            IBackend backend = null;
             try {
-                return new Worker(_model, BackendFactory.CreateBackend(backendType), storage);
+                backend = BackendFactory.CreateBackend(backendType);
+                return new Worker(_model, backend, storage);
+            } catch {
+                try {
+                    storage.Dispose();
+                } finally {
+                    backend?.Dispose();
+                }
+                throw;
             } finally {
                 foreach (int i in weights) {
                     _model.constants[i].array = default;
@@ -273,60 +289,14 @@ namespace Doji.AI {
             }
         }
 
-        /// <summary>
-        /// Uploads the weights to the GPU. From the file, it reads the next weight while it uploads one. From an
-        /// <see cref="IWeightSource"/>, it reads each weight into a staging buffer, then uploads it.
-        /// </summary>
-        private void Upload(IModelStorage storage, List<int> weights) {
-            var staging = new NativeArray<int>[2];
-            var commands = new NativeArray<ReadCommand>(2, Allocator.Persistent);
-            using var upload = new GpuUpload();
-            ReadHandle pending = default;
-            try {
-                if (_weights == null) {
-                    for (int b = 0; b < staging.Length; b++) {
-                        staging[b] = new NativeArray<int>(_largest / sizeof(int), Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
-                    }
-                    if (weights.Count > 0 && _source == null) {
-                        pending = StartRead(weights[0], staging[0].GetUnsafePtr(), commands, 0);
-                    }
-                }
-                for (int k = 0; k < weights.Count; k++) {
-                    int i = weights[k];
-                    var constant = _model.constants[i];
-                    int ints = Padded(constant.lengthBytes) / sizeof(int);
-                    NativeArray<int> source;
-                    if (_weights != null) {
-                        source = View(_weights + _weightOffsets[i], ints);
-                    } else if (_source != null) {
-                        source = staging[k % 2];
-                        ReadWeight(i, source.GetUnsafePtr());
-                    } else {
-                        Finish(ref pending, i);
-                        if (k + 1 < weights.Count) {
-                            int next = (k + 1) % 2;
-                            pending = StartRead(weights[k + 1], staging[next].GetUnsafePtr(), commands, next);
-                        }
-                        source = staging[k % 2];
-                    }
-                    Tensor tensor = storage.GetTensor(constant.index);
-                    var data = new ComputeTensorData(tensor.count);
-                    tensor.AdoptTensorData(data, disposePrevious: true, disposeIsDelayed: false);
-                    upload.Upload(source.GetUnsafeReadOnlyPtr(), data.buffer, ints);
-                }
-            } finally {
-                if (pending.IsValid()) {
-                    pending.JobHandle.Complete();
-                    pending.Dispose();
-                }
-                commands.Dispose();
-                foreach (var buffer in staging) {
-                    if (buffer.IsCreated) {
-                        buffer.Dispose();
-                    }
-                }
-            }
-        }
+        private bool HasNativeWeightCopy => _weights != null;
+
+        private NativeArray<int> WeightView(int i, int length) => View(_weights + _weightOffsets[i], length);
+
+        private void ReadWeight(int i, NativeArray<int> destination) => ReadWeight(i, destination.GetUnsafePtr());
+
+        private static void UploadWeight(GpuUpload upload, NativeArray<int> source, UnityEngine.ComputeBuffer destination, int ints) =>
+            upload.Upload(source.GetUnsafeReadOnlyPtr(), destination, ints);
 
         /// <summary>
         /// Copies the constant at position <paramref name="i"/> to <paramref name="destination"/>, from the copy in
@@ -367,9 +337,9 @@ namespace Doji.AI {
         /// Starts to read the constant at position <paramref name="i"/> from the file, like <see cref="Read"/>. The
         /// command stays in <paramref name="commands"/> until the read is finished.
         /// </summary>
-        private ReadHandle StartRead(int i, void* buffer, NativeArray<ReadCommand> commands, int slot) {
+        private ReadHandle StartRead(int i, NativeArray<int> buffer, NativeArray<ReadCommand> commands, int slot) {
             var command = (ReadCommand*)commands.GetUnsafePtr() + slot;
-            *command = new ReadCommand { Offset = _offsets[i], Size = _model.constants[i].lengthBytes, Buffer = buffer };
+            *command = new ReadCommand { Offset = _offsets[i], Size = _model.constants[i].lengthBytes, Buffer = buffer.GetUnsafePtr() };
             return AsyncReadManager.Read(Path, command, 1);
         }
 
@@ -476,4 +446,103 @@ namespace Doji.AI {
             }
         }
     }
+    public sealed partial class ModelFile {
+
+        /// <summary>
+        /// Creates a worker on the Unity thread, yielding between batches of weights so the Editor or player can
+        /// keep updating. A cancelled load disposes the partial worker and finishes its outstanding GPU uploads.
+        /// </summary>
+        /// <param name="nextFrame">Waits for the next update on the Unity thread.</param>
+        public async Task<Worker> CreateWorkerAsync(BackendType backendType, Func<CancellationToken, Task> nextFrame,
+            CancellationToken cancellationToken = default) {
+            if (nextFrame == null) {
+                throw new ArgumentNullException(nameof(nextFrame));
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            Worker worker = BeginWorker(backendType, out var loadWeights);
+            try {
+                var budget = System.Diagnostics.Stopwatch.StartNew();
+                foreach (var _ in loadWeights) {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (budget.Elapsed.TotalMilliseconds >= 8) {
+                        await nextFrame(cancellationToken);
+                        cancellationToken.ThrowIfCancellationRequested();
+                        budget.Restart();
+                    }
+                }
+                return worker;
+            } catch {
+                worker.Dispose();
+                throw;
+            }
+        }
+
+        private IEnumerable<int> LoadCpuWeights(IModelStorage storage, List<int> weights) {
+            foreach (int i in weights) {
+                LoadCpuWeight(storage, i);
+                yield return i;
+            }
+        }
+
+        /// <summary>
+        /// Uploads the weights to the GPU. From the file, it reads the next weight while it uploads one. From an
+        /// <see cref="IWeightSource"/>, it reads each weight into a staging buffer, then uploads it.
+        /// </summary>
+        private IEnumerable<int> Upload(IModelStorage storage, List<int> weights) {
+            using var upload = new GpuUpload();
+            var staging = new NativeArray<int>[_source == null ? 2 : 1];
+            NativeArray<ReadCommand> commands = default;
+            ReadHandle pending = default;
+            try {
+                if (!HasNativeWeightCopy) {
+                    for (int b = 0; b < staging.Length; b++) {
+                        staging[b] = new NativeArray<int>(_largest / sizeof(int), Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
+                    }
+                    if (weights.Count > 0 && _source == null) {
+                        commands = new NativeArray<ReadCommand>(2, Allocator.Persistent);
+                        pending = StartRead(weights[0], staging[0], commands, 0);
+                    }
+                }
+                for (int k = 0; k < weights.Count; k++) {
+                    int i = weights[k];
+                    var constant = _model.constants[i];
+                    int ints = Padded(constant.lengthBytes) / sizeof(int);
+                    NativeArray<int> source;
+                    if (HasNativeWeightCopy) {
+                        source = WeightView(i, ints);
+                    } else if (_source != null) {
+                        source = staging[0];
+                        ReadWeight(i, source);
+                    } else {
+                        Finish(ref pending, i);
+                        if (k + 1 < weights.Count) {
+                            int next = (k + 1) % 2;
+                            pending = StartRead(weights[k + 1], staging[next], commands, next);
+                        }
+                        source = staging[k % 2];
+                    }
+                    Tensor tensor = storage.GetTensor(constant.index);
+                    var data = new ComputeTensorData(tensor.count);
+                    tensor.AdoptTensorData(data, disposePrevious: true, disposeIsDelayed: false);
+                    UploadWeight(upload, source, data.buffer, ints);
+                    yield return i;
+                }
+            } finally {
+                if (pending.IsValid()) {
+                    pending.JobHandle.Complete();
+                    pending.Dispose();
+                }
+                if (commands.IsCreated) {
+                    commands.Dispose();
+                }
+                foreach (var buffer in staging) {
+                    if (buffer.IsCreated) {
+                        buffer.Dispose();
+                    }
+                }
+            }
+        }
+
+    }
+
 }
