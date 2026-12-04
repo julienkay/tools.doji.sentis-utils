@@ -28,3 +28,5 @@ A `ModelFile` can also get its weights from an `IWeightSource` instead of a `.se
 
 - It depends on the private `LoadModelDescription`. A new Inference Engine version can rename or change it.
 - A model changed by these features (custom layers) cannot be saved again. Call `LoadModel()` to get the plain model.
+
+`WorkerUtils.GetGpuWeightBufferBytes` sums each GPU constant buffer's element count times its stride. This includes padding in the buffers and packed weight layouts. The count covers model constant buffers only.

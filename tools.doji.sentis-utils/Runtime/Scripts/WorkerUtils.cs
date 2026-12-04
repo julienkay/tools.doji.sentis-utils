@@ -94,6 +94,32 @@ namespace Doji.AI {
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
 
         /// <summary>
+        /// Gets the allocated bytes of the GPU buffers for a worker's model constants.
+        /// Packed weights count their packed buffer size. CPU constants contribute zero bytes.
+        /// </summary>
+        public static long GetGpuWeightBufferBytes(this Worker worker) {
+            if (worker == null) {
+                throw new ArgumentNullException(nameof(worker));
+            }
+            if (worker.backendType != BackendType.GPUCompute) {
+                return 0;
+            }
+            if (WorkerModel?.GetValue(worker) is not Model model || WorkerStorage?.GetValue(worker) is not IModelStorage storage) {
+                throw new InvalidOperationException("Cannot inspect the worker's weights. This Inference Engine version does not expose the expected model and storage.");
+            }
+
+            long bytes = 0;
+            var counted = new HashSet<ComputeBuffer>();
+            foreach (var constant in model.constants) {
+                if (storage.GetTensor(constant.index)?.dataOnBackend is ComputeTensorData gpu &&
+                    gpu.buffer is ComputeBuffer buffer && counted.Add(buffer)) {
+                    bytes += (long)buffer.count * buffer.stride;
+                }
+            }
+            return bytes;
+        }
+
+        /// <summary>
         /// Sets input <paramref name="index"/> and, if the worker supports it, gives the tensor to the worker: the
         /// next <see cref="Worker.Schedule()"/> frees it after the last layer that reads it, so it does not stay in
         /// memory while the rest of the model runs. Workers of <see cref="ModelFile.CreateWorker"/> support it.
