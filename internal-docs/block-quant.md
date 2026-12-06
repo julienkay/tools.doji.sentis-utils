@@ -65,11 +65,15 @@ The grids of the IQ1, IQ2 and IQ3 types are constant arrays in the shader and in
 
 The earlier `MatMul*` kernels (now removed) read each value of W once per 4 input rows. A prompt chunk of 256 rows through a large head (Qwen2.5, 151936 x 896) was then one dispatch of several seconds, and Windows reset the GPU (D3D12 `887a0006`, device removed). The tiled kernels finish that dispatch in a small part of the time.
 
-All kernels compute in float32. `TiledMinRows` (internal, 17) is where the tiled kernels take over. The tiled kernels read k in chunks of 16 values; F16 allows any even k, so the last chunk sets the values of X and W past k to zero.
+All kernels compute in float32. `TiledMinRows` (internal, 17) is where the tiled kernels take over. `Half()` converts the float16 scales by hand, because `f16tof32` may flush subnormal values to zero and K-quant scales are often subnormal. The tiled kernels read k in chunks of 16 values; F16 allows any even k, so the last chunk sets the values of X and W past k to zero.
 
 ## A few rows of input
 
-Decoding a few rows at once is still limited by reading W, so a run of 2 to 16 rows should cost about as much as one row. Each warp of a `Rows*` kernel computes 4 rows of W (as `VecMat*`) for all rows of X in one pass, so each value of W is read and dequantized once. The threads take units of 4 values in turn with `Value4*`, as `ExpertMatMul*` does. For each chunk of 128 values of k, the group copies the chunk of X to groupshared memory, and each thread loads the next chunk of X and of W into registers before it computes with the current one. The sums of a thread (4 rows of W x T rows of X) are added across the warp through groupshared memory in rounds of 32: thread j adds sum j of the 32 threads, from rows of 33 floats so the reads use different banks.
+**In plain words.** To write one token, a model reads all its weights once; the arithmetic is small next to that read. So the model can process a few tokens in one run for about the cost of one, if the kernel reads each weight once for all the tokens. Speculative decoding (prompt lookup decoding in transformers, `prompt_lookup_num_tokens`) and short chat turns depend on this. The earlier kernels for 2 to 16 rows did not have this property, so a run of a few tokens cost 2.5 to 9 times one token.
+
+**Origin.** llama.cpp has the same kind of kernel: `mul_mat_vec_q` ("MMVQ") multiplies a quantized matrix by up to 8 vectors in one pass (`MMVQ_MAX_BATCH_SIZE`), and switches to its tiled kernels (`mul_mat_q`) for more. The general name is a small-batch GEMV (matrix-vector product for a few vectors).
+
+**How.** Each warp of a `Rows*` kernel computes 4 rows of W (as `VecMat*`) for all rows of X in one pass, so each value of W is read and dequantized once. The threads take units of 4 values in turn with `Value4*`, as `ExpertMatMul*` does. For each chunk of 128 values of k, the group copies the chunk of X to groupshared memory, and each thread loads the next chunk of X and of W into registers before it computes with the current one. The sums of a thread (4 rows of W x T rows of X) are added across the warp through groupshared memory in rounds of 32: thread j adds sum j of the 32 threads, from rows of 33 floats so the reads use different banks.
 
 There are three variants, with T = 4, 8 and 16 sums per row of W. The dispatch takes the smallest that holds the rows. With one kernel of 16 sums, 2 rows took twice the time of a kernel with 4 sums: the registers of the unused sums cut the warps that a GPU core runs at once.
 
@@ -90,7 +94,7 @@ Time of one MatMul, in microseconds (RTX 3060, D3D12, Unity 6000.6.4f1, December
 | Q4_K 8192 -> 2048, before | 94 | 198 | 205 | 850 | 852 | 866 |
 | Q4_K 8192 -> 2048, after | 85–97 | 151–160 | 161–169 | 218–236 | 344–452 | 378–408 |
 
-Q4_K and the other K-quants gain less than Q8_0: `Value4Q4_K` decodes the scales of a sub-block for each 4 values, where `VecMat` decodes them once per 32 values. A unit of several words per thread for these formats (as `VecMat` has) is not done yet. `Half()` converts the float16 scales by hand, because `f16tof32` may flush subnormal values to zero and K-quant scales are often subnormal.
+Q4_K and the other K-quants gain less than Q8_0: `Value4Q4_K` decodes the scales of a sub-block for each 4 values, where `VecMat` decodes them once per 32 values. A unit of several words per thread for these formats (as `VecMat` has) is not done yet.
 
 FXC (the shader compiler of Direct3D 11) miscompiled the Q4_K scale unpacking when it used variable shifts (`word >> (8 * (j & 3))`): the products were wrong, with no error. `ByteAt` picks the byte from a vector of the four bytes instead. The tests run on Direct3D 11, Direct3D 12 and Vulkan.
 
