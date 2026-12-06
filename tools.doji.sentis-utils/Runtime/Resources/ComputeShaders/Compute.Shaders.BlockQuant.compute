@@ -21,10 +21,6 @@
 #pragma kernel ExpertMatMulMXFP4
 #pragma kernel ExpertMatMulTQ1_0
 #pragma kernel ExpertMatMulTQ2_0
-#pragma kernel MatMulQ8_0
-#pragma kernel MatMulQ4_K
-#pragma kernel MatMulQ6_K
-#pragma kernel MatMulQ5_K
 #pragma kernel VecMatQ8_0
 #pragma kernel VecMatQ4_K
 #pragma kernel VecMatQ6_K
@@ -33,7 +29,6 @@
 #pragma kernel GatherQ4_K
 #pragma kernel GatherQ6_K
 #pragma kernel GatherQ5_K
-#pragma kernel MatMulF16
 #pragma kernel VecMatF16
 #pragma kernel GatherF16
 #pragma kernel TiledQ8_0
@@ -47,12 +42,6 @@
 #pragma kernel VecMatQ5_1
 #pragma kernel VecMatQ2_K
 #pragma kernel VecMatQ3_K
-#pragma kernel MatMulQ4_0
-#pragma kernel MatMulQ4_1
-#pragma kernel MatMulQ5_0
-#pragma kernel MatMulQ5_1
-#pragma kernel MatMulQ2_K
-#pragma kernel MatMulQ3_K
 #pragma kernel GatherQ4_0
 #pragma kernel GatherQ4_1
 #pragma kernel GatherQ5_0
@@ -67,58 +56,116 @@
 #pragma kernel TiledQ3_K
 #pragma kernel VecMatIQ4_NL
 #pragma kernel VecMatIQ4_XS
-#pragma kernel MatMulIQ4_NL
-#pragma kernel MatMulIQ4_XS
 #pragma kernel GatherIQ4_NL
 #pragma kernel GatherIQ4_XS
 #pragma kernel TiledIQ4_NL
 #pragma kernel TiledIQ4_XS
 #pragma kernel VecMatIQ2_XXS
-#pragma kernel MatMulIQ2_XXS
 #pragma kernel GatherIQ2_XXS
 #pragma kernel TiledIQ2_XXS
 #pragma kernel VecMatIQ2_XS
-#pragma kernel MatMulIQ2_XS
 #pragma kernel GatherIQ2_XS
 #pragma kernel TiledIQ2_XS
 #pragma kernel VecMatIQ2_S
-#pragma kernel MatMulIQ2_S
 #pragma kernel GatherIQ2_S
 #pragma kernel TiledIQ2_S
 #pragma kernel VecMatIQ3_XXS
-#pragma kernel MatMulIQ3_XXS
 #pragma kernel GatherIQ3_XXS
 #pragma kernel TiledIQ3_XXS
 #pragma kernel VecMatIQ3_S
-#pragma kernel MatMulIQ3_S
 #pragma kernel GatherIQ3_S
 #pragma kernel TiledIQ3_S
 #pragma kernel VecMatIQ1_S
-#pragma kernel MatMulIQ1_S
 #pragma kernel GatherIQ1_S
 #pragma kernel TiledIQ1_S
 #pragma kernel VecMatIQ1_M
-#pragma kernel MatMulIQ1_M
 #pragma kernel GatherIQ1_M
 #pragma kernel TiledIQ1_M
 #pragma kernel VecMatMXFP4
-#pragma kernel MatMulMXFP4
 #pragma kernel GatherMXFP4
 #pragma kernel TiledMXFP4
 #pragma kernel VecMatTQ1_0
-#pragma kernel MatMulTQ1_0
 #pragma kernel GatherTQ1_0
 #pragma kernel TiledTQ1_0
 #pragma kernel VecMatTQ2_0
-#pragma kernel MatMulTQ2_0
 #pragma kernel GatherTQ2_0
 #pragma kernel TiledTQ2_0
+#pragma kernel Rows4Q8_0
+#pragma kernel Rows8Q8_0
+#pragma kernel Rows16Q8_0
+#pragma kernel Rows4Q4_K
+#pragma kernel Rows8Q4_K
+#pragma kernel Rows16Q4_K
+#pragma kernel Rows4Q6_K
+#pragma kernel Rows8Q6_K
+#pragma kernel Rows16Q6_K
+#pragma kernel Rows4Q5_K
+#pragma kernel Rows8Q5_K
+#pragma kernel Rows16Q5_K
+#pragma kernel Rows4F16
+#pragma kernel Rows8F16
+#pragma kernel Rows16F16
+#pragma kernel Rows4Q4_0
+#pragma kernel Rows8Q4_0
+#pragma kernel Rows16Q4_0
+#pragma kernel Rows4Q4_1
+#pragma kernel Rows8Q4_1
+#pragma kernel Rows16Q4_1
+#pragma kernel Rows4Q5_0
+#pragma kernel Rows8Q5_0
+#pragma kernel Rows16Q5_0
+#pragma kernel Rows4Q5_1
+#pragma kernel Rows8Q5_1
+#pragma kernel Rows16Q5_1
+#pragma kernel Rows4Q2_K
+#pragma kernel Rows8Q2_K
+#pragma kernel Rows16Q2_K
+#pragma kernel Rows4Q3_K
+#pragma kernel Rows8Q3_K
+#pragma kernel Rows16Q3_K
+#pragma kernel Rows4IQ4_NL
+#pragma kernel Rows8IQ4_NL
+#pragma kernel Rows16IQ4_NL
+#pragma kernel Rows4IQ4_XS
+#pragma kernel Rows8IQ4_XS
+#pragma kernel Rows16IQ4_XS
+#pragma kernel Rows4IQ2_XXS
+#pragma kernel Rows8IQ2_XXS
+#pragma kernel Rows16IQ2_XXS
+#pragma kernel Rows4IQ2_XS
+#pragma kernel Rows8IQ2_XS
+#pragma kernel Rows16IQ2_XS
+#pragma kernel Rows4IQ2_S
+#pragma kernel Rows8IQ2_S
+#pragma kernel Rows16IQ2_S
+#pragma kernel Rows4IQ3_XXS
+#pragma kernel Rows8IQ3_XXS
+#pragma kernel Rows16IQ3_XXS
+#pragma kernel Rows4IQ3_S
+#pragma kernel Rows8IQ3_S
+#pragma kernel Rows16IQ3_S
+#pragma kernel Rows4IQ1_S
+#pragma kernel Rows8IQ1_S
+#pragma kernel Rows16IQ1_S
+#pragma kernel Rows4IQ1_M
+#pragma kernel Rows8IQ1_M
+#pragma kernel Rows16IQ1_M
+#pragma kernel Rows4MXFP4
+#pragma kernel Rows8MXFP4
+#pragma kernel Rows16MXFP4
+#pragma kernel Rows4TQ1_0
+#pragma kernel Rows8TQ1_0
+#pragma kernel Rows16TQ1_0
+#pragma kernel Rows4TQ2_0
+#pragma kernel Rows8TQ2_0
+#pragma kernel Rows16TQ2_0
 
 // O[m, n] = sum_k X[m, k] W[n, k], with W in the packed blocks of BlockQuant.cs. Each group computes ROWS rows n, with
 // LANES threads per row. The threads of a row take its units in turn: a unit is one 32-bit word of quantized values,
 // so neighbouring threads read neighbouring words. The VecMat kernels are for one row of X (M = 1): each warp computes
-// RW rows, with units of several words per thread (see VECMAT). The Gather kernels write rows of W as float32. The Tiled kernels are for many rows of X (a
-// prompt): each group computes a tile of TILE x TILE outputs from chunks of TILE_K values of X and of W in
+// RW rows, with units of several words per thread (see VECMAT). The Rows kernels are for 2 to 16 rows of X: each warp
+// computes RW rows of W for all rows of X (see ROWS_KERNEL). The Gather kernels write rows of W as float32. The Tiled
+// kernels are for more rows of X (a prompt): each group computes a tile of TILE x TILE outputs from chunks of TILE_K values of X and of W in
 // groupshared memory, so each value of W is dequantized once per tile of TILE rows of X.
 //
 // Packed layouts, in 32-bit words:
@@ -149,7 +196,7 @@
 #define LANES 32
 #define ROWS 4
 #define THREADS (LANES * ROWS)
-#define MT 4
+#define SUM_SLOTS 4
 #define GATHER_THREADS 64
 
 StructuredBuffer<float> Xptr;
@@ -158,7 +205,7 @@ StructuredBuffer<int> Iptr;
 RWStructuredBuffer<float> Optr;
 uint M, K, N, GroupsX, Count, ExpertRows, Repeat;
 
-groupshared float partial[THREADS * MT];
+groupshared float partial[THREADS * SUM_SLOTS];
 
 // f16tof32 may flush subnormal halves to zero, and K-quant scales are often subnormal. A normal half is its exponent
 // and mantissa moved to the float's positions, with the exponent bias of the float; a subnormal half is its mantissa
@@ -244,24 +291,6 @@ struct Q4Unit
     float d0, d1, m0, m1;
 };
 
-Q4Unit LoadQ4(uint n, uint u)
-{
-    uint superBlocks = K / 256;
-    uint sb = u / 32, w = u % 32, p = w / 8;
-    uint base = (n * superBlocks + sb) * 36;
-    uint head = Wptr[base];
-    float d = Half(head), dmin = Half(head >> 16);
-    uint2 sm0 = ScaleMin(base, 2 * p), sm1 = ScaleMin(base, 2 * p + 1);
-    Q4Unit unit;
-    unit.word = Wptr[base + 4 + w];
-    unit.k0 = sb * 256 + 2 * p * 32 + (w % 8) * 4;
-    unit.d0 = d * sm0.x;
-    unit.d1 = d * sm1.x;
-    unit.m0 = dmin * sm0.y;
-    unit.m1 = dmin * sm1.y;
-    return unit;
-}
-
 // ---- Q5_K ----
 
 // As Q4_K, and the fifth bit of value l of the pair of sub-blocks p is bit 2p (low nibble) or 2p + 1 (high
@@ -302,171 +331,6 @@ uint Q5Hi(Q5Unit unit, uint i) { return ((unit.q4.word >> (8 * i + 4)) & 0xF) | 
 // Word w of a super-block's low bits: half h = w / 16, bytes b = (w % 16) * 4 .. + 3 of that half. Bytes below 32
 // hold values l and l + 64 of the half (l = b), the others values l + 32 and l + 96 (l = b - 32). The high bits of
 // value l are in byte l of the half's 32 high-bit bytes, at bit 0, 2, 4 or 6 for the four values.
-struct Q6Unit
-{
-    uint ql, qh, kLo, shiftLo;
-    float dLo, dHi;
-};
-
-Q6Unit LoadQ6(uint n, uint u)
-{
-    uint superBlocks = K / 256;
-    uint sb = u / 32, w = u % 32, h = w / 16, b = (w % 16) * 4;
-    bool upper = b >= 32;
-    uint l = upper ? b - 32 : b;
-    uint base = (n * superBlocks + sb) * 53;
-    float d = Half(Wptr[base + 52]);
-    uint scLo = h * 8 + l / 16 + (upper ? 2 : 0), scHi = scLo + 4;
-    Q6Unit unit;
-    unit.ql = Wptr[base + w];
-    unit.qh = Wptr[base + 32 + h * 8 + l / 4];
-    unit.kLo = sb * 256 + h * 128 + l + (upper ? 32 : 0);
-    unit.shiftLo = upper ? 2 : 0;
-    unit.dLo = d * Int8(Wptr[base + 48 + scLo / 4], scLo % 4);
-    unit.dHi = d * Int8(Wptr[base + 48 + scHi / 4], scHi % 4);
-    return unit;
-}
-
-// The low-bits value (i = 0..3) at kLo + i and the high one at kLo + 64 + i.
-int Q6Lo(Q6Unit unit, uint i) { return (int)((Byte(unit.ql, i) & 0xF) | (((Byte(unit.qh, i) >> unit.shiftLo) & 3) << 4)) - 32; }
-int Q6Hi(Q6Unit unit, uint i) { return (int)((Byte(unit.ql, i) >> 4) | (((Byte(unit.qh, i) >> (unit.shiftLo + 4)) & 3) << 4)) - 32; }
-
-// ---- Several rows of X: MT rows at once, read from the buffer ----
-
-[numthreads(THREADS, 1, 1)]
-void MatMulQ8_0(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
-{
-    uint lane = tid % LANES, n = Row(groupID, tid);
-    uint words = K / 4;
-    for (uint m0 = 0; m0 < M; m0 += MT)
-    {
-        float acc[MT];
-        uint mt;
-        [unroll] for (mt = 0; mt < MT; mt++) acc[mt] = 0;
-        if (n < N)
-        {
-            for (uint u = lane; u < words; u += LANES)
-            {
-                uint word = Wptr[n * words + u];
-                float d = Q8Scale(n, u / 8);
-                float q0 = Int8(word, 0) * d, q1 = Int8(word, 1) * d, q2 = Int8(word, 2) * d, q3 = Int8(word, 3) * d;
-                [unroll] for (mt = 0; mt < MT; mt++)
-                {
-                    uint x = min(m0 + mt, M - 1) * K + u * 4;
-                    acc[mt] += q0 * Xptr[x] + q1 * Xptr[x + 1] + q2 * Xptr[x + 2] + q3 * Xptr[x + 3];
-                }
-            }
-        }
-        [unroll] for (mt = 0; mt < MT; mt++)
-        {
-            float total = SumLanes(tid, lane, acc[mt], mt);
-            if (lane == 0 && n < N && m0 + mt < M) Optr[(m0 + mt) * N + n] = total;
-        }
-    }
-}
-
-[numthreads(THREADS, 1, 1)]
-void MatMulQ4_K(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
-{
-    uint lane = tid % LANES, n = Row(groupID, tid);
-    for (uint m0 = 0; m0 < M; m0 += MT)
-    {
-        float acc[MT];
-        uint mt;
-        [unroll] for (mt = 0; mt < MT; mt++) acc[mt] = 0;
-        if (n < N)
-        {
-            for (uint u = lane; u < K / 8; u += LANES)
-            {
-                Q4Unit unit = LoadQ4(n, u);
-                [unroll] for (uint i = 0; i < 4; i++)
-                {
-                    float wlo = ((unit.word >> (8 * i)) & 0xF) * unit.d0 - unit.m0;
-                    float whi = ((unit.word >> (8 * i + 4)) & 0xF) * unit.d1 - unit.m1;
-                    [unroll] for (mt = 0; mt < MT; mt++)
-                    {
-                        uint row = min(m0 + mt, M - 1) * K;
-                        acc[mt] += wlo * Xptr[row + unit.k0 + i] + whi * Xptr[row + unit.k0 + 32 + i];
-                    }
-                }
-            }
-        }
-        [unroll] for (mt = 0; mt < MT; mt++)
-        {
-            float total = SumLanes(tid, lane, acc[mt], mt);
-            if (lane == 0 && n < N && m0 + mt < M) Optr[(m0 + mt) * N + n] = total;
-        }
-    }
-}
-
-[numthreads(THREADS, 1, 1)]
-void MatMulQ6_K(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
-{
-    uint lane = tid % LANES, n = Row(groupID, tid);
-    for (uint m0 = 0; m0 < M; m0 += MT)
-    {
-        float acc[MT];
-        uint mt;
-        [unroll] for (mt = 0; mt < MT; mt++) acc[mt] = 0;
-        if (n < N)
-        {
-            for (uint u = lane; u < K / 8; u += LANES)
-            {
-                Q6Unit unit = LoadQ6(n, u);
-                [unroll] for (uint i = 0; i < 4; i++)
-                {
-                    float wlo = Q6Lo(unit, i) * unit.dLo;
-                    float whi = Q6Hi(unit, i) * unit.dHi;
-                    [unroll] for (mt = 0; mt < MT; mt++)
-                    {
-                        uint row = min(m0 + mt, M - 1) * K;
-                        acc[mt] += wlo * Xptr[row + unit.kLo + i] + whi * Xptr[row + unit.kLo + 64 + i];
-                    }
-                }
-            }
-        }
-        [unroll] for (mt = 0; mt < MT; mt++)
-        {
-            float total = SumLanes(tid, lane, acc[mt], mt);
-            if (lane == 0 && n < N && m0 + mt < M) Optr[(m0 + mt) * N + n] = total;
-        }
-    }
-}
-
-[numthreads(THREADS, 1, 1)]
-void MatMulQ5_K(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
-{
-    uint lane = tid % LANES, n = Row(groupID, tid);
-    for (uint m0 = 0; m0 < M; m0 += MT)
-    {
-        float acc[MT];
-        uint mt;
-        [unroll] for (mt = 0; mt < MT; mt++) acc[mt] = 0;
-        if (n < N)
-        {
-            for (uint u = lane; u < K / 8; u += LANES)
-            {
-                Q5Unit unit = LoadQ5(n, u);
-                [unroll] for (uint i = 0; i < 4; i++)
-                {
-                    float wlo = Q5Lo(unit, i) * unit.q4.d0 - unit.q4.m0;
-                    float whi = Q5Hi(unit, i) * unit.q4.d1 - unit.q4.m1;
-                    [unroll] for (mt = 0; mt < MT; mt++)
-                    {
-                        uint row = min(m0 + mt, M - 1) * K;
-                        acc[mt] += wlo * Xptr[row + unit.q4.k0 + i] + whi * Xptr[row + unit.q4.k0 + 32 + i];
-                    }
-                }
-            }
-        }
-        [unroll] for (mt = 0; mt < MT; mt++)
-        {
-            float total = SumLanes(tid, lane, acc[mt], mt);
-            if (lane == 0 && n < N && m0 + mt < M) Optr[(m0 + mt) * N + n] = total;
-        }
-    }
-}
-
 // ---- Rows of W: one thread per output value ----
 
 bool GatherIndex(uint3 groupID, uint tid, out uint row, out uint c, out uint o)
@@ -559,37 +423,6 @@ GATHER(F16)
 #define TSIDE (TILE / TT)
 
 // ---- F16 ----
-
-[numthreads(THREADS, 1, 1)]
-void MatMulF16(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex)
-{
-    uint lane = tid % LANES, n = Row(groupID, tid);
-    uint words = K / 2;
-    for (uint m0 = 0; m0 < M; m0 += MT)
-    {
-        float acc[MT];
-        uint mt;
-        [unroll] for (mt = 0; mt < MT; mt++) acc[mt] = 0;
-        if (n < N)
-        {
-            for (uint u = lane; u < words; u += LANES)
-            {
-                uint word = Wptr[n * words + u];
-                float w0 = Half(word), w1 = Half(word >> 16);
-                [unroll] for (mt = 0; mt < MT; mt++)
-                {
-                    uint x = min(m0 + mt, M - 1) * K + u * 2;
-                    acc[mt] += w0 * Xptr[x] + w1 * Xptr[x + 1];
-                }
-            }
-        }
-        [unroll] for (mt = 0; mt < MT; mt++)
-        {
-            float total = SumLanes(tid, lane, acc[mt], mt);
-            if (lane == 0 && n < N && m0 + mt < M) Optr[(m0 + mt) * N + n] = total;
-        }
-    }
-}
 
 // ---- Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K: units of 4 values ----
 
@@ -1253,33 +1086,6 @@ float ValueQ3_K(uint row, uint c) { return Value4Q3_K(row, c & ~3u)[c & 3]; }
 
 float4 X4(uint i) { return float4(Xptr[i], Xptr[i + 1], Xptr[i + 2], Xptr[i + 3]); }
 
-// The threads of a row take its units of 4 values in turn.
-#define MATMUL4(FORMAT) \
-[numthreads(THREADS, 1, 1)] \
-void MatMul##FORMAT(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex) \
-{ \
-    uint lane = tid % LANES, n = Row(groupID, tid); \
-    LoadTables##FORMAT(tid, THREADS); \
-    for (uint m0 = 0; m0 < M; m0 += MT) \
-    { \
-        float acc[MT]; \
-        uint mt; \
-        [unroll] for (mt = 0; mt < MT; mt++) acc[mt] = 0; \
-        if (n < N) \
-        { \
-            for (uint u = lane; u < K / 4; u += LANES) \
-            { \
-                float4 w = Value4##FORMAT(n, 4 * u); \
-                [unroll] for (mt = 0; mt < MT; mt++) acc[mt] += dot(w, X4(min(m0 + mt, M - 1) * K + 4 * u)); \
-            } \
-        } \
-        [unroll] for (mt = 0; mt < MT; mt++) \
-        { \
-            float total = SumLanes(tid, lane, acc[mt], mt); \
-            if (lane == 0 && n < N && m0 + mt < M) Optr[(m0 + mt) * N + n] = total; \
-        } \
-    } \
-}
 
 
 
@@ -1308,7 +1114,7 @@ float DotUnitQ8_0(uint row, uint u, XUnit x)
     return Q8Scale(row, u / 8) * dot(float4(Int8(word, 0), Int8(word, 1), Int8(word, 2), Int8(word, 3)), x.a);
 }
 
-// Q5_K: units of one word of 4-bit values, 4 values at k0 and 4 at k0 + 32 (see LoadQ4).
+// Q5_K: units of one word of 4-bit values, 4 values at k0 and 4 at k0 + 32 (see Q4Unit).
 uint Q4K0(uint u) { uint w = u % 32; return (u / 32) * 256 + (w / 8) * 64 + (w % 8) * 4; }
 XUnit XUnitQ4_K(uint u) { uint k0 = Q4K0(u); XUnit x; x.a = X4(k0); x.b = X4(k0 + 32); x.c = 0; x.d = 0; return x; }
 
@@ -1477,7 +1283,7 @@ float DotUnit4WQ4_K(uint row, uint u, XUnit unused)
     return Half(head) * (sm0.x * lo + sm1.x * hi) - Half(head >> 16) * (sm0.y * sumLo + sm1.y * sumHi);
 }
 
-// Q6_K, 4 words: words 4g .. 4g + 3 (g = u % 8) of the low bits of a super-block, which share their scales (see LoadQ6).
+// Q6_K, 4 words: words 4g .. 4g + 3 (g = u % 8) of the low bits of a super-block, which share their scales (see the Q6_K layout above).
 float DotUnit4WQ6_K(uint row, uint u, XUnit unused)
 {
     uint base = (row * (K / 256) + u / 8) * 53, g = u % 8, h = g / 4, b = (g % 4) * 16;
@@ -1577,17 +1383,22 @@ groupshared float4 tileW4[TILE_K * TROW];
 // threads read neighbouring float4s. For each chunk of TILE_K values of k, the group writes the chunk of X and the
 // dequantized chunk of W to groupshared memory, 4 rows (of X) or 4 columns (of W) per float4, so a thread reads 4
 // values at a time. Each thread dequantizes 4 x 4 values of W: TSIDE x TSIDE equals (TILE / 4) x (TILE_K / 4).
-// 128 x 64 and 128 x 128 tiles, and TILE_K = 32, were slower. K is a multiple of TILE_K. Each thread loads the next chunk into
-// registers before it computes with the current one, so the loads and the dequantization overlap the products.
+// 128 x 64 and 128 x 128 tiles, and TILE_K = 32, were slower. Each thread loads the next chunk into registers before it
+// computes with the current one, so the loads and the dequantization overlap the products. K is a multiple of TILE_K
+// except for F16 (a multiple of 2): the values of X and W past K are zero in the last chunk.
 #define X_SLOTS (TILE_K * TILE / 4 / (TSIDE * TSIDE))
 #define X_SLOT_ROWS (TSIDE * TSIDE / TILE_K)
 #define TILE_LOAD(FORMAT, KC) \
     [unroll] for (e = 0; e < X_SLOTS; e++) \
     { \
         uint m = m0 + 4 * (xr4 + e * X_SLOT_ROWS); \
-        [unroll] for (i = 0; i < 4; i++) xv[e][i] = m + i < M ? Xptr[(m + i) * K + (KC) + xk] : 0; \
+        [unroll] for (i = 0; i < 4; i++) xv[e][i] = m + i < M && (KC) + xk < K ? Xptr[(m + i) * K + (KC) + xk] : 0; \
     } \
-    [unroll] for (i = 0; i < 4; i++) w[i] = Value4##FORMAT(min(n + i, N - 1), (KC) + 4 * k4);
+    [unroll] for (i = 0; i < 4; i++) \
+    { \
+        w[i] = Value4##FORMAT(min(n + i, N - 1), (KC) + 4 * k4); \
+        w[i] = (KC) + 4 * k4 + uint4(0, 1, 2, 3) < K ? w[i] : 0; \
+    }
 #define TILED4(FORMAT) \
 [numthreads(TSIDE, TSIDE, 1)] \
 void Tiled##FORMAT(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID, uint tid : SV_GroupIndex) \
@@ -1630,7 +1441,7 @@ void Tiled##FORMAT(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID
     } \
 }
 
-#define KERNELS4(FORMAT) MATMUL4(FORMAT) GATHER(FORMAT) TILED4(FORMAT)
+#define KERNELS4(FORMAT) GATHER(FORMAT) TILED4(FORMAT)
 
 KERNELS4(Q4_0)
 KERNELS4(Q4_1)
@@ -1763,3 +1574,106 @@ EXPERT_MATMUL(IQ1_M)
 EXPERT_MATMUL(MXFP4)
 EXPERT_MATMUL(TQ1_0)
 EXPERT_MATMUL(TQ2_0)
+
+// ---- A few rows of X (2 to 16): RW rows of W per warp, all rows of X in one pass ----
+
+// For a few rows of X (the tokens of a speculative draft, a short chat turn), decoding is still limited by reading W.
+// Each warp computes RW rows of W for all M rows of X, so each value of W is read and dequantized once. The threads
+// of a warp take the units of 4 values in turn, as ExpertMatMul does. For each chunk of 4 * LANES values of k, the
+// group copies the chunk of X to groupshared memory, so the 4 warps read X from the buffer once. Each thread loads
+// the next chunk of X and of W into registers before it computes with the current chunk.
+//
+// A kernel keeps RW x T sums per thread, T = 4, 8 or 16 (Rows4, Rows8, Rows16), the fewest that hold M. With 16 sums
+// for 2 rows, the registers of the unused sums cut the threads that a GPU core runs at once, and 2 rows cost twice the
+// time of 4 rows with 4 sums.
+//
+// The sums of a thread are added across the warp in rounds of LANES sums: each thread writes its sums to groupshared
+// memory, and thread j adds sum j of the 32 threads. A row of rowsShared has one float of padding, so the threads that
+// read sum j of thread i, i + 1, ... use different banks. The chunks of X use the same memory.
+groupshared float rowsShared[ROWS * LANES * (LANES + 1)];
+
+// Float4 q of the chunk of X at column c0: row q / LANES, columns c0 + 4 (q % LANES) .. + 3, zero past M and K.
+float4 RowsX(uint q, uint c0)
+{
+    uint c = c0 + 4 * (q % LANES), i = (q / LANES) * K + c;
+    if (q >= M * LANES || c >= K) return 0;
+    return c + 3 < K ? X4(i) : float4(Xptr[i], Xptr[i + 1], 0, 0);
+}
+
+// T sums per row of W; T * LANES / THREADS float4s of each chunk of X per thread.
+#define ROWS_KERNEL(T, FORMAT) \
+[numthreads(THREADS, 1, 1)] \
+void Rows##T##FORMAT(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex) \
+{ \
+    uint lane = tid % LANES, warp = tid / LANES, n0 = Row(groupID, tid) * RW, r, mt, j; \
+    LoadTables##FORMAT(tid, THREADS); \
+    float acc[RW][T]; \
+    [unroll] for (r = 0; r < RW; r++) [unroll] for (mt = 0; mt < T; mt++) acc[r][mt] = 0; \
+    float4 xNext[T * LANES / THREADS], wNext[RW], w[RW]; \
+    [unroll] for (j = 0; j < T * LANES / THREADS; j++) xNext[j] = RowsX(tid + j * THREADS, 0); \
+    [unroll] for (r = 0; r < RW; r++) wNext[r] = n0 < N && 4 * lane < K ? ExpertValues##FORMAT(min(n0 + r, N - 1), 4 * lane) : 0; \
+    for (uint c0 = 0; c0 < K; c0 += 4 * LANES) \
+    { \
+        [unroll] for (j = 0; j < T * LANES / THREADS; j++) \
+        { \
+            uint q = 4 * (tid + j * THREADS); \
+            rowsShared[q] = xNext[j].x; rowsShared[q + 1] = xNext[j].y; rowsShared[q + 2] = xNext[j].z; rowsShared[q + 3] = xNext[j].w; \
+        } \
+        [unroll] for (r = 0; r < RW; r++) w[r] = wNext[r]; \
+        GroupMemoryBarrierWithGroupSync(); \
+        uint next = c0 + 4 * LANES, col = next + 4 * lane; \
+        [unroll] for (j = 0; j < T * LANES / THREADS; j++) xNext[j] = RowsX(tid + j * THREADS, next); \
+        [unroll] for (r = 0; r < RW; r++) wNext[r] = n0 < N && col < K ? ExpertValues##FORMAT(min(n0 + r, N - 1), col) : 0; \
+        [unroll] for (mt = 0; mt < T; mt++) \
+        { \
+            if (mt < M) \
+            { \
+                uint i = 4 * (mt * LANES + lane); \
+                float4 x = float4(rowsShared[i], rowsShared[i + 1], rowsShared[i + 2], rowsShared[i + 3]); \
+                [unroll] for (r = 0; r < RW; r++) acc[r][mt] += dot(w[r], x); \
+            } \
+        } \
+        GroupMemoryBarrierWithGroupSync(); \
+    } \
+    [unroll] for (uint round = 0; round < (RW * T + LANES - 1) / LANES; round++) \
+    { \
+        [unroll] for (uint s = 0; s < LANES && round * LANES + s < RW * T; s++) \
+        { \
+            uint slot = round * LANES + s; \
+            rowsShared[(warp * LANES + s) * (LANES + 1) + lane] = acc[slot / T][slot % T]; \
+        } \
+        GroupMemoryBarrierWithGroupSync(); \
+        float total = 0; \
+        uint b = (warp * LANES + lane) * (LANES + 1); \
+        [unroll] for (uint i = 0; i < LANES; i++) total += rowsShared[b + i]; \
+        uint slot = round * LANES + lane, row = n0 + slot / T, m = slot % T; \
+        if (slot < RW * T && row < N && m < M) Optr[m * N + row] = total; \
+        GroupMemoryBarrierWithGroupSync(); \
+    } \
+}
+
+#define ROWS_KERNELS(FORMAT) ROWS_KERNEL(4, FORMAT) ROWS_KERNEL(8, FORMAT) ROWS_KERNEL(16, FORMAT)
+
+ROWS_KERNELS(Q8_0)
+ROWS_KERNELS(Q4_K)
+ROWS_KERNELS(Q6_K)
+ROWS_KERNELS(Q5_K)
+ROWS_KERNELS(F16)
+ROWS_KERNELS(Q4_0)
+ROWS_KERNELS(Q4_1)
+ROWS_KERNELS(Q5_0)
+ROWS_KERNELS(Q5_1)
+ROWS_KERNELS(Q2_K)
+ROWS_KERNELS(Q3_K)
+ROWS_KERNELS(IQ4_NL)
+ROWS_KERNELS(IQ4_XS)
+ROWS_KERNELS(IQ2_XXS)
+ROWS_KERNELS(IQ2_XS)
+ROWS_KERNELS(IQ2_S)
+ROWS_KERNELS(IQ3_XXS)
+ROWS_KERNELS(IQ3_S)
+ROWS_KERNELS(IQ1_S)
+ROWS_KERNELS(IQ1_M)
+ROWS_KERNELS(MXFP4)
+ROWS_KERNELS(TQ1_0)
+ROWS_KERNELS(TQ2_0)

@@ -159,18 +159,22 @@ namespace Unity.InferenceEngine.Layers {
 
     internal static unsafe class BlockQuantKernels {
 
-        // Warps per thread group: one row of the weight each, or VecMatRowsPerWarp rows in the M = 1 kernels.
+        // Warps per thread group, and rows of the weight per warp in the VecMat and Rows kernels.
         private const int RowsPerGroup = 4, VecMatRowsPerWarp = 4, GatherThreads = 64, Tile = 64;
 
-        /// <summary>The fewest rows of input for which the tiled kernels run instead of the MatMul kernels.</summary>
-        internal static int TiledMinRows = 8;
+        /// <summary>The most rows of input for which the Rows kernels run (Rows16).</summary>
+        internal const int RowsMaxRows = 16;
+
+        /// <summary>The fewest rows of input for which the tiled kernels run instead of the Rows kernels.</summary>
+        internal static int TiledMinRows = RowsMaxRows + 1;
 
         private const int FormatCount = (int)BlockQuantFormat.TQ2_0 + 1;
 
         private static ComputeShader s_Shader;
-        private static readonly ComputeFunction[] s_MatMul = new ComputeFunction[FormatCount], s_VecMat = new ComputeFunction[FormatCount],
+        private static readonly ComputeFunction[] s_VecMat = new ComputeFunction[FormatCount],
             s_Gather = new ComputeFunction[FormatCount], s_Tiled = new ComputeFunction[FormatCount],
-            s_ExpertMatMul = new ComputeFunction[FormatCount];
+            s_ExpertMatMul = new ComputeFunction[FormatCount], s_Rows4 = new ComputeFunction[FormatCount],
+            s_Rows8 = new ComputeFunction[FormatCount], s_Rows16 = new ComputeFunction[FormatCount];
         private static readonly int XID = Shader.PropertyToID("Xptr"), WID = Shader.PropertyToID("Wptr"), OID = Shader.PropertyToID("Optr"),
             IID = Shader.PropertyToID("Iptr"), MID = Shader.PropertyToID("M"), KID = Shader.PropertyToID("K"), NID = Shader.PropertyToID("N"),
             GroupsXID = Shader.PropertyToID("GroupsX"), CountID = Shader.PropertyToID("Count"),
@@ -187,7 +191,7 @@ namespace Unity.InferenceEngine.Layers {
         }
 
         public static void MatMul(GPUComputeBackend gpu, BlockQuantFormat format, Tensor<float> input, Tensor<int> weight, Tensor<float> output, int m, int k, int n) {
-            if (m >= TiledMinRows) {
+            if (m >= Math.Min(TiledMinRows, RowsMaxRows + 1)) {
                 var tiled = Function(s_Tiled, "Tiled", format);
                 var tcb = gpu.GetCommandBuffer();
                 tcb.SetComputeIntParam(tiled.shader, MID, m);
@@ -199,8 +203,12 @@ namespace Unity.InferenceEngine.Layers {
                 tcb.DispatchCompute(tiled.shader, tiled.kernelIndex, (n + Tile - 1) / Tile, (m + Tile - 1) / Tile, 1);
                 return;
             }
-            var fn = m == 1 ? Function(s_VecMat, "VecMat", format) : Function(s_MatMul, "MatMul", format);
-            int rows = m == 1 ? RowsPerGroup * VecMatRowsPerWarp : RowsPerGroup;
+            // The Rows kernel with the fewest sums per thread that holds m rows: unused sums take registers.
+            var fn = m == 1 ? Function(s_VecMat, "VecMat", format)
+                : m <= 4 ? Function(s_Rows4, "Rows4", format)
+                : m <= 8 ? Function(s_Rows8, "Rows8", format)
+                : Function(s_Rows16, "Rows16", format);
+            const int rows = RowsPerGroup * VecMatRowsPerWarp;
             var (groupsX, groupsY) = Groups((n + rows - 1) / rows);
             var cb = gpu.GetCommandBuffer();
             cb.SetComputeIntParam(fn.shader, MID, m);

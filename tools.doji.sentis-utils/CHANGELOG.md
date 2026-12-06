@@ -15,6 +15,14 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 - `BlockQuant.ExpertMatMul` applies selected expert matrices per token on CPU and GPUCompute. It reads the weights from packed blocks.
 
+### Changed
+
+- `BlockQuant.MatMul` on the GPU has new kernels for 2 to 16 rows of input. They read each weight block once for all rows. A run of a few tokens (a speculative draft, a short chat turn) now costs about as much as one token, not several times as much. The tiled kernels now start at 17 rows.
+
+### Fixed
+
+- `BlockQuant.MatMul` on the GPU gave wrong values for F16 weights with many rows of input when k was not a multiple of 16.
+
 ## [0.2.0] - 2026-12-01
 
 ### Added

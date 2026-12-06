@@ -55,17 +55,42 @@ Both are in `Unity.InferenceEngine.Layers` with `[Operator]`, so a `.sentis` fil
 - Lookup tables (the IQ grids, the IQ4_NL and MXFP4 values, the powers of 3 of TQ1_0) are copied to groupshared memory at the start of each kernel. In the immediate constant buffer of a `static const` array, the threads of a warp that read different entries wait for each other. A float copy of the expanded IQ2_XXS grid (8 KB) was slower than the packed grid.
 - With FXC, the 8-value units (`VECMAT8`) gave wrong sums for Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL, IQ4_XS, MXFP4 and TQ1_0, although each `Value4` call was correct; `VECMAT4` and the explicit units are correct. The `MatMul_GivesTheProductWithTheDequantizedWeight` tests with one row catch this.
 - `Half` converts float16 without a branch: a normal half gets the float exponent bias, a subnormal half is its mantissa times 2^-24. Moving the bits of a subnormal half into a float and scaling it does not work: GPUs flush float32 denormals to zero.
-- `MatMul*` for 2 to 7 rows of input: one row of W per warp, 4 input rows at a time, read from the buffer.
-- `Tiled*` for 8 rows of input or more (a prompt): each group of 8 x 8 threads computes a tile of 64 x 64 outputs. For each chunk of 16 values of k, the group writes 64 rows of the input and 64 dequantized rows of W to groupshared memory as float4s of 4 rows, and each thread adds 8 x 8 products per value from two float4 reads of each tile. Each thread dequantizes 4 values of 4 rows of W with `Value4*(row, c)`. So each value of W is dequantized once per 64 input rows. A tile row has one float4 of padding, so the threads that write neighbouring rows of k use different banks. These kernels are about twice as fast as the earlier ones with 16 x 16 threads, 4 x 4 outputs per thread and scalar groupshared reads. Each thread loads the next chunk of X and dequantizes the next values of W into registers before it computes with the current chunk, so the loads overlap the products. Tiles of 128 x 64 and 128 x 128 (too many registers for 256 threads), and chunks of 32 values of k, were slower.
+- `Rows4*`, `Rows8*` and `Rows16*` for 2 to 16 rows of input (the tokens of a speculative draft, a short turn): see [A few rows of input](#a-few-rows-of-input).
+- `Tiled*` for 17 rows of input or more (a prompt): each group of 8 x 8 threads computes a tile of 64 x 64 outputs. For each chunk of 16 values of k, the group writes 64 rows of the input and 64 dequantized rows of W to groupshared memory as float4s of 4 rows, and each thread adds 8 x 8 products per value from two float4 reads of each tile. Each thread dequantizes 4 values of 4 rows of W with `Value4*(row, c)`. So each value of W is dequantized once per 64 input rows. A tile row has one float4 of padding, so the threads that write neighbouring rows of k use different banks. These kernels are about twice as fast as the earlier ones with 16 x 16 threads, 4 x 4 outputs per thread and scalar groupshared reads. Each thread loads the next chunk of X and dequantizes the next values of W into registers before it computes with the current chunk, so the loads overlap the products. Tiles of 128 x 64 and 128 x 128 (too many registers for 256 threads), and chunks of 32 values of k, were slower.
 - `Gather*`: one thread per output value.
 
-Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, MXFP4, TQ1_0, TQ2_0 and the IQ types share one set of kernels (the `KERNELS4` macro). Each format has `Value4*(row, c)`, which dequantizes 4 consecutive values from one word of quantized values; the 4 values share a scale in all these formats. The `MatMul*` kernels take units of 4 values in turn, the tiled kernels write 4 values of W to groupshared memory at a time, and `Gather*` picks one of the 4. The kernels of the other formats were written first and read a word of 8 values (K-quants) per unit.
+Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, MXFP4, TQ1_0, TQ2_0 and the IQ types share one set of kernels (the `KERNELS4` macro). Each format has `Value4*(row, c)`, which dequantizes 4 consecutive values from one word of quantized values; the 4 values share a scale in all these formats. The `Rows*` kernels take units of 4 values in turn, the tiled kernels write 4 values of W to groupshared memory at a time, and `Gather*` picks one of the 4. The kernels of the other formats were written first and read a word of 8 values (K-quants) per unit.
 
 The grids of the IQ1, IQ2 and IQ3 types are constant arrays in the shader and in `IQGrids.cs`, one 16-bit entry per grid point (8 values of 2 bits, or 4 values of 4 bits), generated from the grids of gguf-py. The packed layout moves d of these blocks to their end, so a word of the block holds whole fields. The eighth sign bit of a group of 8 (`ksigns_iq2xs`) makes the number of minus signs even, so the kernels compute it from the 7 stored bits.
 
-The `MatMul*` kernels read each value of W once per 4 input rows. A prompt chunk of 256 rows through a large head (Qwen2.5, 151936 x 896) was then one dispatch of several seconds, and Windows reset the GPU (D3D12 `887a0006`, device removed). The tiled kernels finish that dispatch in a small part of the time.
+The earlier `MatMul*` kernels (now removed) read each value of W once per 4 input rows. A prompt chunk of 256 rows through a large head (Qwen2.5, 151936 x 896) was then one dispatch of several seconds, and Windows reset the GPU (D3D12 `887a0006`, device removed). The tiled kernels finish that dispatch in a small part of the time.
 
-All kernels compute in float32. `TiledMinRows` (internal, 8) is where the tiled kernels take over. `Half()` converts the float16 scales by hand, because `f16tof32` may flush subnormal values to zero and K-quant scales are often subnormal.
+All kernels compute in float32. `TiledMinRows` (internal, 17) is where the tiled kernels take over. The tiled kernels read k in chunks of 16 values; F16 allows any even k, so the last chunk sets the values of X and W past k to zero.
+
+## A few rows of input
+
+Decoding a few rows at once is still limited by reading W, so a run of 2 to 16 rows should cost about as much as one row. Each warp of a `Rows*` kernel computes 4 rows of W (as `VecMat*`) for all rows of X in one pass, so each value of W is read and dequantized once. The threads take units of 4 values in turn with `Value4*`, as `ExpertMatMul*` does. For each chunk of 128 values of k, the group copies the chunk of X to groupshared memory, and each thread loads the next chunk of X and of W into registers before it computes with the current one. The sums of a thread (4 rows of W x T rows of X) are added across the warp through groupshared memory in rounds of 32: thread j adds sum j of the 32 threads, from rows of 33 floats so the reads use different banks.
+
+There are three variants, with T = 4, 8 and 16 sums per row of W. The dispatch takes the smallest that holds the rows. With one kernel of 16 sums, 2 rows took twice the time of a kernel with 4 sums: the registers of the unused sums cut the warps that a GPU core runs at once.
+
+What did not work, measured on an RTX 3060 (D3D12, Q8_0, 2048 -> 8192):
+
+- The old `MatMul*` kernels (one row of W per warp, 4 rows of X at a time): 2.5 times the time of one row for 2 to 4 rows, 5 times for 5 to 7 rows. Each thread read 16 values of X per word of W.
+- The tiled kernels for 8 to 16 rows: 5 to 9 times the time of one row. A tile has 64 rows of X, so 8 rows use an eighth of it, and a weight of 2048 rows gives only 32 groups.
+- X read from the buffer by each warp, without groupshared memory: the time grew by about half the time of one row for each row of X.
+
+Time of one MatMul, in microseconds (RTX 3060, D3D12, Unity 6000.6.4f1, December 2026):
+
+| Weight | Rows: 1 | 2 | 4 | 8 | 11 | 16 |
+|---|---|---|---|---|---|---|
+| Q8_0 8192 -> 2048, before | 80 | 200 | 214 | 761 | 749 | 760 |
+| Q8_0 8192 -> 2048, after | 81 | 88 | 96 | 177 | 227 | 271–349 |
+| Q8_0 3072 -> 32064, before | 345 | 1072 | 1076 | 2039 | 2014 | 2046 |
+| Q8_0 3072 -> 32064, after | 341 | 385–395 | 443–467 | 721–739 | 1112–1278 | 1331–1382 |
+| Q4_K 8192 -> 2048, before | 94 | 198 | 205 | 850 | 852 | 866 |
+| Q4_K 8192 -> 2048, after | 85–97 | 151–160 | 161–169 | 218–236 | 344–452 | 378–408 |
+
+Q4_K and the other K-quants gain less than Q8_0: `Value4Q4_K` decodes the scales of a sub-block for each 4 values, where `VecMat` decodes them once per 32 values. A unit of several words per thread for these formats (as `VecMat` has) is not done yet. `Half()` converts the float16 scales by hand, because `f16tof32` may flush subnormal values to zero and K-quant scales are often subnormal.
 
 FXC (the shader compiler of Direct3D 11) miscompiled the Q4_K scale unpacking when it used variable shifts (`word >> (8 * (j & 3))`): the products were wrong, with no error. `ByteAt` picks the byte from a vector of the four bytes instead. The tests run on Direct3D 11, Direct3D 12 and Vulkan.
 

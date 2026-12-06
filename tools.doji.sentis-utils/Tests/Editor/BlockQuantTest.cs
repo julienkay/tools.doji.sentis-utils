@@ -521,6 +521,23 @@ namespace Doji.AI.Editor.Tests {
         [Test]
         public void MatMul_GivesTheProductWithTheDequantizedWeight([ValueSource(nameof(Backends))] BackendType backend,
             [ValueSource(nameof(Formats))] BlockQuantFormat format, [Values(1, 5, 70)] int m, [Values(512, 4352)] int k) {
+            AssertMatMul(backend, format, m, k);
+        }
+
+        /// <summary>
+        /// The GPU kernels for 2 to 16 rows of input (Rows4, Rows8, Rows16), at the edges of each. k is not a multiple of
+        /// the 128 values that these kernels read per step, except for the formats with blocks of 256 values, and is not
+        /// a multiple of 4 for F16.
+        /// </summary>
+        [Test]
+        public void MatMul_WithAFewRows_GivesTheProductWithTheDequantizedWeight([ValueSource(nameof(Formats))] BlockQuantFormat format,
+            [Values(2, 3, 4, 5, 8, 9, 11, 16, 17)] int m) {
+            int block = BlockQuant.BlockSize(format);
+            int k = block == 256 ? 768 : block == 2 ? 162 : 160;
+            AssertMatMul(BackendType.GPUCompute, format, m, k);
+        }
+
+        private static void AssertMatMul(BackendType backend, BlockQuantFormat format, int m, int k) {
             byte[] blocks = Blocks(format, k, N, 1);
             float[] w = Dequantize(format, blocks, k * N);
             float[] x = Values(m * k, 2);
