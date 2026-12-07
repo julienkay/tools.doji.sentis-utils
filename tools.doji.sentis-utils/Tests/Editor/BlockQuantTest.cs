@@ -547,7 +547,51 @@ namespace Doji.AI.Editor.Tests {
             AssertMatMul(BackendType.GPUCompute, format, 1, 512, n);
         }
 
-        private static void AssertMatMul(BackendType backend, BlockQuantFormat format, int m, int k, int N = N) {
+        private static readonly Type Kernels = typeof(BlockQuant).Assembly.GetType("Unity.InferenceEngine.Layers.BlockQuantKernels");
+
+        /// <summary>
+        /// The one-row GPU kernels with integer dot products (Compute.Shaders.BlockQuantDp4a), which run on Direct3D 12
+        /// and Vulkan for large weights. They quantize the input to int8 in blocks of 32 values, as llama.cpp does, so
+        /// the expected product uses the input quantized the same way. A value that rounds the other way on the GPU
+        /// may change the product by one step of the input.
+        /// </summary>
+        [Test]
+        public void MatMul_WithIntegerDotProducts_GivesTheProductWithTheQuantizedInput([ValueSource(nameof(Formats))] BlockQuantFormat format,
+            [Values(37, 1027)] int n, [Values(512, 4352)] int k) {
+            var minValues = Kernels.GetField("Dp4aMinValues", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            var usesDp4a = Kernels.GetMethod("UsesDp4a", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            object saved = minValues.GetValue(null);
+            minValues.SetValue(null, 0L);
+            try {
+                if (!(bool)usesDp4a.Invoke(null, new object[] { format, k, n })) {
+                    Assert.Ignore($"No integer kernel for {format} on {SystemInfo.graphicsDeviceType}.");
+                }
+                AssertMatMul(BackendType.GPUCompute, format, 1, k, n, quantizeInput: true);
+            } finally {
+                minValues.SetValue(null, saved);
+            }
+        }
+
+        /// <summary>The input quantized as block_q8_1 of ggml (quantize_q8_1), and the largest scale of its blocks.</summary>
+        private static float[] QuantizeQ8_1(float[] x, out float maxScale) {
+            var q = new float[x.Length];
+            maxScale = 0;
+            for (int b = 0; b < x.Length / 32; b++) {
+                float amax = 0;
+                for (int i = 0; i < 32; i++) {
+                    amax = Math.Max(amax, Math.Abs(x[32 * b + i]));
+                }
+                float d = amax / 127f, inv = amax == 0 ? 0 : 1f / d;
+                maxScale = Math.Max(maxScale, d);
+                for (int i = 0; i < 32; i++) {
+                    float s = x[32 * b + i] * inv;
+                    q[32 * b + i] = d * (Math.Sign(s) * (float)Math.Floor(Math.Abs(s) + 0.5f));
+                }
+            }
+            return q;
+        }
+
+        private static void AssertMatMul(BackendType backend, BlockQuantFormat format, int m, int k, int N = N, bool quantizeInput = false) {
             byte[] blocks = Blocks(format, k, N, 1);
             float[] w = Dequantize(format, blocks, k * N);
             float[] x = Values(m * k, 2);
@@ -564,14 +608,18 @@ namespace Doji.AI.Editor.Tests {
             using var output = (worker.PeekOutput() as Tensor<float>).ReadbackAndClone();
             Assert.That(output.shape, Is.EqualTo(new TensorShape(m, N)));
             float[] actual = output.DownloadToArray();
+            float maxScale = 0;
+            float[] xq = quantizeInput ? QuantizeQ8_1(x, out maxScale) : x;
             for (int i = 0; i < m; i++) {
                 for (int n = 0; n < N; n++) {
-                    double expected = 0, magnitude = 0;
+                    double expected = 0, magnitude = 0, maxW = 0;
                     for (int c = 0; c < k; c++) {
-                        expected += (double)x[i * k + c] * w[n * k + c];
-                        magnitude += Math.Abs((double)x[i * k + c] * w[n * k + c]);
+                        expected += (double)xq[i * k + c] * w[n * k + c];
+                        magnitude += Math.Abs((double)xq[i * k + c] * w[n * k + c]);
+                        maxW = Math.Max(maxW, Math.Abs(w[n * k + c]));
                     }
-                    Assert.That(actual[i * N + n], Is.EqualTo(expected).Within(1e-5 * magnitude + 1e-7), $"row {i}, output {n}");
+                    double rounding = 2 * maxScale * maxW;
+                    Assert.That(actual[i * N + n], Is.EqualTo(expected).Within(1e-5 * magnitude + rounding + 1e-7), $"row {i}, output {n}");
                 }
             }
         }

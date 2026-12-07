@@ -51,7 +51,7 @@ namespace Unity.InferenceEngine.Layers {
             }
             int m = input.shape.length / k;
             if (ctx.backend is GPUComputeBackend gpu) {
-                BlockQuantKernels.MatMul(gpu, fmt, input, weight, output, m, k, n);
+                BlockQuantKernels.MatMul(ctx, gpu, fmt, input, weight, output, m, k, n);
                 return;
             }
             if (ctx.backend is CPUBackend) {
@@ -204,7 +204,81 @@ namespace Unity.InferenceEngine.Layers {
             return (x, (groups + x - 1) / x);
         }
 
-        public static void MatMul(GPUComputeBackend gpu, BlockQuantFormat format, Tensor<float> input, Tensor<int> weight, Tensor<float> output, int m, int k, int n) {
+        /// <summary>
+        /// Whether the one-row kernels with integer dot products (Compute.Shaders.BlockQuantDp4a) may run. They run
+        /// only where the GPU supports them (DXC: Direct3D 12, Vulkan), and only for the formats that have them.
+        /// </summary>
+        internal static bool UseDp4a = true;
+
+        /// <summary>
+        /// The fewest values of the weight (k * n) for which the integer kernels run. Below, the dispatch that
+        /// quantizes the input costs more than the integer dot products save.
+        /// </summary>
+        internal static long Dp4aMinValues = 1L << 22;
+
+        private static ComputeShader s_Dp4aShader;
+        private static bool? s_Dp4aSupported;
+        private static ComputeFunction s_Quantize;
+        private static readonly ComputeFunction[] s_Dp4a4 = new ComputeFunction[FormatCount], s_Dp4a8 = new ComputeFunction[FormatCount];
+        private static readonly int QXID = Shader.PropertyToID("QXptr"), QXOutID = Shader.PropertyToID("QXout");
+
+        // Q8_0 reads one byte per value; its float kernels already read W at nearly the speed of the memory.
+        private static bool HasDp4a(BlockQuantFormat format) => format is BlockQuantFormat.Q4_0 or BlockQuantFormat.IQ4_NL or
+            BlockQuantFormat.IQ4_XS or BlockQuantFormat.Q4_K or BlockQuantFormat.Q5_K or BlockQuantFormat.Q6_K or
+            BlockQuantFormat.Q2_K or BlockQuantFormat.Q3_K or BlockQuantFormat.IQ2_XXS;
+
+        private static bool Dp4aSupported() {
+            if (s_Dp4aSupported is bool supported) {
+                return supported;
+            }
+            s_Dp4aShader = Resources.Load<ComputeShader>("ComputeShaders/Compute.Shaders.BlockQuantDp4a");
+            supported = s_Dp4aShader != null && s_Dp4aShader.HasKernel("QuantizeQ8_1") &&
+                s_Dp4aShader.IsSupported(s_Dp4aShader.FindKernel("QuantizeQ8_1"));
+            if (supported) {
+                s_Quantize = new ComputeFunction(s_Dp4aShader, "QuantizeQ8_1");
+            }
+            s_Dp4aSupported = supported;
+            return supported;
+        }
+
+        /// <summary>Whether MatMul with one row of input runs the integer kernels for this format and size.</summary>
+        internal static bool UsesDp4a(BlockQuantFormat format, int k, int n) =>
+            UseDp4a && HasDp4a(format) && k % 32 == 0 && (long)k * n >= Dp4aMinValues && Dp4aSupported();
+
+        /// <summary>
+        /// One row of input with integer dot products: X is quantized to int8 in blocks of 32 values (block_q8_1 of
+        /// ggml) into a temporary tensor, then each block of W takes its dot product with them. As mul_mat_vec_q of
+        /// llama.cpp.
+        /// </summary>
+        private static bool TryMatMulDp4a(ExecutionContext ctx, GPUComputeBackend gpu, BlockQuantFormat format, Tensor<float> input,
+            Tensor<int> weight, Tensor<float> output, int k, int n) {
+            if (!UsesDp4a(format, k, n)) {
+                return false;
+            }
+            int rows = n < 1024 ? 4 : 8;
+            var cache = rows == 4 ? s_Dp4a4 : s_Dp4a8;
+            var fn = cache[(int)format] ??= new ComputeFunction(s_Dp4aShader, $"Dp4aVecMat{rows}{format}");
+            var qx = ctx.storage.AllocateTensor(new TensorShape(k / 4 + 2 * (k / 32)), DataType.Int, BackendType.GPUCompute) as Tensor<int>;
+            var cb = gpu.GetCommandBuffer();
+            cb.SetComputeIntParam(s_Quantize.shader, KID, k);
+            cb.SetTensorAsBuffer(s_Quantize, XID, Pin(input));
+            cb.SetTensorAsBuffer(s_Quantize, QXOutID, Pin(qx));
+            cb.DispatchCompute(s_Quantize.shader, s_Quantize.kernelIndex, (k / 32 + 63) / 64, 1, 1);
+            var (groupsX, groupsY) = Groups((n + rows - 1) / rows);
+            cb.SetComputeIntParam(fn.shader, NID, n);
+            cb.SetComputeIntParam(fn.shader, GroupsXID, groupsX);
+            cb.SetTensorAsBuffer(fn, QXID, Pin(qx));
+            cb.SetTensorAsBuffer(fn, WID, Pin(weight));
+            cb.SetTensorAsBuffer(fn, OID, Pin(output));
+            cb.DispatchCompute(fn.shader, fn.kernelIndex, groupsX, groupsY, 1);
+            ctx.storage.Dispose(qx);
+            return true;
+        }
+
+        public static void MatMul(ExecutionContext ctx, GPUComputeBackend gpu, BlockQuantFormat format, Tensor<float> input, Tensor<int> weight, Tensor<float> output, int m, int k, int n) {
+            if (m == 1 && TryMatMulDp4a(ctx, gpu, format, input, weight, output, k, n)) {
+                return;
+            }
             if (m >= Math.Min(TiledMinRows, RowsMaxRows + 1)) {
                 var tiled = Function(s_Tiled, "Tiled", format);
                 var tcb = gpu.GetCommandBuffer();
@@ -447,9 +521,21 @@ namespace Doji.AI {
     /// <item>IQ1_M: the ggml blocks (56 bytes) as they are.</item>
     /// <item>F16: the float16 values of all rows, as they are. A block is a pair of values, so k is even.</item>
     /// </list>
-    /// The kernels compute in float32.
+    /// The kernels compute in float32, except the integer kernels of <see cref="IntegerDotProducts"/>.
     /// </remarks>
     public static unsafe class BlockQuant {
+
+        /// <summary>
+        /// Whether <see cref="MatMul"/> with one row of input (decoding one token) may use integer dot products on the
+        /// GPU, as llama.cpp does. They run on Direct3D 12 and Vulkan, for large weights of Q4_0, IQ4_NL, IQ4_XS, Q2_K,
+        /// Q3_K, Q4_K, Q5_K, Q6_K and IQ2_XXS. They quantize the input to int8 in blocks of 32 values, so the result
+        /// differs slightly from the product of the dequantized weight with the float input. True by default. Set it
+        /// to false for the float kernels; the change applies to the layers that run after it.
+        /// </summary>
+        public static bool IntegerDotProducts {
+            get => Unity.InferenceEngine.Layers.BlockQuantKernels.UseDp4a;
+            set => Unity.InferenceEngine.Layers.BlockQuantKernels.UseDp4a = value;
+        }
 
         /// <summary>The number of values in one block.</summary>
         public static int BlockSize(BlockQuantFormat format) => format switch {

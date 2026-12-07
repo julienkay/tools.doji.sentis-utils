@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 - `Fused.SiluAndMul` returns `silu(gate) * up` in one layer, as the MLP of Llama computes it.
 
+- `BlockQuant.IntegerDotProducts` turns the integer kernels of `BlockQuant.MatMul` on or off (see Changed).
+
 ### Changed
 
 - Do not save a model that uses the layers of sentis-utils (`Attention.ApplyRotaryPosEmb`, `Fused`, `Attention.ScaledDotProductAttention`, `Attention.UpdateCache`, `LinearAttention.GatedDeltaRule`, `BlockQuant`) with `ModelWriter.Save`. Such a file loads only with the same version of sentis-utils. `.sentis` files saved with `ScaledDotProductAttention` before this version do not load.
@@ -28,6 +30,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 - `Attention.UpdateCache` also takes states of shape (batch, tokens, heads * size), as a key or value projection gives them. It writes each head to its row of the cache, so the model needs no reshape and transpose layers before it.
 - `BlockQuant.MatMul` on the GPU has new kernels for 2 to 16 rows of input. They read each weight block once for all rows. A run of a few tokens (a speculative draft, a short chat turn) now costs about as much as one token, not several times as much. The tiled kernels now start at 17 rows.
 - `BlockQuant.MatMul` on the GPU with one row of input (decoding one token) splits each row of the weight over all threads of a group. Small weights, such as key and value projections, now keep the GPU busy, so decoding is faster for all formats.
+- `BlockQuant.MatMul` on the GPU with one row of input uses integer dot products (`dot4add_i8packed`) on Direct3D 12 and Vulkan for large weights of Q4_0, IQ4_NL, IQ4_XS, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K and IQ2_XXS, as llama.cpp does. It quantizes the input to int8 in blocks of 32 values first, so the result differs slightly from the float kernels. Decoding of these formats is much faster. Direct3D 11 keeps the float kernels. Set `BlockQuant.IntegerDotProducts` to false for the float kernels everywhere.
 
 ### Fixed
 

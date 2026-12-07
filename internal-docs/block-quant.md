@@ -51,7 +51,7 @@ Both are in `Unity.InferenceEngine.Layers` with `[Operator]`, built like [GatedD
 
 `Compute.Shaders.BlockQuant.compute`, one kernel per format and case:
 
-- `VecMat4*`, `VecMat8*` and `VecMat16*` for one row of input (decoding one token), any k: see [One row of input](#one-row-of-input). All threads of a group compute the same 4, 8 or 16 rows of W. They take the units of these rows in turn (split over k), so neighbouring threads read neighbouring words, and a thread reads the input values of a unit once for all rows of the group. The input is read from the buffer, not copied to groupshared memory: each group copied the whole row, which cost more than it saved. A unit is a few words that share their scales, so the scales are decoded once per unit: one word for Q8_0, Q5_K, F16 and the formats that use `VECMAT4`; 4 words (32 values) for Q4_K and Q6_K; 16 values for Q4_0, IQ4_NL, IQ4_XS and the IQ2 and IQ3 types; 8 values (two calls of `Value4`) for Q2_K, Q3_K, IQ1_S, IQ1_M and TQ2_0. A unit covers at most 16 consecutive input values: with 32, neighbouring threads read the input too far apart, and the kernel was slower. The partial sums of the threads are added in groupshared memory.
+- `VecMat4*`, `VecMat8*` and `VecMat16*` for one row of input (decoding one token), any k: see [One row of input](#one-row-of-input). On Direct3D 12 and Vulkan, the low-bit formats run `Dp4aVecMat*` of `Compute.Shaders.BlockQuantDp4a.compute` instead for large weights: see [Integer dot products](#integer-dot-products-dp4a). Both shaders include `BlockQuantShared.hlsl` (the scale conversions and the IQ grids). All threads of a group compute the same 4, 8 or 16 rows of W. They take the units of these rows in turn (split over k), so neighbouring threads read neighbouring words, and a thread reads the input values of a unit once for all rows of the group. The input is read from the buffer, not copied to groupshared memory: each group copied the whole row, which cost more than it saved. A unit is a few words that share their scales, so the scales are decoded once per unit: one word for Q8_0, Q5_K, F16 and the formats that use `VECMAT4`; 4 words (32 values) for Q4_K and Q6_K; 16 values for Q4_0, IQ4_NL, IQ4_XS and the IQ2 and IQ3 types; 8 values (two calls of `Value4`) for Q2_K, Q3_K, IQ1_S, IQ1_M and TQ2_0. A unit covers at most 16 consecutive input values: with 32, neighbouring threads read the input too far apart, and the kernel was slower. The partial sums of the threads are added in groupshared memory.
 - Lookup tables (the IQ grids, the IQ4_NL and MXFP4 values, the powers of 3 of TQ1_0) are copied to groupshared memory at the start of each kernel. In the immediate constant buffer of a `static const` array, the threads of a warp that read different entries wait for each other. A float copy of the expanded IQ2_XXS grid (8 KB) was slower than the packed grid.
 - With FXC, the 8-value units (`VECMAT8`) gave wrong sums for Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL, IQ4_XS, MXFP4 and TQ1_0, although each `Value4` call was correct; `VECMAT4` and the explicit units are correct. The `MatMul_GivesTheProductWithTheDequantizedWeight` tests with one row catch this.
 - `Half` converts float16 without a branch: a normal half gets the float exponent bias, a subnormal half is its mantissa times 2^-24. Moving the bits of a subnormal half into a float and scaling it does not work: GPUs flush float32 denormals to zero.
@@ -136,6 +136,46 @@ A Q8_0 key projection (2048 -> 512) went from about 16.5 to 10.5 µs. A steady d
 The 14B gains most: its k and v projections have n = 1024, and IQ4_XS has many instructions per byte.
 
 What did not change the time: an unrolled Q8_0 unit of 4 words per thread, and 8 rows for Q8_0 (fewer groups for the key and value projections).
+
+## Integer dot products (dp4a)
+
+**In plain words.** The float kernels turn each 2-, 3- or 4-bit value of W into a float and multiply it with a float of X. For the low-bit formats this arithmetic, not the memory read, set the time: Qwen3 32B IQ2_XXS read its weights at about 70 GB/s, Qwen3 8B Q8_0 at about 300 GB/s. llama.cpp instead quantizes X to int8 and adds products of 4 int8 pairs in one instruction (dp4a). `Compute.Shaders.BlockQuantDp4a.compute` does the same with `dot4add_i8packed`.
+
+**Origin.** `mul_mat_vec_q` ("MMVQ") in `ggml-cuda/mmvq.cu`, with the dot products of `ggml-cuda/vecdotq.cuh` (`vec_dot_q4_K_q8_1`, `vec_dot_iq2_xxs_q8_1` and so on) and `quantize_q8_1` in `ggml-cuda/quantize.cu`.
+
+**How.**
+
+1. `QuantizeQ8_1` writes X as block_q8_1 into a temporary tensor: for each block of 32 values, d = max |x| / 127, the int8 values round(x / d) (half away from zero, as `roundf`), and d times their sum. One thread per block.
+2. `Dp4aVecMat4*` and `Dp4aVecMat8*` split K over a group of 64 threads, as `VecMat*`, with one block of 32 values per unit. A unit turns the values of W into packed int8 (4 per word) and adds `dot4add_i8packed` of them with the words of X. The scales of W and X apply once per block (twice for Q2_K, Q3_K and Q6_K, which have a scale per 16 values).
+3. Offsets and mins use the sums of X: Q4_0 is d (sum(q x) - 8 dx sum(qx)), the mins of Q4_K, Q5_K and Q2_K multiply d times the sum, Q3_K and Q6_K subtract 4 and 32 times the sum of each 16 values (`dot4add_i8packed(0x01010101, x)`).
+4. IQ2_XXS: each byte of a grid entry holds 4 values of 2 bits; `IQ2Int8` spreads them to 4 bytes, maps them to 8, 25, 43 with one multiply-add (no carry between bytes), and negates the signed bytes as (v xor m) + (m and 1).
+5. IQ4_NL, IQ4_XS: a groupshared table gives, for each byte, the int8 table values of both nibbles. A lookup per nibble through register selects (as `__byte_perm` in llama.cpp has no HLSL counterpart) was slower than the float kernel.
+
+**Accuracy.** The int8 input changes the product by about 0.3 % to 0.6 % of its largest value (relative to the float kernels, random data); with mins (Q4_K, Q5_K) the difference is larger next to the small result of the two large terms. llama.cpp makes the same trade. Greedy text of Qwen3 14B IQ4_XS and 32B IQ2_XXS was the same for the first 60 to 96 tokens of four prompts, and coherent after. `MatMul_WithIntegerDotProducts_GivesTheProductWithTheQuantizedInput` compares the kernels with the product of the dequantized weight and the input quantized on the CPU.
+
+**When.** `BlockQuantKernels.UsesDp4a`: one row of input, a format with an integer kernel, k a multiple of 32, k * n at least 4M values (`Dp4aMinValues`), and a GPU that runs the kernels. Below 4M values, the quantize dispatch costs more than it saves: a key projection of 2048 -> 512 took about 18 µs against 13 µs. Q8_0 has no integer kernel: its float kernels already read near the speed of the memory, and the integer one was slower.
+
+**Graphics APIs.** Direct3D 11 (FXC) has no such instruction. The shader uses `#pragma use_dxc`; Unity then compiles it for Direct3D 12 as Shader Model 6.0, where `Dot4AddI8Packed` is not valid ("not valid in shader model cs_6_0"). Unity 6000.6.4f1 has no requirement keyword for Shader Model 6.4, so `#pragma require Int64BufferAtomics` raises it to 6.6 (`WaveMultiPrefix` and `InlineRayTracing` worked on Direct3D 12 but not on Vulkan). With the requirement, the kernels are not supported on Direct3D 11 (`ComputeShader.IsSupported` is false, and a dispatch logs "Kernel at index (0) is invalid"), so `Dp4aSupported` checks it once and the float kernels run. `#pragma only_renderers d3d11 vulkan` keeps it out of the other platforms. Tested on Direct3D 11 (float path), Direct3D 12 and Vulkan.
+
+Time of the one-row MatMuls of a Llama 3.2 1B decode step, all on the integer kernels, sum in milliseconds (RTX 3060, D3D12, Unity 6000.6.4f1, December 2026, synthetic weights):
+
+| Format | Float | Integer |
+|---|---|---|
+| Q4_0 | 4.41 | 4.04 |
+| IQ4_NL | 5.21 | 4.41 |
+| IQ4_XS | 5.22 | 4.36 |
+| Q4_K | 6.05 | 4.11 |
+| Q5_K | 6.76 | 4.61 |
+| Q6_K | 6.40 | 5.07 |
+| Q2_K | 7.49 | 3.56 |
+| Q3_K | 9.26 | 3.77 |
+| IQ2_XXS | 6.13 | 4.25 |
+
+A steady decode step (50 steps, before and after alternated twice): Qwen3 32B IQ2_XXS 131.7–132.9 ms -> 74.4–74.8 ms, Qwen3 14B IQ4_XS 45.2–45.6 ms -> 32.2–32.6 ms.
+
+What did not work: quantizing X inside the matmul kernel (each thread quantizes its block of 32 values in registers, no dispatch and no buffer). Each group then reads and quantizes all of X: Q4_K took 6.35 ms against 4.11 ms with the dispatch.
+
+Not done yet: IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, IQ1_M, Q4_1, Q5_0, Q5_1, MXFP4 and the TQ types run the float kernels. A quantized X shared by the q, k and v projections (one dispatch for three matmuls) would cut the cost for small weights.
 
 FXC (the shader compiler of Direct3D 11) miscompiled the Q4_K scale unpacking when it used variable shifts (`word >> (8 * (j & 3))`): the products were wrong, with no error. `ByteAt` picks the byte from a vector of the four bytes instead. The tests run on Direct3D 11, Direct3D 12 and Vulkan.
 

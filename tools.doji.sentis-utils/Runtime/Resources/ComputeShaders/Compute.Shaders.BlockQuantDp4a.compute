@@ -1,0 +1,359 @@
+// One row of X (M = 1) with integer dot products of 4 int8 pairs (dot4add_i8packed, Shader Model 6.4), as the MMVQ
+// kernels of llama.cpp (mul_mat_vec_q) do with dp4a. QuantizeQ8_1 quantizes X to int8 in blocks of 32 values, each
+// with a float scale (block_q8_1 of ggml). The VecMat kernels then take the dot products of the quantized values of W
+// with these int8 values and apply the scales of W and X once per block of 32 (or 16) values.
+//
+// DXC only: Direct3D 11 has no such instruction and runs the float kernels of Compute.Shaders.BlockQuant.compute.
+// Unity compiles DXC compute shaders for Direct3D 12 as Shader Model 6.0; the requirement below raises it to 6.6.
+// On Direct3D 11 the kernels are then not supported (ComputeShader.IsSupported), and BlockQuantKernels does not use them.
+#pragma use_dxc
+#pragma require Int64BufferAtomics
+#pragma only_renderers d3d11 vulkan
+
+#pragma kernel QuantizeQ8_1
+#pragma kernel Dp4aVecMat4Q4_0
+#pragma kernel Dp4aVecMat8Q4_0
+#pragma kernel Dp4aVecMat4IQ4_NL
+#pragma kernel Dp4aVecMat8IQ4_NL
+#pragma kernel Dp4aVecMat4IQ4_XS
+#pragma kernel Dp4aVecMat8IQ4_XS
+#pragma kernel Dp4aVecMat4Q4_K
+#pragma kernel Dp4aVecMat8Q4_K
+#pragma kernel Dp4aVecMat4Q5_K
+#pragma kernel Dp4aVecMat8Q5_K
+#pragma kernel Dp4aVecMat4Q2_K
+#pragma kernel Dp4aVecMat8Q2_K
+#pragma kernel Dp4aVecMat4Q3_K
+#pragma kernel Dp4aVecMat8Q3_K
+#pragma kernel Dp4aVecMat4Q6_K
+#pragma kernel Dp4aVecMat8Q6_K
+#pragma kernel Dp4aVecMat4IQ2_XXS
+#pragma kernel Dp4aVecMat8IQ2_XXS
+
+StructuredBuffer<float> Xptr;
+StructuredBuffer<uint> Wptr;
+StructuredBuffer<uint> QXptr;
+RWStructuredBuffer<uint> QXout;
+RWStructuredBuffer<float> Optr;
+uint K, N, GroupsX;
+
+#include "BlockQuantShared.hlsl"
+
+// ---- X as block_q8_1: K / 4 words of int8 values, then K / 32 float scales d, then K / 32 floats d * sum ----
+
+uint PackInt8(int4 q) { return (uint)(q.x & 0xFF) | ((uint)(q.y & 0xFF) << 8) | ((uint)(q.z & 0xFF) << 16) | ((uint)(q.w & 0xFF) << 24); }
+
+// One thread per block of 32 values: d = max |x| / 127, q = round(x / d) half away from zero, as quantize_q8_1.
+[numthreads(64, 1, 1)]
+void QuantizeQ8_1(uint3 id : SV_DispatchThreadID)
+{
+    uint b = id.x, i;
+    if (b >= K / 32) return;
+    float4 v[8];
+    float amax = 0;
+    [unroll] for (i = 0; i < 8; i++)
+    {
+        uint c = 32 * b + 4 * i;
+        v[i] = float4(Xptr[c], Xptr[c + 1], Xptr[c + 2], Xptr[c + 3]);
+        float4 a = abs(v[i]);
+        amax = max(amax, max(max(a.x, a.y), max(a.z, a.w)));
+    }
+    float d = amax / 127.0;
+    float inv = amax == 0 ? 0 : 1.0 / d;
+    int sum = 0;
+    [unroll] for (i = 0; i < 8; i++)
+    {
+        float4 s = v[i] * inv;
+        int4 q = (int4)(sign(s) * floor(abs(s) + 0.5));
+        sum += q.x + q.y + q.z + q.w;
+        QXout[8 * b + i] = PackInt8(q);
+    }
+    QXout[K / 4 + b] = asuint(d);
+    QXout[K / 4 + K / 32 + b] = asuint(d * sum);
+}
+
+// Block u of 32 values of X: 8 words of int8 values, the scale d and d times the sum of the int8 values.
+struct XBlock
+{
+    uint q[8];
+    float d, s;
+};
+
+XBlock LoadX(uint u)
+{
+    XBlock x;
+    [unroll] for (uint i = 0; i < 8; i++) x.q[i] = QXptr[8 * u + i];
+    x.d = asfloat(QXptr[K / 4 + u]);
+    x.s = asfloat(QXptr[K / 4 + K / 32 + u]);
+    return x;
+}
+
+#define ONES 0x01010101u
+
+void NoTables(uint tid, uint threads) { }
+
+// ---- Q4_0, IQ4_NL: 4 words of 4-bit values per block (value j: low nibble of byte j, j < 16, else high nibble of
+// byte j - 16), then the float16 scales of all blocks ----
+
+float BlockScale16(uint index) { uint word = Wptr[N * K / 8 + index / 2]; return Half((index & 1) ? word >> 16 : word); }
+
+// Q4_0: d (q - 8), so the dot product is d (dx sum(q x) - 8 dx sum(x)).
+float DotQ4_0(uint row, uint u, XBlock x)
+{
+    uint block = row * (K / 32) + u;
+    int sumi = 0;
+    [unroll] for (uint i = 0; i < 4; i++)
+    {
+        uint w = Wptr[block * 4 + i];
+        sumi = dot4add_i8packed(w & 0x0F0F0F0F, x.q[i], sumi);
+        sumi = dot4add_i8packed((w >> 4) & 0x0F0F0F0F, x.q[i + 4], sumi);
+    }
+    return BlockScale16(block) * (x.d * sumi - 8 * x.s);
+}
+
+// kvalues_iq4nl as int8, 4 per word.
+#define IQ4T0 0xBFAD9881u
+#define IQ4T1 0xF6EADDCFu
+#define IQ4T2 0x26190D01u
+#define IQ4T3 0x71594535u
+
+uint IQ4Byte(uint n)
+{
+    uint t = (n & 8) ? ((n & 4) ? IQ4T3 : IQ4T2) : ((n & 4) ? IQ4T1 : IQ4T0);
+    return (t >> (8 * (n & 3))) & 0xFF;
+}
+
+// For each byte b, the int8 table values of its low nibble (bits 0 .. 7) and of its high nibble (bits 16 .. 23).
+groupshared uint IQ4Pairs[256];
+void LoadTablesIQ4(uint tid, uint threads)
+{
+    for (uint b = tid; b < 256; b += threads) IQ4Pairs[b] = IQ4Byte(b & 0xF) | (IQ4Byte(b >> 4) << 16);
+    GroupMemoryBarrierWithGroupSync();
+}
+
+// The table values of the low nibbles (x) and of the high nibbles (y) of the 4 bytes of a word, as int8.
+uint2 IQ4Int8(uint w)
+{
+    uint t0 = IQ4Pairs[w & 0xFF], t1 = IQ4Pairs[(w >> 8) & 0xFF], t2 = IQ4Pairs[(w >> 16) & 0xFF], t3 = IQ4Pairs[w >> 24];
+    uint a = t0 | (t1 << 8), b = t2 | (t3 << 8);
+    return uint2((a & 0xFFFF) | (b << 16), (a >> 16) | (b & 0xFFFF0000));
+}
+
+int DotIQ4Words(uint w0, uint w1, uint w2, uint w3, XBlock x)
+{
+    uint2 v0 = IQ4Int8(w0), v1 = IQ4Int8(w1), v2 = IQ4Int8(w2), v3 = IQ4Int8(w3);
+    int sumi = 0;
+    sumi = dot4add_i8packed(v0.x, x.q[0], sumi);
+    sumi = dot4add_i8packed(v1.x, x.q[1], sumi);
+    sumi = dot4add_i8packed(v2.x, x.q[2], sumi);
+    sumi = dot4add_i8packed(v3.x, x.q[3], sumi);
+    sumi = dot4add_i8packed(v0.y, x.q[4], sumi);
+    sumi = dot4add_i8packed(v1.y, x.q[5], sumi);
+    sumi = dot4add_i8packed(v2.y, x.q[6], sumi);
+    sumi = dot4add_i8packed(v3.y, x.q[7], sumi);
+    return sumi;
+}
+
+float DotIQ4_NL(uint row, uint u, XBlock x)
+{
+    uint block = row * (K / 32) + u;
+    int sumi = DotIQ4Words(Wptr[block * 4], Wptr[block * 4 + 1], Wptr[block * 4 + 2], Wptr[block * 4 + 3], x);
+    return BlockScale16(block) * x.d * sumi;
+}
+
+// ---- IQ4_XS: 34 words per block of 256: d and the high bits of the scales, 1 word of low bits of the scales, 4 words
+// of 4-bit indices per block of 32 (as IQ4_NL) ----
+
+float DotIQ4_XS(uint row, uint u, XBlock x)
+{
+    uint base = (row * (K / 256) + u / 8) * 34, ib = u % 8;
+    uint head = Wptr[base];
+    uint low = (Wptr[base + 1] >> (4 * ib)) & 0xF;
+    uint high = ((head >> 16) >> (2 * ib)) & 3;
+    uint w = base + 2 + 4 * ib;
+    int sumi = DotIQ4Words(Wptr[w], Wptr[w + 1], Wptr[w + 2], Wptr[w + 3], x);
+    return Half(head) * ((int)(low | (high << 4)) - 32) * x.d * sumi;
+}
+
+// ---- Q4_K: 36 words per block of 256: d and dmin, 3 words of 6-bit scales and mins, 32 words of 4-bit values ----
+
+// The 6-bit scale (x) and min (y) of sub-block j of the super-block at word base (get_scale_min_k4).
+uint2 ScaleMin(uint base, uint j)
+{
+    uint a = ByteAt(Wptr[base + 1], j), b = ByteAt(Wptr[base + 2], j), c = ByteAt(Wptr[base + 3], j);
+    return j < 4 ? uint2(a & 63, b & 63) : uint2((c & 0xF) | ((a >> 6) << 4), (c >> 4) | ((b >> 6) << 4));
+}
+
+// Sub-block s = u % 8: the low (s even) or high (s odd) nibbles of words 4 + 8 (s / 2) .. + 7.
+float DotQ4_K(uint row, uint u, XBlock x)
+{
+    uint base = (row * (K / 256) + u / 8) * 36, s = u % 8;
+    uint shift = 4 * (s & 1), w = base + 4 + 8 * (s / 2);
+    int sumi = 0;
+    [unroll] for (uint i = 0; i < 8; i++) sumi = dot4add_i8packed((Wptr[w + i] >> shift) & 0x0F0F0F0F, x.q[i], sumi);
+    uint head = Wptr[base];
+    uint2 sm = ScaleMin(base, s);
+    return Half(head) * sm.x * x.d * sumi - Half(head >> 16) * sm.y * x.s;
+}
+
+// ---- Q5_K: 44 words per block of 256: as Q4_K, with 8 words of fifth bits before the 32 words of 4-bit values ----
+
+// As Q4_K, with bit s of byte l of the fifth bits on top of value l of sub-block s.
+float DotQ5_K(uint row, uint u, XBlock x)
+{
+    uint base = (row * (K / 256) + u / 8) * 44, s = u % 8;
+    uint shift = 4 * (s & 1), w = base + 12 + 8 * (s / 2);
+    int sumi = 0;
+    [unroll] for (uint i = 0; i < 8; i++)
+    {
+        uint q = ((Wptr[w + i] >> shift) & 0x0F0F0F0F) | (((Wptr[base + 4 + i] >> s) & ONES) << 4);
+        sumi = dot4add_i8packed(q, x.q[i], sumi);
+    }
+    uint head = Wptr[base];
+    uint2 sm = ScaleMin(base, s);
+    return Half(head) * sm.x * x.d * sumi - Half(head >> 16) * sm.y * x.s;
+}
+
+// ---- Q2_K: 21 words per block of 256: 4 words of 4-bit scales and mins, 16 words of 2-bit values, d and dmin ----
+
+// Sub-block s = u % 8, half h = s / 4, j = s % 4: value l is crumb j of byte 32 h + l, with scale and min 8 h + 2 j + l / 16.
+float DotQ2_K(uint row, uint u, XBlock x)
+{
+    uint base = (row * (K / 256) + u / 8) * 21, s = u % 8, h = s / 4, j = s % 4;
+    uint w = base + 4 + 8 * h;
+    int v0 = 0, v1 = 0, x0 = 0, x1 = 0;
+    [unroll] for (uint i = 0; i < 8; i++)
+    {
+        uint q = (Wptr[w + i] >> (2 * j)) & 0x03030303;
+        if (i < 4) { v0 = dot4add_i8packed(q, x.q[i], v0); x0 = dot4add_i8packed(ONES, x.q[i], x0); }
+        else { v1 = dot4add_i8packed(q, x.q[i], v1); x1 = dot4add_i8packed(ONES, x.q[i], x1); }
+    }
+    uint sc = 8 * h + 2 * j;
+    uint word = Wptr[base + sc / 4];
+    // int, not uint: a uint times an int is a uint in HLSL, and the sums can be negative.
+    int sm0 = (int)((word >> (8 * (sc % 4))) & 0xFF), sm1 = (int)((word >> (8 * (sc % 4) + 8)) & 0xFF);
+    uint head = Wptr[base + 20];
+    return x.d * (Half(head) * ((sm0 & 0xF) * v0 + (sm1 & 0xF) * v1) - Half(head >> 16) * ((sm0 >> 4) * x0 + (sm1 >> 4) * x1));
+}
+
+// ---- Q3_K: 28 words per block of 256: 8 words of high bits, 16 words of 2-bit values, 3 words of 6-bit scales, d ----
+
+// As Q2_K, and bit 4 h + j of byte l of the high bits adds 4; the value is offset by 4. The low 4 bits of scale i are in
+// byte i % 8 (low nibble for i < 8), the high 2 bits in byte 8 + i % 4.
+int Q3Scale(uint base, uint sc)
+{
+    uint lowByte = ByteAt(Wptr[base + 24 + (sc % 8) / 4], sc % 8);
+    uint low = sc < 8 ? lowByte & 0xF : lowByte >> 4;
+    uint top = (ByteAt(Wptr[base + 26], sc % 4) >> (2 * (sc / 4))) & 3;
+    return (int)(low | (top << 4)) - 32;
+}
+
+float DotQ3_K(uint row, uint u, XBlock x)
+{
+    uint base = (row * (K / 256) + u / 8) * 28, s = u % 8, h = s / 4, j = s % 4;
+    uint w = base + 8 + 8 * h, hb = 4 * h + j;
+    int v0 = 0, v1 = 0, x0 = 0, x1 = 0;
+    [unroll] for (uint i = 0; i < 8; i++)
+    {
+        uint q = ((Wptr[w + i] >> (2 * j)) & 0x03030303) | (((Wptr[base + i] >> hb) & ONES) << 2);
+        if (i < 4) { v0 = dot4add_i8packed(q, x.q[i], v0); x0 = dot4add_i8packed(ONES, x.q[i], x0); }
+        else { v1 = dot4add_i8packed(q, x.q[i], v1); x1 = dot4add_i8packed(ONES, x.q[i], x1); }
+    }
+    uint sc = 8 * h + 2 * j;
+    return Half(Wptr[base + 27]) * x.d * (Q3Scale(base, sc) * (v0 - 4 * x0) + Q3Scale(base, sc + 1) * (v1 - 4 * x1));
+}
+
+// ---- Q6_K: 53 words per block of 256: 32 words of low 4 bits, 16 words of high 2 bits, 4 words of int8 scales, d ----
+
+// Sub-block s = u % 8, half h = s / 4, t = s % 4: value l (0 .. 31) is nibble t / 2 of byte 32 (t % 2) + l of the half's
+// low bits, with bits 2t of byte l of the half's high bits on top, minus 32. Values l < 16 and l >= 16 have scales
+// 8h + 2t and 8h + 2t + 1.
+float DotQ6_K(uint row, uint u, XBlock x)
+{
+    uint base = (row * (K / 256) + u / 8) * 53, s = u % 8, h = s / 4, t = s % 4;
+    uint wl = base + 16 * h + 8 * (t & 1), wh = base + 32 + 8 * h;
+    uint shiftL = 4 * (t >> 1), shiftH = 2 * t;
+    int v0 = 0, v1 = 0, x0 = 0, x1 = 0;
+    [unroll] for (uint i = 0; i < 8; i++)
+    {
+        uint q = ((Wptr[wl + i] >> shiftL) & 0x0F0F0F0F) | (((Wptr[wh + i] >> shiftH) & 0x03030303) << 4);
+        if (i < 4) { v0 = dot4add_i8packed(q, x.q[i], v0); x0 = dot4add_i8packed(ONES, x.q[i], x0); }
+        else { v1 = dot4add_i8packed(q, x.q[i], v1); x1 = dot4add_i8packed(ONES, x.q[i], x1); }
+    }
+    uint sc = 8 * h + 2 * t;
+    uint scWord = Wptr[base + 48 + sc / 4];
+    return Half(Wptr[base + 52]) * x.d * (Int8(scWord, sc % 4) * (v0 - 32 * x0) + Int8(scWord, sc % 4 + 1) * (v1 - 32 * x1));
+}
+
+// ---- IQ2_XXS: the ggml block with d at the end (17 words per block of 256) ----
+
+groupshared uint Dp4aGrid[128];
+void LoadTablesIQ2_XXS(uint tid, uint threads) { uint i; for (i = tid; i < 128; i += threads) Dp4aGrid[i] = IQ2XXSGridInit[i]; GroupMemoryBarrierWithGroupSync(); }
+
+// The 4 values 8, 25, 43 of the 4 crumbs of byte q as int8, negated where bits 0 .. 3 of signs are set.
+uint IQ2Int8(uint q, uint signs)
+{
+    uint b = (q & 3) | ((q << 6) & 0x300) | ((q << 12) & 0x30000) | ((q << 18) & 0x3000000);
+    uint v = 0x08080808 + 17 * b + ((b >> 1) & ONES);
+    uint m = ((signs & 1) | ((signs & 2) << 7) | ((signs & 4) << 14) | ((signs & 8) << 21)) * 0xFF;
+    return (v ^ m) + (m & ONES);
+}
+
+// Block ib = u % 8 of 32 values: word 2 ib holds the 4 grid indices, word 2 ib + 1 the 4 sign indices and the 4-bit scale.
+float DotIQ2_XXS(uint row, uint u, XBlock x)
+{
+    uint base = (row * (K / 256) + u / 8) * 17, ib = u % 8;
+    uint q = Wptr[base + 2 * ib], aux = Wptr[base + 2 * ib + 1];
+    int sumi = 0;
+    [unroll] for (uint l = 0; l < 4; l++)
+    {
+        uint entry = GRID_ENTRY(Dp4aGrid, (q >> (8 * l)) & 0xFF);
+        uint signs = KSigns((aux >> (7 * l)) & 127);
+        sumi = dot4add_i8packed(IQ2Int8(entry, signs), x.q[2 * l], sumi);
+        sumi = dot4add_i8packed(IQ2Int8(entry >> 8, signs >> 4), x.q[2 * l + 1], sumi);
+    }
+    return Half(Wptr[base + 16]) * (0.5 + (aux >> 28)) * 0.25 * x.d * sumi;
+}
+
+// ---- The kernels: RWN rows of W per group of TN threads, split over the K / 32 blocks (as VECMAT_SPLIT) ----
+
+#define DP4A_VECMAT(FORMAT, TABLES, RWN, TN) DP4A_VECMAT_NAMED(Dp4aVecMat##RWN##FORMAT, FORMAT, TABLES, RWN, TN)
+
+#define DP4A_VECMAT_NAMED(NAME, FORMAT, TABLES, RWN, TN) \
+groupshared float NAME##Sum[RWN * TN]; \
+[numthreads(TN, 1, 1)] \
+void NAME(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex) \
+{ \
+    uint n0 = (groupID.y * GroupsX + groupID.x) * RWN, r; \
+    TABLES(tid, TN); \
+    float acc[RWN]; \
+    [unroll] for (r = 0; r < RWN; r++) acc[r] = 0; \
+    for (uint u = tid; u < K / 32; u += TN) \
+    { \
+        XBlock x = LoadX(u); \
+        [unroll] for (r = 0; r < RWN; r++) acc[r] += Dot##FORMAT(min(n0 + r, N - 1), u, x); \
+    } \
+    [unroll] for (r = 0; r < RWN; r++) NAME##Sum[r * TN + tid] = acc[r]; \
+    GroupMemoryBarrierWithGroupSync(); \
+    [unroll] for (uint s = TN / 2; s > 0; s >>= 1) \
+    { \
+        if (tid < s) \
+        { \
+            [unroll] for (r = 0; r < RWN; r++) NAME##Sum[r * TN + tid] += NAME##Sum[r * TN + tid + s]; \
+        } \
+        GroupMemoryBarrierWithGroupSync(); \
+    } \
+    if (tid < RWN && n0 + tid < N) Optr[n0 + tid] = NAME##Sum[tid * TN]; \
+}
+
+#define DP4A_KERNELS(FORMAT, TABLES) DP4A_VECMAT(FORMAT, TABLES, 4, 64) DP4A_VECMAT(FORMAT, TABLES, 8, 64)
+
+DP4A_KERNELS(Q4_0, NoTables)
+DP4A_KERNELS(IQ4_NL, LoadTablesIQ4)
+DP4A_KERNELS(IQ4_XS, LoadTablesIQ4)
+DP4A_KERNELS(Q4_K, NoTables)
+DP4A_KERNELS(Q5_K, NoTables)
+DP4A_KERNELS(Q2_K, NoTables)
+DP4A_KERNELS(Q3_K, NoTables)
+DP4A_KERNELS(Q6_K, NoTables)
+DP4A_KERNELS(IQ2_XXS, LoadTablesIQ2_XXS)
