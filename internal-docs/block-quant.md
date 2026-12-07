@@ -51,7 +51,7 @@ Both are in `Unity.InferenceEngine.Layers` with `[Operator]`, built like [GatedD
 
 `Compute.Shaders.BlockQuant.compute`, one kernel per format and case:
 
-- `VecMat*` for one row of input (decoding one token), any k. A group has 4 warps of 32 threads, and each warp computes 4 rows of W (`RW`). The threads of a warp take the units of its rows in turn, so neighbouring threads read neighbouring words, and a thread reads the input values of a unit once for all 4 rows. The input is read from the buffer, not copied to groupshared memory: each group copied the whole row, which cost more than it saved. A unit is a few words that share their scales, so the scales are decoded once per unit: one word for Q8_0, Q5_K, F16 and the formats that use `VECMAT4`; 4 words (32 values) for Q4_K and Q6_K; 16 values for Q4_0, IQ4_NL, IQ4_XS and the IQ2 and IQ3 types; 8 values (two calls of `Value4`) for Q2_K, Q3_K, IQ1_S, IQ1_M and TQ2_0. A unit covers at most 16 consecutive input values: with 32, neighbouring threads read the input too far apart, and the kernel was slower. The 32 partial sums of a row are added in groupshared memory.
+- `VecMat4*`, `VecMat8*` and `VecMat16*` for one row of input (decoding one token), any k: see [One row of input](#one-row-of-input). All threads of a group compute the same 4, 8 or 16 rows of W. They take the units of these rows in turn (split over k), so neighbouring threads read neighbouring words, and a thread reads the input values of a unit once for all rows of the group. The input is read from the buffer, not copied to groupshared memory: each group copied the whole row, which cost more than it saved. A unit is a few words that share their scales, so the scales are decoded once per unit: one word for Q8_0, Q5_K, F16 and the formats that use `VECMAT4`; 4 words (32 values) for Q4_K and Q6_K; 16 values for Q4_0, IQ4_NL, IQ4_XS and the IQ2 and IQ3 types; 8 values (two calls of `Value4`) for Q2_K, Q3_K, IQ1_S, IQ1_M and TQ2_0. A unit covers at most 16 consecutive input values: with 32, neighbouring threads read the input too far apart, and the kernel was slower. The partial sums of the threads are added in groupshared memory.
 - Lookup tables (the IQ grids, the IQ4_NL and MXFP4 values, the powers of 3 of TQ1_0) are copied to groupshared memory at the start of each kernel. In the immediate constant buffer of a `static const` array, the threads of a warp that read different entries wait for each other. A float copy of the expanded IQ2_XXS grid (8 KB) was slower than the packed grid.
 - With FXC, the 8-value units (`VECMAT8`) gave wrong sums for Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL, IQ4_XS, MXFP4 and TQ1_0, although each `Value4` call was correct; `VECMAT4` and the explicit units are correct. The `MatMul_GivesTheProductWithTheDequantizedWeight` tests with one row catch this.
 - `Half` converts float16 without a branch: a normal half gets the float exponent bias, a subnormal half is its mantissa times 2^-24. Moving the bits of a subnormal half into a float and scaling it does not work: GPUs flush float32 denormals to zero.
@@ -73,7 +73,7 @@ All kernels compute in float32. `TiledMinRows` (internal, 17) is where the tiled
 
 **Origin.** llama.cpp has the same kind of kernel: `mul_mat_vec_q` ("MMVQ") multiplies a quantized matrix by up to 8 vectors in one pass (`MMVQ_MAX_BATCH_SIZE`), and switches to its tiled kernels (`mul_mat_q`) for more. The general name is a small-batch GEMV (matrix-vector product for a few vectors).
 
-**How.** Each warp of a `Rows*` kernel computes 4 rows of W (as `VecMat*`) for all rows of X in one pass, so each value of W is read and dequantized once. The threads take units of 4 values in turn with `Value4*`, as `ExpertMatMul*` does. For each chunk of 128 values of k, the group copies the chunk of X to groupshared memory, and each thread loads the next chunk of X and of W into registers before it computes with the current one. The sums of a thread (4 rows of W x T rows of X) are added across the warp through groupshared memory in rounds of 32: thread j adds sum j of the 32 threads, from rows of 33 floats so the reads use different banks.
+**How.** Each warp of a `Rows*` kernel computes 4 rows of W for all rows of X in one pass, so each value of W is read and dequantized once. The threads take units of 4 values in turn with `Value4*`, as `ExpertMatMul*` does. For each chunk of 128 values of k, the group copies the chunk of X to groupshared memory, and each thread loads the next chunk of X and of W into registers before it computes with the current one. The sums of a thread (4 rows of W x T rows of X) are added across the warp through groupshared memory in rounds of 32: thread j adds sum j of the 32 threads, from rows of 33 floats so the reads use different banks.
 
 There are three variants, with T = 4, 8 and 16 sums per row of W. The dispatch takes the smallest that holds the rows. With one kernel of 16 sums, 2 rows took twice the time of a kernel with 4 sums: the registers of the unused sums cut the warps that a GPU core runs at once.
 
@@ -95,6 +95,47 @@ Time of one MatMul, in microseconds (RTX 3060, D3D12, Unity 6000.6.4f1, December
 | Q4_K 8192 -> 2048, after | 85–97 | 151–160 | 161–169 | 218–236 | 344–452 | 378–408 |
 
 Q4_K and the other K-quants gain less than Q8_0: `Value4Q4_K` decodes the scales of a sub-block for each 4 values, where `VecMat` decodes them once per 32 values. A unit of several words per thread for these formats (as `VecMat` has) is not done yet.
+
+## One row of input
+
+**In plain words.** A decode step multiplies one row of input by each weight. The step is bound by the GPU, and most of its GPU time is in these products. A product must read the whole weight, so it is fast only when enough threads read at once.
+
+**Before.** A group had 4 warps, and each warp computed 4 rows of W. A key or value projection of 512 rows gave 128 warps. The RTX 3060 has 28 cores, and each core runs many warps at once to hide the memory latency, so 128 warps left it mostly idle: these products read at about 65 GB/s, where the large ones read at about 270 GB/s.
+
+**How.** All threads of a group (`TN`, 64 or 128) compute the same `RWN` rows of W and split k: thread t takes units t, t + TN, t + 2·TN, and so on. Each thread keeps one sum per row; the group adds the sums in groupshared memory in a tree of log2(TN) rounds, and threads 0 to RWN - 1 write the outputs. This is the "split-K" GEMV of llama.cpp's `mul_mat_vec` kernels and of most GPU BLAS libraries.
+
+`BlockQuantKernels.VecMatRows` picks the rows per group:
+
+- Fewer rows give a small n more groups. With n < 1024, 4 rows were faster than 8 for all formats.
+- More rows reuse each input value for more rows of W, which helps the formats with many instructions per byte (4 bits and fewer). These take 8 rows from n = 1024; Q4_K takes 16 rows from n = 4096.
+- Q8_0, Q5_K and F16 read more bytes per value, and 4 rows were best at all n. They have only `VecMat4`.
+- Q4_K and Q6_K (units of 32 values) use 64 threads per group, the others 128: the k of 2048 has only 64 units of Q4_K, so 128 threads left half of them idle.
+
+Time of the one-row MatMuls of a Llama 3.2 1B decode step (16 layers of q, k, v, o, gate, up, down, and the head), sum in milliseconds, RTX 3060, D3D12, Unity 6000.6.4f1, December 2026, synthetic weights of each format:
+
+| Format | Before | After |
+|---|---|---|
+| Q8_0 | 6.28 | 4.9 |
+| Q4_K | 5.45 | 4.27 |
+| Q4_0 | 5.75 | 4.66 |
+| Q5_K | 7.56 | 6.66 |
+| Q6_K | 7.64 | 6.19 |
+| IQ4_XS | 6.27 | 4.89 |
+| IQ2_XXS | 6.50 | 5.93 |
+| F16 | 8.96 | 8.35 |
+
+A Q8_0 key projection (2048 -> 512) went from about 16.5 to 10.5 µs. A steady decode step (50 steps, before and after alternated twice) went from:
+
+| Model | Before | After |
+|---|---|---|
+| Llama 3.2 1B Q8_0 | 6.1–6.3 ms | 5.8–5.9 ms |
+| Qwen3 8B Q8_0 | 31.5–31.8 ms | 30.0–30.2 ms |
+| Qwen3 14B IQ4_XS | 58.9–59.4 ms | 45.2–46.4 ms |
+| Qwen3 32B IQ2_XXS | 140.9–145.0 ms | 131.9–133.2 ms |
+
+The 14B gains most: its k and v projections have n = 1024, and IQ4_XS has many instructions per byte.
+
+What did not change the time: an unrolled Q8_0 unit of 4 words per thread, and 8 rows for Q8_0 (fewer groups for the key and value projections).
 
 FXC (the shader compiler of Direct3D 11) miscompiled the Q4_K scale unpacking when it used variable shifts (`word >> (8 * (j & 3))`): the products were wrong, with no error. `ByteAt` picks the byte from a vector of the four bytes instead. The tests run on Direct3D 11, Direct3D 12 and Vulkan.
 

@@ -159,7 +159,7 @@ namespace Unity.InferenceEngine.Layers {
 
     internal static unsafe class BlockQuantKernels {
 
-        // Warps per thread group, and rows of the weight per warp in the VecMat and Rows kernels.
+        // Warps per thread group, and rows of the weight per warp in the Rows and ExpertMatMul kernels.
         private const int RowsPerGroup = 4, VecMatRowsPerWarp = 4, GatherThreads = 64, Tile = 64;
 
         /// <summary>The most rows of input for which the Rows kernels run (Rows16).</summary>
@@ -171,7 +171,8 @@ namespace Unity.InferenceEngine.Layers {
         private const int FormatCount = (int)BlockQuantFormat.TQ2_0 + 1;
 
         private static ComputeShader s_Shader;
-        private static readonly ComputeFunction[] s_VecMat = new ComputeFunction[FormatCount],
+        private static readonly ComputeFunction[] s_VecMat4 = new ComputeFunction[FormatCount],
+            s_VecMat8 = new ComputeFunction[FormatCount], s_VecMat16 = new ComputeFunction[FormatCount],
             s_Gather = new ComputeFunction[FormatCount], s_Tiled = new ComputeFunction[FormatCount],
             s_ExpertMatMul = new ComputeFunction[FormatCount], s_Rows4 = new ComputeFunction[FormatCount],
             s_Rows8 = new ComputeFunction[FormatCount], s_Rows16 = new ComputeFunction[FormatCount];
@@ -183,6 +184,19 @@ namespace Unity.InferenceEngine.Layers {
         private static ComputeFunction Function(ComputeFunction[] cache, string prefix, BlockQuantFormat format) {
             s_Shader ??= Resources.Load<ComputeShader>("ComputeShaders/Compute.Shaders.BlockQuant");
             return cache[(int)format] ??= new ComputeFunction(s_Shader, prefix + format);
+        }
+
+        /// <summary>
+        /// The rows of the weight that one group of the VecMat kernels computes, for one row of input. All threads of
+        /// the group split the values of these rows, so more rows reuse each value of the input for more rows of the
+        /// weight, and fewer rows give a small N more groups to fill the GPU. Formats with many instructions per byte
+        /// (4 bits and fewer) gain from 8 rows; Q8_0, Q5_K and F16 read more bytes per value and have kernels of 4 rows.
+        /// </summary>
+        internal static int VecMatRows(BlockQuantFormat format, int n) {
+            if (format is BlockQuantFormat.Q8_0 or BlockQuantFormat.Q5_K or BlockQuantFormat.F16 || n < 1024) {
+                return 4;
+            }
+            return format == BlockQuantFormat.Q4_K && n >= 4096 ? 16 : 8;
         }
 
         private static (int x, int y) Groups(int groups) {
@@ -204,11 +218,16 @@ namespace Unity.InferenceEngine.Layers {
                 return;
             }
             // The Rows kernel with the fewest sums per thread that holds m rows: unused sums take registers.
-            var fn = m == 1 ? Function(s_VecMat, "VecMat", format)
+            int vecMatRows = m == 1 ? VecMatRows(format, n) : 0;
+            var fn = m == 1 ? vecMatRows switch {
+                    4 => Function(s_VecMat4, "VecMat4", format),
+                    8 => Function(s_VecMat8, "VecMat8", format),
+                    _ => Function(s_VecMat16, "VecMat16", format),
+                }
                 : m <= 4 ? Function(s_Rows4, "Rows4", format)
                 : m <= 8 ? Function(s_Rows8, "Rows8", format)
                 : Function(s_Rows16, "Rows16", format);
-            const int rows = RowsPerGroup * VecMatRowsPerWarp;
+            int rows = m == 1 ? vecMatRows : RowsPerGroup * VecMatRowsPerWarp;
             var (groupsX, groupsY) = Groups((n + rows - 1) / rows);
             var cb = gpu.GetCommandBuffer();
             cb.SetComputeIntParam(fn.shader, MID, m);

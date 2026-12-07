@@ -21,27 +21,36 @@
 #pragma kernel ExpertMatMulMXFP4
 #pragma kernel ExpertMatMulTQ1_0
 #pragma kernel ExpertMatMulTQ2_0
-#pragma kernel VecMatQ8_0
-#pragma kernel VecMatQ4_K
-#pragma kernel VecMatQ6_K
-#pragma kernel VecMatQ5_K
+#pragma kernel VecMat4Q8_0
+#pragma kernel VecMat4Q4_K
+#pragma kernel VecMat8Q4_K
+#pragma kernel VecMat16Q4_K
+#pragma kernel VecMat4Q6_K
+#pragma kernel VecMat8Q6_K
+#pragma kernel VecMat4Q5_K
 #pragma kernel GatherQ8_0
 #pragma kernel GatherQ4_K
 #pragma kernel GatherQ6_K
 #pragma kernel GatherQ5_K
-#pragma kernel VecMatF16
+#pragma kernel VecMat4F16
 #pragma kernel GatherF16
 #pragma kernel TiledQ8_0
 #pragma kernel TiledQ4_K
 #pragma kernel TiledQ6_K
 #pragma kernel TiledQ5_K
 #pragma kernel TiledF16
-#pragma kernel VecMatQ4_0
-#pragma kernel VecMatQ4_1
-#pragma kernel VecMatQ5_0
-#pragma kernel VecMatQ5_1
-#pragma kernel VecMatQ2_K
-#pragma kernel VecMatQ3_K
+#pragma kernel VecMat4Q4_0
+#pragma kernel VecMat8Q4_0
+#pragma kernel VecMat4Q4_1
+#pragma kernel VecMat8Q4_1
+#pragma kernel VecMat4Q5_0
+#pragma kernel VecMat8Q5_0
+#pragma kernel VecMat4Q5_1
+#pragma kernel VecMat8Q5_1
+#pragma kernel VecMat4Q2_K
+#pragma kernel VecMat8Q2_K
+#pragma kernel VecMat4Q3_K
+#pragma kernel VecMat8Q3_K
 #pragma kernel GatherQ4_0
 #pragma kernel GatherQ4_1
 #pragma kernel GatherQ5_0
@@ -54,40 +63,52 @@
 #pragma kernel TiledQ5_1
 #pragma kernel TiledQ2_K
 #pragma kernel TiledQ3_K
-#pragma kernel VecMatIQ4_NL
-#pragma kernel VecMatIQ4_XS
+#pragma kernel VecMat4IQ4_NL
+#pragma kernel VecMat8IQ4_NL
+#pragma kernel VecMat4IQ4_XS
+#pragma kernel VecMat8IQ4_XS
 #pragma kernel GatherIQ4_NL
 #pragma kernel GatherIQ4_XS
 #pragma kernel TiledIQ4_NL
 #pragma kernel TiledIQ4_XS
-#pragma kernel VecMatIQ2_XXS
+#pragma kernel VecMat4IQ2_XXS
+#pragma kernel VecMat8IQ2_XXS
 #pragma kernel GatherIQ2_XXS
 #pragma kernel TiledIQ2_XXS
-#pragma kernel VecMatIQ2_XS
+#pragma kernel VecMat4IQ2_XS
+#pragma kernel VecMat8IQ2_XS
 #pragma kernel GatherIQ2_XS
 #pragma kernel TiledIQ2_XS
-#pragma kernel VecMatIQ2_S
+#pragma kernel VecMat4IQ2_S
+#pragma kernel VecMat8IQ2_S
 #pragma kernel GatherIQ2_S
 #pragma kernel TiledIQ2_S
-#pragma kernel VecMatIQ3_XXS
+#pragma kernel VecMat4IQ3_XXS
+#pragma kernel VecMat8IQ3_XXS
 #pragma kernel GatherIQ3_XXS
 #pragma kernel TiledIQ3_XXS
-#pragma kernel VecMatIQ3_S
+#pragma kernel VecMat4IQ3_S
+#pragma kernel VecMat8IQ3_S
 #pragma kernel GatherIQ3_S
 #pragma kernel TiledIQ3_S
-#pragma kernel VecMatIQ1_S
+#pragma kernel VecMat4IQ1_S
+#pragma kernel VecMat8IQ1_S
 #pragma kernel GatherIQ1_S
 #pragma kernel TiledIQ1_S
-#pragma kernel VecMatIQ1_M
+#pragma kernel VecMat4IQ1_M
+#pragma kernel VecMat8IQ1_M
 #pragma kernel GatherIQ1_M
 #pragma kernel TiledIQ1_M
-#pragma kernel VecMatMXFP4
+#pragma kernel VecMat4MXFP4
+#pragma kernel VecMat8MXFP4
 #pragma kernel GatherMXFP4
 #pragma kernel TiledMXFP4
-#pragma kernel VecMatTQ1_0
+#pragma kernel VecMat4TQ1_0
+#pragma kernel VecMat8TQ1_0
 #pragma kernel GatherTQ1_0
 #pragma kernel TiledTQ1_0
-#pragma kernel VecMatTQ2_0
+#pragma kernel VecMat4TQ2_0
+#pragma kernel VecMat8TQ2_0
 #pragma kernel GatherTQ2_0
 #pragma kernel TiledTQ2_0
 #pragma kernel Rows4Q8_0
@@ -162,8 +183,8 @@
 
 // O[m, n] = sum_k X[m, k] W[n, k], with W in the packed blocks of BlockQuant.cs. Each group computes ROWS rows n, with
 // LANES threads per row. The threads of a row take its units in turn: a unit is one 32-bit word of quantized values,
-// so neighbouring threads read neighbouring words. The VecMat kernels are for one row of X (M = 1): each warp computes
-// RW rows, with units of several words per thread (see VECMAT). The Rows kernels are for 2 to 16 rows of X: each warp
+// so neighbouring threads read neighbouring words. The VecMat kernels are for one row of X (M = 1): all threads of a
+// group compute the same 4, 8 or 16 rows, split over K (see VECMAT_SPLIT). The Rows kernels are for 2 to 16 rows of X: each warp
 // computes RW rows of W for all rows of X (see ROWS_KERNEL). The Gather kernels write rows of W as float32. The Tiled
 // kernels are for more rows of X (a prompt): each group computes a tile of TILE x TILE outputs from chunks of TILE_K values of X and of W in
 // groupshared memory, so each value of W is dequantized once per tile of TILE rows of X.
@@ -1089,14 +1110,9 @@ float4 X4(uint i) { return float4(Xptr[i], Xptr[i + 1], Xptr[i + 2], Xptr[i + 3]
 
 
 
-// ---- One row of X (M = 1): RW rows of W per warp ----
+// ---- One row of X (M = 1): RWN rows of W per group ----
 
-// Each warp computes RW rows of W, and its threads take the units of a row in turn, so neighbouring threads read
-// neighbouring words. A thread reads the values of X of a unit once for all RW rows, and X is read from the buffer
-// (groupshared copies of X cost more than they saved). A unit is a few words that share their scales, so a thread
-// decodes the scales once for all its values. A unit covers at most 16 consecutive values of X: with 32, neighbouring
-// threads read X too far apart. Dot functions that read X themselves give the same loads for all RW rows, which the
-// compiler merges.
+// RW: rows of W per warp in the ExpertMatMul kernels.
 #define RW 4
 
 struct XUnit
@@ -1132,28 +1148,38 @@ float DotUnitQ5_K(uint row, uint u, XUnit x)
 XUnit XUnitF16(uint u) { XUnit x; x.a = float4(Xptr[2 * u], Xptr[2 * u + 1], 0, 0); x.b = 0; x.c = 0; x.d = 0; return x; }
 float DotUnitF16(uint row, uint u, XUnit x) { uint word = Wptr[row * (K / 2) + u]; return Half(word) * x.a.x + Half(word >> 16) * x.a.y; }
 
-#define VECMAT(FORMAT, UNITS, XUNIT, DOT) \
-[numthreads(THREADS, 1, 1)] \
-void VecMat##FORMAT(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex) \
+// All TN threads of a group take the units of the same RWN rows in turn, and the group sums them in groupshared
+// memory. A small N then still gives many groups, and each thread has fewer units in its loop.
+#define VECMAT_SPLIT(NAME, FORMAT, UNITS, XUNIT, DOT, RWN, TN) \
+groupshared float NAME##Sum[RWN * TN]; \
+[numthreads(TN, 1, 1)] \
+void NAME(uint3 groupID : SV_GroupID, uint tid : SV_GroupIndex) \
 { \
-    uint lane = tid % LANES, n0 = Row(groupID, tid) * RW, r; \
-    LoadTables##FORMAT(tid, THREADS); \
-    float acc[RW]; \
-    [unroll] for (r = 0; r < RW; r++) acc[r] = 0; \
-    if (n0 < N) \
+    uint n0 = (groupID.y * GroupsX + groupID.x) * RWN, r; \
+    LoadTables##FORMAT(tid, TN); \
+    float acc[RWN]; \
+    [unroll] for (r = 0; r < RWN; r++) acc[r] = 0; \
+    for (uint u = tid; u < (UNITS); u += TN) \
     { \
-        for (uint u = lane; u < (UNITS); u += LANES) \
+        XUnit x = XUNIT(u); \
+        [unroll] for (r = 0; r < RWN; r++) acc[r] += DOT(min(n0 + r, N - 1), u, x); \
+    } \
+    [unroll] for (r = 0; r < RWN; r++) NAME##Sum[r * TN + tid] = acc[r]; \
+    GroupMemoryBarrierWithGroupSync(); \
+    [unroll] for (uint s = TN / 2; s > 0; s >>= 1) \
+    { \
+        if (tid < s) \
         { \
-            XUnit x = XUNIT(u); \
-            [unroll] for (r = 0; r < RW; r++) acc[r] += DOT(min(n0 + r, N - 1), u, x); \
+            [unroll] for (r = 0; r < RWN; r++) NAME##Sum[r * TN + tid] += NAME##Sum[r * TN + tid + s]; \
         } \
+        GroupMemoryBarrierWithGroupSync(); \
     } \
-    [unroll] for (r = 0; r < RW; r++) \
-    { \
-        float total = SumLanes(tid, lane, acc[r], r); \
-        if (lane == 0 && n0 + r < N) Optr[n0 + r] = total; \
-    } \
+    if (tid < RWN && n0 + tid < N) Optr[n0 + tid] = NAME##Sum[tid * TN]; \
 }
+
+// The one-row kernels of a format: VecMat4 and VecMat8 with 4 and 8 rows of W per group of 128 threads.
+#define VECMAT_RW(FORMAT, UNITS, XUNIT, DOT, RWN, TN) VECMAT_SPLIT(VecMat##RWN##FORMAT, FORMAT, UNITS, XUNIT, DOT, RWN, TN)
+#define VECMAT(FORMAT, UNITS, XUNIT, DOT) VECMAT_RW(FORMAT, UNITS, XUNIT, DOT, 4, 128) VECMAT_RW(FORMAT, UNITS, XUNIT, DOT, 8, 128)
 
 
 XUnit XUnit8(uint u) { XUnit x; x.a = X4(8 * u); x.b = X4(8 * u + 4); x.c = 0; x.d = 0; return x; }
@@ -1311,11 +1337,14 @@ float DotUnit4WQ6_K(uint row, uint u, XUnit unused)
 #define DOT8(FORMAT) float DotUnit8##FORMAT(uint row, uint u, XUnit x) { return dot(Value4##FORMAT(row, 8 * u), x.a) + dot(Value4##FORMAT(row, 8 * u + 4), x.b); }
 #define VECMAT8(FORMAT) DOT8(FORMAT) VECMAT(FORMAT, K / 8, XUnit8, DotUnit8##FORMAT)
 
-VECMAT(Q8_0, K / 4, XUnit4, DotUnitQ8_0)
-VECMAT(Q4_K, K / 32, XUnitNone, DotUnit4WQ4_K)
-VECMAT(Q5_K, K / 8, XUnitQ5_K, DotUnitQ5_K)
-VECMAT(Q6_K, K / 32, XUnitNone, DotUnit4WQ6_K)
-VECMAT(F16, K / 2, XUnitF16, DotUnitF16)
+VECMAT_RW(Q8_0, K / 4, XUnit4, DotUnitQ8_0, 4, 128)
+VECMAT_RW(Q4_K, K / 32, XUnitNone, DotUnit4WQ4_K, 4, 64)
+VECMAT_RW(Q4_K, K / 32, XUnitNone, DotUnit4WQ4_K, 8, 64)
+VECMAT_RW(Q4_K, K / 32, XUnitNone, DotUnit4WQ4_K, 16, 64)
+VECMAT_RW(Q5_K, K / 8, XUnitQ5_K, DotUnitQ5_K, 4, 128)
+VECMAT_RW(Q6_K, K / 32, XUnitNone, DotUnit4WQ6_K, 4, 64)
+VECMAT_RW(Q6_K, K / 32, XUnitNone, DotUnit4WQ6_K, 8, 64)
+VECMAT_RW(F16, K / 2, XUnitF16, DotUnitF16, 4, 128)
 
 
 // ---- Value4 of Q8_0, Q4_K, Q5_K, Q6_K and F16, for the tiled kernels ----

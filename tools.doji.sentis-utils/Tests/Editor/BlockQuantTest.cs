@@ -537,7 +537,17 @@ namespace Doji.AI.Editor.Tests {
             AssertMatMul(BackendType.GPUCompute, format, m, k);
         }
 
-        private static void AssertMatMul(BackendType backend, BlockQuantFormat format, int m, int k) {
+        /// <summary>
+        /// The one-row GPU kernels with 8 and 16 rows of the weight per group (VecMat8, VecMat16), which run for a
+        /// larger N. N is not a multiple of their rows.
+        /// </summary>
+        [Test]
+        public void MatMul_WithOneRowAndALargeN_GivesTheProductWithTheDequantizedWeight([ValueSource(nameof(Formats))] BlockQuantFormat format,
+            [Values(1027, 4099)] int n) {
+            AssertMatMul(BackendType.GPUCompute, format, 1, 512, n);
+        }
+
+        private static void AssertMatMul(BackendType backend, BlockQuantFormat format, int m, int k, int N = N) {
             byte[] blocks = Blocks(format, k, N, 1);
             float[] w = Dequantize(format, blocks, k * N);
             float[] x = Values(m * k, 2);

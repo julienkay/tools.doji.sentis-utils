@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 - `Attention.ScaledDotProductAttention` takes `mergeHeads`. With `true`, it returns (batch, queries, heads * value size), the layout of transformers' attention output after `transpose(1, 2)` and the reshape. The kernels write this layout, so the model needs no transpose and reshape layers after the attention.
 - `Attention.UpdateCache` also takes states of shape (batch, tokens, heads * size), as a key or value projection gives them. It writes each head to its row of the cache, so the model needs no reshape and transpose layers before it.
 - `BlockQuant.MatMul` on the GPU has new kernels for 2 to 16 rows of input. They read each weight block once for all rows. A run of a few tokens (a speculative draft, a short chat turn) now costs about as much as one token, not several times as much. The tiled kernels now start at 17 rows.
+- `BlockQuant.MatMul` on the GPU with one row of input (decoding one token) splits each row of the weight over all threads of a group. Small weights, such as key and value projections, now keep the GPU busy, so decoding is faster for all formats.
 
 ### Fixed
 
