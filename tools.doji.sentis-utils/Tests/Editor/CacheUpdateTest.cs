@@ -118,6 +118,38 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
+        /// <summary>(batch, heads, tokens, size) values as (batch, tokens, heads * size), as a projection gives them.</summary>
+        private static float[] Merge(float[] values, int tokens) {
+            var merged = new float[values.Length];
+            for (int b = 0; b < Batch; b++) {
+                for (int h = 0; h < Heads; h++) {
+                    for (int t = 0; t < tokens; t++) {
+                        System.Array.Copy(values, ((b * Heads + h) * tokens + t) * Size, merged, ((b * tokens + t) * Heads + h) * Size, Size);
+                    }
+                }
+            }
+            return merged;
+        }
+
+        /// <summary>States with the heads merged go to the same places as (batch, heads, tokens, size) states.</summary>
+        [Test]
+        public void Update_WithMergedHeads_WritesEachHeadToItsRow([ValueSource(nameof(Backends))] BackendType backend,
+            [Values(0, 2, 4)] int position) {
+            var graph = new FunctionalGraph();
+            var pastInput = graph.AddInput<float>(new DynamicTensorShape(Batch, Heads, -1, Size));
+            var statesInput = graph.AddInput<float>(new DynamicTensorShape(Batch, -1, Heads * Size));
+            var positionInput = graph.AddInput<int>(new DynamicTensorShape(-1));
+            using var worker = new Worker(graph.Compile(Attention.UpdateCache(pastInput, statesInput * 1f, positionInput)), backend);
+            const int length = 4, tokens = 2;
+            float[] pastValues = Values(length, 0), stateValues = Values(tokens, 1000);
+            using var past = new Tensor<float>(new TensorShape(Batch, Heads, length, Size), pastValues);
+            using var states = new Tensor<float>(new TensorShape(Batch, tokens, Heads * Size), Merge(stateValues, tokens));
+            using var positions = new Tensor<int>(new TensorShape(tokens), Positions(position, tokens));
+            worker.Schedule(past, states, positions);
+            using var output = (worker.PeekOutput() as Tensor<float>).ReadbackAndClone();
+            Assert.That(output.DownloadToArray(), Is.EqualTo(Expected(pastValues, length, stateValues, tokens, position)));
+        }
+
         [Test]
         public void Update_PastTheEnd_Throws() {
             using var worker = new Worker(CreateModel(), BackendType.CPU);

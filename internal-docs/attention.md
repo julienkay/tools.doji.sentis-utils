@@ -42,12 +42,16 @@ On the GPU backend, with size and value size at most 128:
 
 The source generator of Inference Engine adds the layer to the model loader and writer, so a `.sentis` file can hold it. Such a file loads only where sentis-utils is installed.
 
+**Merged heads.** With `mergeHeads: true`, the output is (batch, queries, heads × value size): what transformers' `sdpa_attention_forward` returns after `transpose(1, 2)`, and the attention module reshapes before `o_proj`. The kernels write each value to that place, so the transpose and reshape layers go away. A decode step is limited by the CPU cost of each layer, so two fewer layers per block count. This is a separate layer, `ScaledDotProductAttentionMergeHeads`, not a new field of `ScaledDotProductAttention`: the generated loader reads each field of a layer by position, so a new field would break `.sentis` files saved before it. [HalfPrecision](half-precision.md) treats both layers the same.
+
 ## UpdateCache
 
 `Attention.UpdateCache(past, states, cachePosition)` is the `update` of transformers' cache layers. past is (batch, heads, length, size), states (batch, heads, tokens, size), and cachePosition the positions of the tokens (`cache_position`), consecutive. The layer reads the first position on the CPU:
 
 - **At the end** (first position = length): the output is past, then states, as `torch.cat` in `DynamicLayer`. Two strided copies (`MemCopyStride`).
 - **Inside** (all positions below length): the output is past with the states at their positions, as `index_copy_` in `StaticLayer`. When the layer is the last reader of past and the storage owns it ([FittedModelStorage](fitted-model-storage.md)), the output is past itself and only the states are copied. Otherwise the layer copies past first.
+
+states can also be (batch, tokens, heads × size), the key or value projection as it comes out of the MatMul, before `view` and `transpose(1, 2)`. The layer then writes each head to its row of the cache (one kernel on the GPU, one strided copy per row elsewhere), so the reshape and transpose layers go away.
 
 The cache layout (batch, heads, length, size) keeps the rows of one head together, so a cache that grows cannot take new rows in place: the heads after the first one move. A cache of fixed length has room for all rows of each head, so it can.
 

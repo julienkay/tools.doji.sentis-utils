@@ -178,7 +178,8 @@ namespace Doji.AI {
             DVID = Shader.PropertyToID("DV"), ScaleID = Shader.PropertyToID("scale"), BiasID = Shader.PropertyToID("bias"),
             HasMaskID = Shader.PropertyToID("hasMask"), MaskBatchStrideID = Shader.PropertyToID("maskBatchStride"),
             MaskRowStrideID = Shader.PropertyToID("maskRowStride"), KeyRowsID = Shader.PropertyToID("keyRows"),
-            HeadsID = Shader.PropertyToID("heads"), GroupSizeID = Shader.PropertyToID("groupSize");
+            HeadsID = Shader.PropertyToID("heads"), GroupSizeID = Shader.PropertyToID("groupSize"),
+            MergeHeadsID = Shader.PropertyToID("mergeHeads");
 
         private static readonly ProfilerMarker Marker = new ProfilerMarker("Doji.AI.Attention");
 
@@ -297,6 +298,7 @@ namespace Doji.AI {
             cb.SetComputeIntParam(fn.shader, KeyRowsID, 0);
             cb.SetComputeIntParam(fn.shader, HeadsID, 1);
             cb.SetComputeIntParam(fn.shader, GroupSizeID, 1);
+            cb.SetComputeIntParam(fn.shader, MergeHeadsID, 0);
             cb.SetTensorAsBuffer(fn, QID, Pin(query));
             cb.SetTensorAsBuffer(fn, KID, Pin(key));
             cb.SetTensorAsBuffer(fn, VID, Pin(value));

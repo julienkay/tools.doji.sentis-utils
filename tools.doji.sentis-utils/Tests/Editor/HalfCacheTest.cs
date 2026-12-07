@@ -16,14 +16,15 @@ namespace Doji.AI.Editor.Tests {
         private const int KeyHeads = 2, Heads = 4;
         private const float Scale = 0.25f;
 
-        private static ModelFile Open(string path, int size) {
+        private static ModelFile Open(string path, int size, bool merged) {
             var graph = new FunctionalGraph();
             var past = graph.AddInput<float>(new DynamicTensorShape(1, KeyHeads, -1, size), "past");
-            var states = graph.AddInput<float>(new DynamicTensorShape(1, KeyHeads, -1, size), "states");
+            var states = graph.AddInput<float>(merged ? new DynamicTensorShape(1, -1, KeyHeads * size) : new DynamicTensorShape(1, KeyHeads, -1, size), "states");
             var position = graph.AddInput<int>(new DynamicTensorShape(-1), "cache_position");
             var query = graph.AddInput<float>(new DynamicTensorShape(1, Heads, -1, size), "query");
             var cache = Attention.UpdateCache(past, states * 1f, position);
-            var output = Attention.ScaledDotProductAttention(query, cache, cache, null, Scale);
+            // With merged states, the attention merges the heads too, as the graphs of the GGUF models do.
+            var output = Attention.ScaledDotProductAttention(query, cache, cache, null, Scale, merged);
             var model = graph.Compile(cache, output);
             ModelWriter.Save(path, model);
             var file = ModelFile.Open(path);
@@ -82,10 +83,11 @@ namespace Doji.AI.Editor.Tests {
         /// the float16 cache: with the kernel for a few queries, the flash kernel, and MatMul for a size above 128.
         /// </summary>
         [Test]
-        public void Run_WritesAndReadsTheFloat16Cache([Values] bool inPlace, [Values(1, 70)] int queries, [Values(16, 160)] int size) {
+        public void Run_WritesAndReadsTheFloat16Cache([Values] bool inPlace, [Values(1, 70)] int queries, [Values(16, 160)] int size,
+            [Values] bool merged) {
             string path = Path.Combine(Path.GetTempPath(), "HalfCacheTest.sentis");
             try {
-                using var file = Open(path, size);
+                using var file = Open(path, size, merged);
                 Assert.That(file.Inputs[0].dataType, Is.EqualTo(DataType.Short));
                 using var worker = file.CreateWorker(BackendType.GPUCompute);
                 int length = inPlace ? 300 : 297, tokens = 3, position = 297;
@@ -105,7 +107,16 @@ namespace Doji.AI.Editor.Tests {
                 }
 
                 Tensor past = new Tensor<short>(new TensorShape(1, KeyHeads, length, size), ToHalf(pastValues));
-                using var states = new Tensor<float>(new TensorShape(1, KeyHeads, tokens, size), stateValues);
+                // Merged: the states as (1, tokens, heads * size), as the value projection gives them.
+                var mergedValues = new float[stateValues.Length];
+                for (int r = 0; r < KeyHeads; r++) {
+                    for (int t = 0; t < tokens; t++) {
+                        Array.Copy(stateValues, (r * tokens + t) * size, mergedValues, (t * KeyHeads + r) * size, size);
+                    }
+                }
+                using var states = merged
+                    ? new Tensor<float>(new TensorShape(1, tokens, KeyHeads * size), mergedValues)
+                    : new Tensor<float>(new TensorShape(1, KeyHeads, tokens, size), stateValues);
                 using var cachePosition = new Tensor<int>(new TensorShape(tokens), new[] { position, position + 1, position + 2 });
                 using var query = new Tensor<float>(new TensorShape(1, Heads, queries, size), queryValues);
                 Assert.That(worker.TryGiveInput(0, past), Is.True);
@@ -125,7 +136,18 @@ namespace Doji.AI.Editor.Tests {
                     Assert.That(actual, Is.EqualTo(expected));
                 }
                 using var output = (worker.PeekOutput(1) as Tensor<float>).ReadbackAndClone();
-                Assert.That(output.DownloadToArray(), Is.EqualTo(Attend(queryValues, queries, expected, outLength, size)).Within(1e-4f));
+                float[] attended = Attend(queryValues, queries, expected, outLength, size);
+                if (merged) {
+                    // (1, queries, heads * size).
+                    var mergedOutput = new float[attended.Length];
+                    for (int h = 0; h < Heads; h++) {
+                        for (int i = 0; i < queries; i++) {
+                            Array.Copy(attended, (h * queries + i) * size, mergedOutput, (i * Heads + h) * size, size);
+                        }
+                    }
+                    attended = mergedOutput;
+                }
+                Assert.That(output.DownloadToArray(), Is.EqualTo(attended).Within(1e-4f));
             } finally {
                 File.Delete(path);
             }

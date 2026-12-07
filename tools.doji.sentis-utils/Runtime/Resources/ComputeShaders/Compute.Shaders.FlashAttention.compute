@@ -41,6 +41,15 @@ uint Nq, Nk, D, DV;
 float scale, bias;
 uint hasMask, maskBatchStride, maskRowStride;
 uint keyRows, heads, groupSize;
+// With mergeHeads, O is (batch, Nq, heads, DV) instead, as transformers' attention output after transpose(1, 2).
+uint mergeHeads;
+
+uint OutIndex(uint bh, uint r, uint c)
+{
+    if (mergeHeads)
+        return (((bh / heads) * Nq + r) * heads + bh % heads) * DV + c;
+    return (bh * Nq + r) * DV + c;
+}
 
 // A chunk of DC dimensions of the queries, transposed: [c][query / 4], then of the keys: [c][key / 4]. The value
 // tile [key][column / 4] uses the same memory after the scores of a tile are done.
@@ -67,7 +76,6 @@ void FlashAttention(uint3 groupID
     uint kvbh = (bh / heads) * (heads / groupSize) + (bh % heads) / groupSize;
     uint kBase = kvbh * D * Nk;
     uint vBase = kvbh * Nk * DV;
-    uint oBase = bh * Nq * DV;
     uint mBase = bh * maskBatchStride;
 
     // Scores: queries 4 * sq to 4 * sq + 3, keys 2 * sk and 2 * sk + 1.
@@ -226,7 +234,7 @@ void FlashAttention(uint3 groupID
                 uint c = oc * 8 + e;
                 if (c < DV)
                     // A row whose keys are all masked with -inf has a sum of 0: give 0, as the NaN guard of torch.export does.
-                    Optr[oBase + r * DV + c] = (e < 4 ? acc0[a][e] : acc1[a][e - 4]) / (sum[a] > 0 ? sum[a] : 1);
+                    Optr[OutIndex(bh, r, c)] =(e < 4 ? acc0[a][e] : acc1[a][e - 4]) / (sum[a] > 0 ? sum[a] : 1);
             }
         }
     }

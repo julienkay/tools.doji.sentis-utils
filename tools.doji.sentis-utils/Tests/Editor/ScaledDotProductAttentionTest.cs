@@ -19,6 +19,7 @@ namespace Doji.AI.Editor.Tests {
         private sealed class Case {
             public int queries, keys, size, valueSize;
             public MaskKind maskKind;
+            public bool mergeHeads;
             public float[] q, k, v, mask;
 
             public Case(int queries, int keys, int size, int valueSize, MaskKind maskKind) {
@@ -63,7 +64,7 @@ namespace Doji.AI.Editor.Tests {
                 var key = graph.AddInput<float>(KeyShape);
                 var value = graph.AddInput<float>(ValueShape);
                 var maskInput = maskKind == MaskKind.None ? null : graph.AddInput<float>(MaskShape);
-                return graph.Compile(Attention.ScaledDotProductAttention(query, key, value, maskInput, Scale));
+                return graph.Compile(Attention.ScaledDotProductAttention(query, key, value, maskInput, Scale, mergeHeads));
             }
 
             /// <summary>The attention in double, one query head after the other.</summary>
@@ -113,8 +114,26 @@ namespace Doji.AI.Editor.Tests {
                     worker.Schedule(tq, tk, tv);
                 }
                 using var output = (worker.PeekOutput() as Tensor<float>).ReadbackAndClone();
-                Assert.That(output.shape, Is.EqualTo(new TensorShape(Batch, Heads, queries, valueSize)));
+                Assert.That(output.shape, Is.EqualTo(mergeHeads ? new TensorShape(Batch, queries, Heads * valueSize)
+                    : new TensorShape(Batch, Heads, queries, valueSize)));
                 return output.DownloadToArray();
+            }
+
+            /// <summary><see cref="Expected"/>, as (batch, queries, heads * value size) with <see cref="mergeHeads"/>.</summary>
+            public float[] ExpectedOutput() {
+                var output = Expected();
+                if (!mergeHeads) {
+                    return output;
+                }
+                var merged = new float[output.Length];
+                for (int b = 0; b < Batch; b++) {
+                    for (int h = 0; h < Heads; h++) {
+                        for (int i = 0; i < queries; i++) {
+                            Array.Copy(output, ((b * Heads + h) * queries + i) * valueSize, merged, ((b * queries + i) * Heads + h) * valueSize, valueSize);
+                        }
+                    }
+                }
+                return merged;
             }
         }
 
@@ -153,6 +172,36 @@ namespace Doji.AI.Editor.Tests {
         public void Run_GivesTheAttentionForALargeSize([ValueSource(nameof(Backends))] BackendType backend) {
             var test = new Case(2, 40, 160, 136, MaskKind.Shared);
             Assert.That(test.Run(test.CreateModel(), backend), Is.EqualTo(test.Expected()).Within(1e-4f));
+        }
+
+        /// <summary>
+        /// With the heads merged, each kernel and the MatMul path write (batch, queries, heads * value size).
+        /// </summary>
+        [Test]
+        public void Run_MergesTheHeads([ValueSource(nameof(Backends))] BackendType backend, [Values(1, 3, 70)] int queries,
+            [Values(5, 600)] int keys, [Values(MaskKind.None, MaskKind.PerBatch)] MaskKind mask) {
+            var test = new Case(queries, keys, 16, 24, mask) { mergeHeads = true };
+            Assert.That(test.Run(test.CreateModel(), backend), Is.EqualTo(test.ExpectedOutput()).Within(1e-4f));
+        }
+
+        [Test]
+        public void Run_MergesTheHeadsForALargeSize([ValueSource(nameof(Backends))] BackendType backend) {
+            var test = new Case(2, 40, 160, 136, MaskKind.Shared) { mergeHeads = true };
+            Assert.That(test.Run(test.CreateModel(), backend), Is.EqualTo(test.ExpectedOutput()).Within(1e-4f));
+        }
+
+        [Test]
+        public void Save_KeepsTheMergeHeadsLayer() {
+            string path = Path.Combine(Path.GetTempPath(), "ScaledDotProductAttentionMergeHeadsTest.sentis");
+            try {
+                var test = new Case(3, 20, 8, 8, MaskKind.Shared) { mergeHeads = true };
+                ModelWriter.Save(path, test.CreateModel());
+                Model loaded = ModelLoader.Load(path);
+                Assert.That(loaded.layers.ConvertAll(l => l.opName), Does.Contain("ScaledDotProductAttentionMergeHeads"));
+                Assert.That(test.Run(loaded, BackendType.GPUCompute), Is.EqualTo(test.ExpectedOutput()).Within(1e-4f));
+            } finally {
+                File.Delete(path);
+            }
         }
 
         [Test]

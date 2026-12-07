@@ -36,6 +36,8 @@ RWStructuredBuffer<float> Optr;
 uint Nq, Nk, D, DV, H, Hkv, splits;
 float scale;
 uint hasMask, mStrideB, mStrideH, mStrideQ, mStrideK;
+// With mergeHeads, O is (B, Nq, H, DV) instead, as transformers' attention output after transpose(1, 2).
+uint mergeHeads;
 
 groupshared float q_s[MAX_D];
 groupshared float p_s[THREADS];
@@ -144,6 +146,8 @@ void AttentionCombine(uint3 groupID : SV_GroupID, uint t : SV_GroupIndex)
             uint i = base + s * (DV + 2);
             acc += exp(PartialIn[i + DV] - m) * PartialIn[i + c];
         }
-        Optr[row * DV + c] = acc / l;
+        // row = (b * H + h) * Nq + q.
+        uint o = mergeHeads ? (((row / (H * Nq)) * Nq + row % Nq) * H + (row / Nq) % H) * DV + c : row * DV + c;
+        Optr[o] = acc / l;
     }
 }

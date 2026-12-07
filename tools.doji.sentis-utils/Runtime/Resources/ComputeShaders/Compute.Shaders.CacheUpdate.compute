@@ -1,5 +1,7 @@
 #pragma kernel CopyWords
 #pragma kernel WriteHalf
+#pragma kernel WriteMerged
+#pragma kernel WriteMergedHalf
 
 #include "HalfRounding.hlsl"
 
@@ -10,10 +12,15 @@
 // row * DstStride + DstOffset. WriteHalf converts the float rows of States, Length words each, to float16 and
 // writes them to Dst at row * DstStride + DstOffset.
 
+//
+// WriteMerged and WriteMergedHalf read states with the heads merged, (batch, Tokens, Heads * size), as the projection
+// of transformers gives them before view and transpose(1, 2). Groups y are the tokens, groups z the rows
+// (batch * Heads + head) of the cache. Length counts words: size for a float cache, size / 2 for float16.
+
 StructuredBuffer<uint> Src;
 StructuredBuffer<float> States;
 RWStructuredBuffer<uint> Dst;
-uint Length, SrcStride, DstStride, DstOffset;
+uint Length, SrcStride, DstStride, DstOffset, Tokens, Heads;
 
 [numthreads(256, 1, 1)]
 void CopyWords(uint3 groupID : SV_GroupID, uint3 threadID : SV_DispatchThreadID)
@@ -34,4 +41,32 @@ void WriteHalf(uint3 groupID : SV_GroupID, uint3 threadID : SV_DispatchThreadID)
     uint row = groupID.y;
     uint s = (row * Length + i) * 2;
     Dst[row * DstStride + DstOffset + i] = F32ToF16Nearest(States[s]) | (F32ToF16Nearest(States[s + 1]) << 16);
+}
+
+// The first float of word i of token t in cache row (batch * Heads + head) of the merged states.
+uint MergedSource(uint row, uint t, uint i, uint floatsPerWord)
+{
+    uint b = row / Heads, h = row % Heads;
+    return ((b * Tokens + t) * Heads + h) * Length * floatsPerWord + i * floatsPerWord;
+}
+
+[numthreads(256, 1, 1)]
+void WriteMerged(uint3 groupID : SV_GroupID, uint3 threadID : SV_DispatchThreadID)
+{
+    uint i = threadID.x;
+    if (i >= Length)
+        return;
+    uint t = groupID.y, row = groupID.z;
+    Dst[row * DstStride + DstOffset + t * Length + i] = asuint(States[MergedSource(row, t, i, 1)]);
+}
+
+[numthreads(256, 1, 1)]
+void WriteMergedHalf(uint3 groupID : SV_GroupID, uint3 threadID : SV_DispatchThreadID)
+{
+    uint i = threadID.x;
+    if (i >= Length)
+        return;
+    uint t = groupID.y, row = groupID.z;
+    uint s = MergedSource(row, t, i, 2);
+    Dst[row * DstStride + DstOffset + t * Length + i] = F32ToF16Nearest(States[s]) | (F32ToF16Nearest(States[s + 1]) << 16);
 }

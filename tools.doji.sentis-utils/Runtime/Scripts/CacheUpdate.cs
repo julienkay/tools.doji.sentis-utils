@@ -13,7 +13,8 @@ namespace Unity.InferenceEngine.Layers {
     /// length, as <c>StaticLayer</c> does with <c>index_copy_</c>.
     /// </summary>
     /// <remarks>
-    /// past is (batch, heads, length, size), states (batch, heads, tokens, size) and cachePosition the positions of
+    /// past is (batch, heads, length, size), states (batch, heads, tokens, size), or (batch, tokens, heads * size)
+    /// with the heads merged as a projection gives them, and cachePosition the positions of
     /// the tokens, consecutive (tokens values). With the first position equal to length, the output is (batch,
     /// heads, length + tokens, size): past, then states. With all positions below length, the output is past with
     /// the states at their positions, (batch, heads, length, size). When this layer is the last reader of past and
@@ -37,7 +38,8 @@ namespace Unity.InferenceEngine.Layers {
             return PartialTensor.Create(past.dataType, shape);
         }
 
-        private static ComputeFunction s_CopyWords, s_WriteHalf;
+        private static ComputeFunction s_CopyWords, s_WriteHalf, s_WriteMerged, s_WriteMergedHalf;
+        private static readonly int TokensID = Shader.PropertyToID("Tokens"), HeadsID = Shader.PropertyToID("Heads");
         private static readonly int SrcID = Shader.PropertyToID("Src"), StatesID = Shader.PropertyToID("States"),
             DstID = Shader.PropertyToID("Dst"), LengthID = Shader.PropertyToID("Length"),
             SrcStrideID = Shader.PropertyToID("SrcStride"), DstStrideID = Shader.PropertyToID("DstStride"),
@@ -49,11 +51,13 @@ namespace Unity.InferenceEngine.Layers {
             var states = ctx.storage.GetTensor(inputs[1]);
             TensorShape p = past.shape, s = states.shape;
             bool half = past.dataType == DataType.Short;
-            if (p.rank != 4 || s.rank != 4 || p[0] != s[0] || p[1] != s[1] || p[3] != s[3]
-                || past.dataType != (half ? DataType.Short : states.dataType) || half && states.dataType != DataType.Float) {
+            // States of rank 3 have the heads merged: (batch, tokens, heads * size).
+            bool merged = s.rank == 3;
+            bool fits = p.rank == 4 && p[0] == s[0] && (merged ? s[2] == p[1] * p[3] : s.rank == 4 && p[1] == s[1] && p[3] == s[3]);
+            if (!fits || past.dataType != (half ? DataType.Short : states.dataType) || half && states.dataType != DataType.Float) {
                 throw new ArgumentException($"CacheUpdate: the states {s} ({states.dataType}) do not fit the cache {p} ({past.dataType}).");
             }
-            int length = p[2], tokens = s[2], size = p[3], rows = p[0] * p[1];
+            int length = p[2], tokens = merged ? s[1] : s[2], size = p[3], rows = p[0] * p[1], heads = p[1];
             var gpu = ctx.backend as GPUComputeBackend;
             if (half && (gpu == null || size % 2 != 0)) {
                 throw new NotSupportedException($"CacheUpdate writes a float16 cache on the GPU backend with an even size, not {ctx.backend.backendType} and {size}.");
@@ -71,6 +75,30 @@ namespace Unity.InferenceEngine.Layers {
                 Dispatch(gpu, s_CopyWords, SrcID, past, dst, srcStride / 2, dstStride / 2, count / 2, rowCount, dstOffset / 2);
             }
             void WriteStates(Tensor dst, int dstStride, int dstOffset) {
+                if (merged && gpu != null) {
+                    s_WriteMerged ??= new ComputeFunction(LoadShader(), "WriteMerged");
+                    s_WriteMergedHalf ??= new ComputeFunction(LoadShader(), "WriteMergedHalf");
+                    int words = half ? size / 2 : size;
+                    var fn = half ? s_WriteMergedHalf : s_WriteMerged;
+                    var cb = gpu.GetCommandBuffer();
+                    cb.SetComputeIntParam(fn.shader, LengthID, words);
+                    cb.SetComputeIntParam(fn.shader, DstStrideID, half ? dstStride / 2 : dstStride);
+                    cb.SetComputeIntParam(fn.shader, DstOffsetID, half ? dstOffset / 2 : dstOffset);
+                    cb.SetComputeIntParam(fn.shader, TokensID, tokens);
+                    cb.SetComputeIntParam(fn.shader, HeadsID, heads);
+                    cb.SetTensorAsBuffer(fn, StatesID, Pin(states));
+                    cb.SetTensorAsBuffer(fn, DstID, Pin(dst));
+                    cb.Dispatch(fn, (words + Threads - 1) / Threads * Threads, tokens, rows);
+                    return;
+                }
+                if (merged) {
+                    // One copy of the tokens of each row of the cache: a row reads every heads-th size of the states.
+                    for (int row = 0; row < rows; row++) {
+                        int b = row / heads, h = row % heads;
+                        backend.MemCopyStride(states, dst, heads * size, size, size, tokens, (b * tokens * heads + h) * size, row * dstStride + dstOffset);
+                    }
+                    return;
+                }
                 if (!half) {
                     backend.MemCopyStride(states, dst, tokens * size, dstStride, tokens * size, rows, 0, dstOffset);
                     return;
@@ -135,7 +163,10 @@ namespace Doji.AI {
         /// itself, written in place, when the worker owns it (<see cref="WorkerUtils.TryGiveInput"/>).
         /// </summary>
         /// <param name="past">(batch, heads, length, size), the cache before the new tokens.</param>
-        /// <param name="states">(batch, heads, tokens, size), of the data type of <paramref name="past"/>.</param>
+        /// <param name="states">(batch, heads, tokens, size), of the data type of <paramref name="past"/>. Or
+        /// (batch, tokens, heads * size), the output of the key or value projection before <c>view</c> and
+        /// <c>transpose(1, 2)</c>: the layer then writes each head to its row of the cache, which saves the reshape
+        /// and the transpose layers.</param>
         /// <param name="cachePosition">The positions of the new tokens in the cache, consecutive, as transformers'
         /// <c>cache_position</c>. The layer reads the first one on the CPU.</param>
         public static FunctionalTensor UpdateCache(FunctionalTensor past, FunctionalTensor states, FunctionalTensor cachePosition) {

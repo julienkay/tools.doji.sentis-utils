@@ -45,7 +45,7 @@ namespace Unity.InferenceEngine.Layers {
             MStrideQID = Shader.PropertyToID("mStrideQ"), MStrideKID = Shader.PropertyToID("mStrideK"),
             MaskBatchStrideID = Shader.PropertyToID("maskBatchStride"), MaskRowStrideID = Shader.PropertyToID("maskRowStride"),
             KeyRowsID = Shader.PropertyToID("keyRows"), HeadsID = Shader.PropertyToID("heads"),
-            GroupSizeID = Shader.PropertyToID("groupSize");
+            GroupSizeID = Shader.PropertyToID("groupSize"), MergeHeadsID = Shader.PropertyToID("mergeHeads");
 
         internal static PartialTensor InferPartial(PartialTensor query, PartialTensor key, PartialTensor value, PartialTensor mask, float scale) {
             var shape = DynamicTensorShape.DynamicOfRank(4);
@@ -60,7 +60,13 @@ namespace Unity.InferenceEngine.Layers {
             return PartialTensor.Create(DataType.Float, shape);
         }
 
-        internal override void Execute(ExecutionContext ctx) {
+        internal override void Execute(ExecutionContext ctx) => Run(ctx, inputs, outputs[0], scale, false);
+
+        /// <summary>
+        /// The attention of the inputs, written to the tensor <paramref name="outputIndex"/>: (batch, heads, queries,
+        /// value size), or with <paramref name="mergeHeads"/> (batch, queries, heads * value size).
+        /// </summary>
+        internal static void Run(ExecutionContext ctx, int[] inputs, int outputIndex, float scale, bool mergeHeads) {
             var query = ctx.storage.GetTensor(inputs[0]) as Tensor<float>;
             var key = ctx.storage.GetTensor(inputs[1]);
             var value = ctx.storage.GetTensor(inputs[2]);
@@ -74,7 +80,8 @@ namespace Unity.InferenceEngine.Layers {
                 || key.dataType != value.dataType || key.dataType != DataType.Float && key.dataType != DataType.Short) {
                 throw new ArgumentException($"ScaledDotProductAttention: the inputs do not match: query {q}, key {k} ({key.dataType}), value {v} ({value.dataType}).");
             }
-            var output = ctx.storage.AllocateTensorAndStore(outputs[0], new TensorShape(batch, heads, queries, valueSize),
+            var outputShape = mergeHeads ? new TensorShape(batch, queries, heads * valueSize) : new TensorShape(batch, heads, queries, valueSize);
+            var output = ctx.storage.AllocateTensorAndStore(outputIndex, outputShape,
                 DataType.Float, ctx.backend.backendType) as Tensor<float>;
             if (output.shape.HasZeroDims()) {
                 return;
@@ -106,22 +113,32 @@ namespace Unity.InferenceEngine.Layers {
             if (ctx.backend is GPUComputeBackend gpu && size <= MaxSize && valueSize <= MaxSize
                 && batch * heads <= 65535 && (queries + FlashQueries - 1) / FlashQueries <= 65535) {
                 if (queries <= SplitMaxQueries && batch * heads * queries <= 65535) {
-                    Split(ctx, gpu, query, key, value, mask, maskStrides, output);
+                    Split(ctx, gpu, query, key, value, mask, maskStrides, output, scale, mergeHeads);
                     return;
                 }
                 // The flash kernel reads a mask with all keys, the same for all heads or one for each batch and head.
                 bool sameForAll = maskStrides[0] == 0 && maskStrides[1] == 0;
                 bool each = maskDims[0] == batch && maskDims[1] == heads;
                 if (mask == null || maskDims[3] == keys && (sameForAll || each)) {
-                    Flash(gpu, query, key, value, mask, sameForAll ? 0 : maskDims[2] * keys, maskStrides[2], output);
+                    Flash(gpu, query, key, value, mask, sameForAll ? 0 : maskDims[2] * keys, maskStrides[2], output, scale, mergeHeads);
                     return;
                 }
             }
-            Compute(ctx, query, key, value, mask, maskDims, output);
+            if (!mergeHeads) {
+                Compute(ctx, query, key, value, mask, maskDims, output, scale);
+                return;
+            }
+            var separate = ctx.storage.AllocateTensor(new TensorShape(batch, heads, queries, valueSize), DataType.Float, ctx.backend.backendType) as Tensor<float>;
+            Compute(ctx, query, key, value, mask, maskDims, separate, scale);
+            var merged = ctx.storage.AllocateTensor(new TensorShape(batch, queries, heads, valueSize), DataType.Float, ctx.backend.backendType) as Tensor<float>;
+            ctx.backend.Transpose(separate, merged, new[] { 0, 2, 1, 3 });
+            ctx.backend.Reshape(merged, output);
+            ctx.storage.Dispose(separate);
+            ctx.storage.Dispose(merged);
         }
 
-        private void Split(ExecutionContext ctx, GPUComputeBackend gpu, Tensor<float> query, Tensor key, Tensor value,
-            Tensor<float> mask, int[] maskStrides, Tensor<float> output) {
+        private static void Split(ExecutionContext ctx, GPUComputeBackend gpu, Tensor<float> query, Tensor key, Tensor value,
+            Tensor<float> mask, int[] maskStrides, Tensor<float> output, float scale, bool mergeHeads) {
             TensorShape q = query.shape;
             int rows = q[0] * q[1] * q[2], keys = key.shape[2], valueSize = value.shape[3];
             int splits = (keys + Threads - 1) / Threads;
@@ -153,6 +170,7 @@ namespace Unity.InferenceEngine.Layers {
             cb.SetTensorAsBuffer(fn, PartialID, Pin(partial));
             cb.Dispatch(fn, splits * Threads, rows, 1);
 
+            cb.SetComputeIntParam(fn.shader, MergeHeadsID, mergeHeads ? 1 : 0);
             fn = s_Combine;
             cb.SetTensorAsBuffer(fn, PartialInID, Pin(partial));
             cb.SetTensorAsBuffer(fn, OID, Pin(output));
@@ -160,8 +178,8 @@ namespace Unity.InferenceEngine.Layers {
             ctx.storage.Dispose(partial);
         }
 
-        private void Flash(GPUComputeBackend gpu, Tensor<float> query, Tensor key, Tensor value, Tensor<float> mask,
-            int maskBatchStride, int maskRowStride, Tensor<float> output) {
+        private static void Flash(GPUComputeBackend gpu, Tensor<float> query, Tensor key, Tensor value, Tensor<float> mask,
+            int maskBatchStride, int maskRowStride, Tensor<float> output, float scale, bool mergeHeads) {
             TensorShape q = query.shape;
             var shader = Resources.Load<ComputeShader>("ComputeShaders/Compute.Shaders.FlashAttention");
             s_Flash ??= new ComputeFunction(shader, "FlashAttention");
@@ -180,6 +198,7 @@ namespace Unity.InferenceEngine.Layers {
             cb.SetComputeIntParam(fn.shader, KeyRowsID, 1);
             cb.SetComputeIntParam(fn.shader, HeadsID, q[1]);
             cb.SetComputeIntParam(fn.shader, GroupSizeID, q[1] / key.shape[1]);
+            cb.SetComputeIntParam(fn.shader, MergeHeadsID, mergeHeads ? 1 : 0);
             cb.SetTensorAsBuffer(fn, QID, Pin(query));
             cb.SetTensorAsBuffer(fn, KID, Pin(key));
             cb.SetTensorAsBuffer(fn, VID, Pin(value));
@@ -192,23 +211,23 @@ namespace Unity.InferenceEngine.Layers {
         /// The attention with the operations of the backend: the query heads of each key head as one more axis,
         /// MatMul with the transposed key, scale, mask, Softmax and MatMul with the value.
         /// </summary>
-        private void Compute(ExecutionContext ctx, Tensor<float> query, Tensor key, Tensor value, Tensor<float> mask,
-            int[] maskDims, Tensor<float> output) {
+        private static void Compute(ExecutionContext ctx, Tensor<float> query, Tensor key, Tensor value, Tensor<float> mask,
+            int[] maskDims, Tensor<float> output, float scale) {
             if (key.dataType == DataType.Short) {
                 var floatKey = ctx.storage.AllocateTensor(key.shape, DataType.Float, ctx.backend.backendType) as Tensor<float>;
                 var floatValue = ctx.storage.AllocateTensor(value.shape, DataType.Float, ctx.backend.backendType) as Tensor<float>;
                 ctx.backend.Cast(key as Tensor<short>, floatKey);
                 ctx.backend.Cast(value as Tensor<short>, floatValue);
-                Compute(ctx, query, floatKey, floatValue, mask, maskDims, output);
+                Compute(ctx, query, floatKey, floatValue, mask, maskDims, output, scale);
                 ctx.storage.Dispose(floatKey);
                 ctx.storage.Dispose(floatValue);
                 return;
             }
-            Compute(ctx, query, key as Tensor<float>, value as Tensor<float>, mask, maskDims, output);
+            Compute(ctx, query, key as Tensor<float>, value as Tensor<float>, mask, maskDims, output, scale);
         }
 
-        private void Compute(ExecutionContext ctx, Tensor<float> query, Tensor<float> key, Tensor<float> value, Tensor<float> mask,
-            int[] maskDims, Tensor<float> output) {
+        private static void Compute(ExecutionContext ctx, Tensor<float> query, Tensor<float> key, Tensor<float> value, Tensor<float> mask,
+            int[] maskDims, Tensor<float> output, float scale) {
             TensorShape q = query.shape;
             int batch = q[0], heads = q[1], queries = q[2], size = q[3], keyHeads = key.shape[1], keys = key.shape[2];
             int valueSize = value.shape[3], group = heads / keyHeads;
@@ -254,6 +273,33 @@ namespace Unity.InferenceEngine.Layers {
             ctx.storage.Dispose(output5);
         }
     }
+
+    /// <summary>
+    /// <see cref="ScaledDotProductAttention"/> with the heads merged in the output: (batch, queries, heads * value
+    /// size), as transformers' <c>sdpa_attention_forward</c> returns it after <c>transpose(1, 2)</c> and the reshape
+    /// of the attention module. The kernels write this layout, so no transpose layer follows.
+    /// </summary>
+    [Operator(category = "Custom")]
+    [Inputs(names = new[] { "query", "key", "value", "mask" })]
+    [Outputs(names = new[] { "output" })]
+    partial class ScaledDotProductAttentionMergeHeads : Layer {
+
+        public float scale;
+
+        internal static PartialTensor InferPartial(PartialTensor query, PartialTensor key, PartialTensor value, PartialTensor mask, float scale) {
+            var shape = DynamicTensorShape.DynamicOfRank(3);
+            if (query.shape.hasRank) {
+                shape[0] = query.shape[0];
+                shape[1] = query.shape[2];
+                if (value.shape.hasRank) {
+                    shape[2] = query.shape[1] * value.shape[3];
+                }
+            }
+            return PartialTensor.Create(DataType.Float, shape);
+        }
+
+        internal override void Execute(ExecutionContext ctx) => ScaledDotProductAttention.Run(ctx, inputs, outputs[0], scale, true);
+    }
 }
 
 namespace Doji.AI {
@@ -273,10 +319,16 @@ namespace Doji.AI {
         /// <param name="mask">Added to the scores, for example 0 and -1e9. It broadcasts to (batch, heads, queries,
         /// keys). Null for none.</param>
         /// <param name="scale">The factor of the scores, for example 1 / sqrt(size).</param>
-        /// <returns>(batch, heads, queries, value size).</returns>
+        /// <param name="mergeHeads">true to return (batch, queries, heads * value size), as transformers'
+        /// attention output after <c>transpose(1, 2)</c> and the reshape before <c>o_proj</c>. The kernels write that
+        /// layout directly, which saves the two layers of the transpose and the reshape.</param>
+        /// <returns>(batch, heads, queries, value size), or with <paramref name="mergeHeads"/> (batch, queries, heads *
+        /// value size).</returns>
         public static FunctionalTensor ScaledDotProductAttention(FunctionalTensor query, FunctionalTensor key, FunctionalTensor value,
-            FunctionalTensor mask, float scale) {
-            return FunctionalLayer.ScaledDotProductAttention(query, key, value, mask, scale);
+            FunctionalTensor mask, float scale, bool mergeHeads = false) {
+            return mergeHeads
+                ? FunctionalLayer.ScaledDotProductAttentionMergeHeads(query, key, value, mask, scale)
+                : FunctionalLayer.ScaledDotProductAttention(query, key, value, mask, scale);
         }
     }
 }
