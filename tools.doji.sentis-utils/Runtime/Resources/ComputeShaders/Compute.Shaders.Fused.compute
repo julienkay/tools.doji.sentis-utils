@@ -1,0 +1,63 @@
+#pragma kernel AddRMSNorm
+#pragma kernel SiluAndMul
+
+// Fused layers of sentis-utils: AddRMSNormalization and SiluAndMul.
+
+StructuredBuffer<float> Xptr;
+StructuredBuffer<float> Rptr;
+StructuredBuffer<float> Sptr;
+StructuredBuffer<float> Uptr;
+RWStructuredBuffer<float> SumPtr;
+RWStructuredBuffer<float> Optr;
+uint Rows, D, GroupsX, Length;
+float Epsilon;
+
+#define NORM_THREADS 256
+groupshared float s_Partial[NORM_THREADS];
+
+// One thread group per row of D values: Sum = R + X, and O = S * Sum / sqrt(mean(Sum^2) + Epsilon), as the
+// RMSNormalization layer of Inference Engine computes it. Row = group.y * GroupsX + group.x.
+[numthreads(NORM_THREADS, 1, 1)]
+void AddRMSNorm(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+{
+    uint row = group.y * GroupsX + group.x;
+    if (row >= Rows)
+        return;
+    uint t = thread.x;
+    uint start = row * D;
+    float squares = 0;
+    for (uint d = t; d < D; d += NORM_THREADS)
+    {
+        float s = Rptr[start + d] + Xptr[start + d];
+        SumPtr[start + d] = s;
+        squares += s * s;
+    }
+    s_Partial[t] = squares;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint stride = NORM_THREADS / 2; stride > 0; stride >>= 1)
+    {
+        if (t < stride)
+            s_Partial[t] += s_Partial[t + stride];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    float root = sqrt(s_Partial[0] / D + Epsilon);
+    for (uint e = t; e < D; e += NORM_THREADS)
+    {
+        float s = Rptr[start + e] + Xptr[start + e];
+        Optr[start + e] = Sptr[e] * (s / root);
+    }
+}
+
+#define ELEMENT_THREADS 256
+
+// O = X * sigmoid(X) * U for each value: X is the gate, U the up projection. Index = (group.y * GroupsX + group.x)
+// * 256 + thread.
+[numthreads(ELEMENT_THREADS, 1, 1)]
+void SiluAndMul(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+{
+    uint i = (group.y * GroupsX + group.x) * ELEMENT_THREADS + thread.x;
+    if (i >= Length)
+        return;
+    float x = Xptr[i];
+    Optr[i] = x / (1.0f + exp(-x)) * Uptr[i];
+}

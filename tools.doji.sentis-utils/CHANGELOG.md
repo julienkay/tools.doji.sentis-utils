@@ -17,9 +17,13 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 - `Attention.ApplyRotaryPosEmb` applies the rotary position embedding to a query or a key in one layer, as `apply_rotary_pos_emb` of transformers. It also transposes the input from (batch, tokens, heads, head size) to (batch, heads, tokens, head size). It supports half and neighbor pairing and partial rotary embedding.
 
+- `Fused.AddRMSNorm` adds the output of a sublayer to the residual stream and applies an RMSNorm to the sum in one layer, as `fused_add_rms_norm` of vLLM. It returns the sum and the norm.
+
+- `Fused.SiluAndMul` returns `silu(gate) * up` in one layer, as the MLP of Llama computes it.
+
 ### Changed
 
-- Do not save a model that uses the layers of sentis-utils (`Attention.ApplyRotaryPosEmb`, `Attention.ScaledDotProductAttention`, `Attention.UpdateCache`, `LinearAttention.GatedDeltaRule`, `BlockQuant`) with `ModelWriter.Save`. Such a file loads only with the same version of sentis-utils. `.sentis` files saved with `ScaledDotProductAttention` before this version do not load.
+- Do not save a model that uses the layers of sentis-utils (`Attention.ApplyRotaryPosEmb`, `Fused`, `Attention.ScaledDotProductAttention`, `Attention.UpdateCache`, `LinearAttention.GatedDeltaRule`, `BlockQuant`) with `ModelWriter.Save`. Such a file loads only with the same version of sentis-utils. `.sentis` files saved with `ScaledDotProductAttention` before this version do not load.
 - `Attention.ScaledDotProductAttention` takes `mergeHeads`. With `true`, it returns (batch, queries, heads * value size), the layout of transformers' attention output after `transpose(1, 2)` and the reshape. The kernels write this layout, so the model needs no transpose and reshape layers after the attention.
 - `Attention.UpdateCache` also takes states of shape (batch, tokens, heads * size), as a key or value projection gives them. It writes each head to its row of the cache, so the model needs no reshape and transpose layers before it.
 - `BlockQuant.MatMul` on the GPU has new kernels for 2 to 16 rows of input. They read each weight block once for all rows. A run of a few tokens (a speculative draft, a short chat turn) now costs about as much as one token, not several times as much. The tiled kernels now start at 17 rows.

@@ -4,7 +4,7 @@
 
 ## The problem
 
-A decode step of a small language model on the GPU is limited by the CPU, not the GPU. Inference Engine schedules each layer on the CPU, and each layer costs about the same, however small its work is. In a decode step of Llama-3.2-1B, 702 layers run, and only 113 of them are matrix multiplications.
+A decode step of a small language model runs many small layers. Each layer costs CPU time to schedule and a GPU dispatch, however small its work is. In a decode step of Llama-3.2-1B, 702 layers run, and only 113 of them are matrix multiplications.
 
 With standard ops, the rotary embedding of one query or key takes about ten layers: the transpose to (batch, heads, tokens, head size), two slices, a negation and a concat for `rotate_half`, two multiplications and an addition, plus slices and a concat when only part of the head is rotated. A Llama block has two of them, so about 20 of its 42 layers are the rotary embedding.
 
