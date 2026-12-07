@@ -161,6 +161,8 @@ namespace Doji.AI {
         /// as <c>torch.cat</c> in <c>DynamicLayer</c>. With positions inside <paramref name="past"/>, they go at
         /// those positions, as <c>index_copy_</c> in <c>StaticLayer</c>, and the output is <paramref name="past"/>
         /// itself, written in place, when the worker owns it (<see cref="WorkerUtils.TryGiveInput"/>).
+        /// Do not save a model with this layer with <c>ModelWriter.Save</c>: the file loads only in a project with the
+        /// same version of sentis-utils.
         /// </summary>
         /// <param name="past">(batch, heads, length, size), the cache before the new tokens.</param>
         /// <param name="states">(batch, heads, tokens, size), of the data type of <paramref name="past"/>. Or

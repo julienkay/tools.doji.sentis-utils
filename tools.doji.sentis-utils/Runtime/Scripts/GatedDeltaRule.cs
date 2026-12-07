@@ -4,7 +4,7 @@ using UnityEngine;
 using static Unity.InferenceEngine.ComputeTensorData;
 
 // The layer is in the namespace of the Inference Engine layers: the source generator of Inference Engine then adds it
-// to the model loader, the model writer and the graph, so that a .sentis file can hold it.
+// to the graph (FunctionalLayer) and to the model loader and writer. Models with it are built in memory; do not save them.
 namespace Unity.InferenceEngine.Layers {
 
     /// <summary>
@@ -151,8 +151,8 @@ namespace Doji.AI {
 
         /// <summary>
         /// The gated delta rule of Gated DeltaNet, as transformers' <c>torch_recurrent_gated_delta_rule</c> computes
-        /// it without the normalization of <paramref name="query"/> and <paramref name="key"/>. A model with this
-        /// layer can be saved to a <c>.sentis</c> file.
+        /// it without the normalization of <paramref name="query"/> and <paramref name="key"/>. Do not save a model with this layer with <c>ModelWriter.Save</c>: the file loads only in a project with the
+        /// same version of sentis-utils.
         /// </summary>
         /// <param name="query">(batch, tokens, heads, key size).</param>
         /// <param name="key">(batch, tokens, heads, key size).</param>

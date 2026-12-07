@@ -191,13 +191,13 @@ namespace Doji.AI.Editor.Tests {
         }
 
         [Test]
-        public void Save_KeepsTheMergeHeadsLayer() {
+        public void Save_KeepsMergeHeads() {
             string path = Path.Combine(Path.GetTempPath(), "ScaledDotProductAttentionMergeHeadsTest.sentis");
             try {
                 var test = new Case(3, 20, 8, 8, MaskKind.Shared) { mergeHeads = true };
                 ModelWriter.Save(path, test.CreateModel());
                 Model loaded = ModelLoader.Load(path);
-                Assert.That(loaded.layers.ConvertAll(l => l.opName), Does.Contain("ScaledDotProductAttentionMergeHeads"));
+                Assert.That(loaded.layers.ConvertAll(l => l.opName), Does.Contain("ScaledDotProductAttention"));
                 Assert.That(test.Run(loaded, BackendType.GPUCompute), Is.EqualTo(test.ExpectedOutput()).Within(1e-4f));
             } finally {
                 File.Delete(path);

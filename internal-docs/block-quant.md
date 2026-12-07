@@ -45,7 +45,7 @@ The F16 format holds plain float16 values in the same layers. A float16 weight t
 - `BlockQuantMatMul(input, weight)`: `input @ Wᵀ`, input (..., k) float32, output (..., n) float32.
 - `BlockQuantGather(weight, indices)`: rows of W as float32, (indices..., k). A tied lm_head and embedding use one packed tensor: both layers read the same weight input.
 
-Both are in `Unity.InferenceEngine.Layers` with `[Operator]`, so a `.sentis` file can hold them (see [GatedDeltaRule](gated-delta-rule.md)).
+Both are in `Unity.InferenceEngine.Layers` with `[Operator]`, built like [GatedDeltaRule](gated-delta-rule.md). Do not save a model with them: see "Custom layers" in the [README](README.md).
 
 ## GPU kernels
 

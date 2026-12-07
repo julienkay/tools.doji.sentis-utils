@@ -1,6 +1,6 @@
 # GatedDeltaRule
 
-`LinearAttention.GatedDeltaRule` is a layer for the linear attention of Gated DeltaNet, which Qwen3.5 and Qwen3-Next use. A `.sentis` file can hold it.
+`LinearAttention.GatedDeltaRule` is a layer for the linear attention of Gated DeltaNet, which Qwen3.5 and Qwen3-Next use.
 
 ## The problem
 
@@ -31,9 +31,8 @@ The inputs and outputs follow transformers' `torch_recurrent_gated_delta_rule`, 
 
 ## How
 
-- The class is `Unity.InferenceEngine.Layers.GatedDeltaRule`, with the `[Operator]`, `[Inputs]` and `[Outputs]` attributes of the Inference Engine layers. sentis-utils compiles into the Inference Engine assembly, so the source generator of Inference Engine treats it like its own layers. The generator writes the code that saves and loads the layer, the graph node, and `FunctionalLayer.GatedDeltaRule`. A model with this layer can be saved again, which is not true for the other custom layers of sentis-utils.
+- The class is `Unity.InferenceEngine.Layers.GatedDeltaRule`, with the `[Operator]`, `[Inputs]` and `[Outputs]` attributes of the Inference Engine layers. sentis-utils compiles into the Inference Engine assembly, so the source generator of Inference Engine treats it like its own layers. The generator writes the graph node, `FunctionalLayer.GatedDeltaRule`, and the code that saves and loads the layer. Do not save a model with this layer: see "Custom layers" in the [README](README.md).
 - `LinearAttention.GatedDeltaRule` is the public functional API.
-- A `.sentis` file with this layer loads only where sentis-utils is installed.
 - An ONNX model holds the layer as a node `GatedDeltaRule` in the domain `ai.doji`, with the attribute `scale`. tools.doji.onnx-model-loader maps such a node to the layer of the same name.
 
 ## Limits

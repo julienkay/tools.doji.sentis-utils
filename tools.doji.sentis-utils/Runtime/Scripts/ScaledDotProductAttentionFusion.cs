@@ -54,7 +54,7 @@ namespace Doji.AI {
                     key = keySource;
                     value = valueSource;
                 }
-                replaced[values] = new Layers.ScaledDotProductAttention(scale) {
+                replaced[values] = new Layers.ScaledDotProductAttention(scale, false) {
                     outputs = new[] { values.outputs[0] },
                     inputs = new[] { keys.inputs[0], key, value, mask },
                 };

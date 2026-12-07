@@ -1,6 +1,6 @@
 # Rotary
 
-`Attention.ApplyRotaryPosEmb` applies the rotary position embedding (RoPE) to a query or a key in one layer. A `.sentis` file can hold it.
+`Attention.ApplyRotaryPosEmb` applies the rotary position embedding (RoPE) to a query or a key in one layer.
 
 ## The problem
 
@@ -35,7 +35,7 @@ cos and sin are inputs, computed once per run and shared by all layers, so every
 
 ## How
 
-- The class is `Unity.InferenceEngine.Layers.Rotary`, built like [GatedDeltaRule](gated-delta-rule.md): the Inference Engine source generator adds the save and load code and `FunctionalLayer.Rotary`.
+- The class is `Unity.InferenceEngine.Layers.Rotary`, built like [GatedDeltaRule](gated-delta-rule.md): the Inference Engine source generator adds `FunctionalLayer.Rotary`. Do not save a model with this layer: see "Custom layers" in the [README](README.md).
 - cos and sin are (..., tokens, rotary size). The layer reads them as tokens rows, shared by all batches, or batch * tokens rows, one set per batch.
 
 ## Limits

@@ -4,7 +4,7 @@ using UnityEngine;
 using static Unity.InferenceEngine.ComputeTensorData;
 
 // The layer is in the namespace of the Inference Engine layers: the source generator of Inference Engine then adds it
-// to the model loader, the model writer and the graph, so that a .sentis file can hold it.
+// to the graph (FunctionalLayer) and to the model loader and writer. Models with it are built in memory; do not save them.
 namespace Unity.InferenceEngine.Layers {
 
     /// <summary>
@@ -132,7 +132,8 @@ namespace Doji.AI {
         /// Transposes a query or a key from (batch, tokens, heads, head size) to (batch, heads, tokens, head size) and
         /// applies the rotary position embedding, as transformers' <c>q.transpose(1, 2)</c> and then
         /// <c>apply_rotary_pos_emb</c>, in one layer. The <c>rotary</c> kernel of the Hugging Face kernels hub does the
-        /// same fusion. A model with this layer can be saved to a <c>.sentis</c> file.
+        /// same fusion. Do not save a model with this layer with <c>ModelWriter.Save</c>: the file loads only in a project with the
+        /// same version of sentis-utils.
         /// </summary>
         /// <param name="x">(batch, tokens, heads, head size), float.</param>
         /// <param name="cos">(..., tokens, rotary size), the cosine of each position and value, as transformers'

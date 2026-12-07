@@ -40,9 +40,9 @@ On the GPU backend, with size and value size at most 128:
 - **More queries:** the `FlashAttention` kernel, with `keyRows` (the key is not transposed) and `groupSize` (the key head of each query head). It reads a mask with all keys that is the same for all batches and heads, or one for each batch and head.
 - **Other masks, other backends, larger sizes:** the backend's Transpose, MatMul, ScalarMad, Add and Softmax.
 
-The source generator of Inference Engine adds the layer to the model loader and writer, so a `.sentis` file can hold it. Such a file loads only where sentis-utils is installed.
+The source generator of Inference Engine adds `FunctionalLayer.ScaledDotProductAttention`. Do not save a model with this layer: see "Custom layers" in the [README](README.md).
 
-**Merged heads.** With `mergeHeads: true`, the output is (batch, queries, heads × value size): what transformers' `sdpa_attention_forward` returns after `transpose(1, 2)`, and the attention module reshapes before `o_proj`. The kernels write each value to that place, so the transpose and reshape layers go away. A decode step is limited by the CPU cost of each layer, so two fewer layers per block count. This is a separate layer, `ScaledDotProductAttentionMergeHeads`, not a new field of `ScaledDotProductAttention`: the generated loader reads each field of a layer by position, so a new field would break `.sentis` files saved before it. [HalfPrecision](half-precision.md) treats both layers the same.
+**Merged heads.** With `mergeHeads: true`, the output is (batch, queries, heads × value size): what transformers' `sdpa_attention_forward` returns after `transpose(1, 2)`, and the attention module reshapes before `o_proj`. The kernels write each value to that place, so the transpose and reshape layers go away. A decode step is limited by the CPU cost of each layer, so two fewer layers per block count. `mergeHeads` is a field of the layer. The generated loader reads the fields by position, so `.sentis` files saved before the field was added do not load; such files are not supported anyway.
 
 ## UpdateCache
 
@@ -69,5 +69,5 @@ So a decode step neither transposes nor repeats the cache in each layer.
 
 ## Limits
 
-- A model changed by slicing or flash attention can't be saved with `ModelWriter`. A model with `ScaledDotProductAttention` can.
+- A model changed by slicing or flash attention can't be saved with `ModelWriter`. Do not save a model with `ScaledDotProductAttention` either: see "Custom layers" in the [README](README.md).
 - A model whose attention is written differently (for example a fused operator, or a different layer order) is not matched and stays as it is.

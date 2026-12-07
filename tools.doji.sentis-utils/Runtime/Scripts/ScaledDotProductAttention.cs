@@ -4,7 +4,7 @@ using UnityEngine;
 using static Unity.InferenceEngine.ComputeTensorData;
 
 // The layer is in the namespace of the Inference Engine layers: the source generator of Inference Engine then adds it
-// to the model loader, the model writer and the graph, so that a .sentis file can hold it.
+// to the graph (FunctionalLayer) and to the model loader and writer. Models with it are built in memory; do not save them.
 namespace Unity.InferenceEngine.Layers {
 
     /// <summary>
@@ -29,6 +29,12 @@ namespace Unity.InferenceEngine.Layers {
 
         public float scale;
 
+        /// <summary>
+        /// true to write (batch, queries, heads * value size), as transformers' attention output after
+        /// <c>transpose(1, 2)</c> and the reshape before <c>o_proj</c>.
+        /// </summary>
+        public bool mergeHeads;
+
         /// <summary>The most queries of the kernel for a few queries; more queries use the flash kernel.</summary>
         internal const int SplitMaxQueries = 8;
         private const int MaxSize = 128, Threads = 256, FlashQueries = 64;
@@ -47,7 +53,19 @@ namespace Unity.InferenceEngine.Layers {
             KeyRowsID = Shader.PropertyToID("keyRows"), HeadsID = Shader.PropertyToID("heads"),
             GroupSizeID = Shader.PropertyToID("groupSize"), MergeHeadsID = Shader.PropertyToID("mergeHeads");
 
-        internal static PartialTensor InferPartial(PartialTensor query, PartialTensor key, PartialTensor value, PartialTensor mask, float scale) {
+        internal static PartialTensor InferPartial(PartialTensor query, PartialTensor key, PartialTensor value, PartialTensor mask, float scale,
+            bool mergeHeads) {
+            if (mergeHeads) {
+                var merged = DynamicTensorShape.DynamicOfRank(3);
+                if (query.shape.hasRank) {
+                    merged[0] = query.shape[0];
+                    merged[1] = query.shape[2];
+                    if (value.shape.hasRank) {
+                        merged[2] = query.shape[1] * value.shape[3];
+                    }
+                }
+                return PartialTensor.Create(DataType.Float, merged);
+            }
             var shape = DynamicTensorShape.DynamicOfRank(4);
             if (query.shape.hasRank) {
                 for (int i = 0; i < 3; i++) {
@@ -60,7 +78,7 @@ namespace Unity.InferenceEngine.Layers {
             return PartialTensor.Create(DataType.Float, shape);
         }
 
-        internal override void Execute(ExecutionContext ctx) => Run(ctx, inputs, outputs[0], scale, false);
+        internal override void Execute(ExecutionContext ctx) => Run(ctx, inputs, outputs[0], scale, mergeHeads);
 
         /// <summary>
         /// The attention of the inputs, written to the tensor <paramref name="outputIndex"/>: (batch, heads, queries,
@@ -273,33 +291,6 @@ namespace Unity.InferenceEngine.Layers {
             ctx.storage.Dispose(output5);
         }
     }
-
-    /// <summary>
-    /// <see cref="ScaledDotProductAttention"/> with the heads merged in the output: (batch, queries, heads * value
-    /// size), as transformers' <c>sdpa_attention_forward</c> returns it after <c>transpose(1, 2)</c> and the reshape
-    /// of the attention module. The kernels write this layout, so no transpose layer follows.
-    /// </summary>
-    [Operator(category = "Custom")]
-    [Inputs(names = new[] { "query", "key", "value", "mask" })]
-    [Outputs(names = new[] { "output" })]
-    partial class ScaledDotProductAttentionMergeHeads : Layer {
-
-        public float scale;
-
-        internal static PartialTensor InferPartial(PartialTensor query, PartialTensor key, PartialTensor value, PartialTensor mask, float scale) {
-            var shape = DynamicTensorShape.DynamicOfRank(3);
-            if (query.shape.hasRank) {
-                shape[0] = query.shape[0];
-                shape[1] = query.shape[2];
-                if (value.shape.hasRank) {
-                    shape[2] = query.shape[1] * value.shape[3];
-                }
-            }
-            return PartialTensor.Create(DataType.Float, shape);
-        }
-
-        internal override void Execute(ExecutionContext ctx) => ScaledDotProductAttention.Run(ctx, inputs, outputs[0], scale, true);
-    }
 }
 
 namespace Doji.AI {
@@ -309,8 +300,9 @@ namespace Doji.AI {
         /// <summary>
         /// softmax(<paramref name="scale"/> * query keyᵀ + mask) value, as torch's
         /// <c>scaled_dot_product_attention</c> with <c>enable_gqa=True</c>, in one layer. The key and the value are
-        /// not transposed, so a KV cache goes in as it is, and on the GPU the scores are never in memory. A model with
-        /// this layer can be saved to a <c>.sentis</c> file.
+        /// not transposed, so a KV cache goes in as it is, and on the GPU the scores are never in memory.
+        /// Do not save a model with this layer with <c>ModelWriter.Save</c>: the file loads only in a project with the
+        /// same version of sentis-utils.
         /// </summary>
         /// <param name="query">(batch, heads, queries, size).</param>
         /// <param name="key">(batch, key heads, keys, size). heads is a multiple of key heads: query head h reads
@@ -326,9 +318,7 @@ namespace Doji.AI {
         /// value size).</returns>
         public static FunctionalTensor ScaledDotProductAttention(FunctionalTensor query, FunctionalTensor key, FunctionalTensor value,
             FunctionalTensor mask, float scale, bool mergeHeads = false) {
-            return mergeHeads
-                ? FunctionalLayer.ScaledDotProductAttentionMergeHeads(query, key, value, mask, scale)
-                : FunctionalLayer.ScaledDotProductAttention(query, key, value, mask, scale);
+            return FunctionalLayer.ScaledDotProductAttention(query, key, value, mask, scale, mergeHeads);
         }
     }
 }

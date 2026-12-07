@@ -116,9 +116,6 @@ namespace Doji.AI {
         /// <see cref="ScaledDotProductAttention"/> together with a float16 value or key, or by Shape, and is a model
         /// output only if <paramref name="outputs"/> names it.
         /// </summary>
-        /// <summary>The attention layers that read a float16 key and value: with the heads apart or merged.</summary>
-        private static bool IsAttention(Layer layer) => layer is ScaledDotProductAttention or ScaledDotProductAttentionMergeHeads;
-
         private static HashSet<int> NativeHalfTensors(Model model, ICollection<string> inputs, ICollection<string> outputs) {
             var readers = new Dictionary<int, List<(Layer layer, int slot)>>();
             foreach (var layer in model.layers) {
@@ -157,7 +154,7 @@ namespace Doji.AI {
                     foreach (var (layer, slot) in list) {
                         if (layer is CacheUpdate && slot == 0) {
                             open.Push(layer.outputs[0]);
-                        } else if (!(IsAttention(layer) && (slot == 1 || slot == 2)) && layer is not Layers.Shape) {
+                        } else if (!(layer is ScaledDotProductAttention && (slot == 1 || slot == 2)) && layer is not Layers.Shape) {
                             return null;
                         }
                     }
@@ -180,7 +177,7 @@ namespace Doji.AI {
                     half.UnionWith(chain);
                 }
                 foreach (var layer in model.layers) {
-                    if (!IsAttention(layer) || half.Contains(layer.inputs[1]) == half.Contains(layer.inputs[2])) {
+                    if (layer is not ScaledDotProductAttention || half.Contains(layer.inputs[1]) == half.Contains(layer.inputs[2])) {
                         continue;
                     }
                     foreach (var root in new List<int>(chains.Keys)) {
