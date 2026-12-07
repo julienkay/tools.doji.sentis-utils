@@ -1,0 +1,44 @@
+#pragma kernel Rotary
+
+// The Rotary layer: the transpose of x from (batch, tokens, heads, D) to (batch, heads, tokens, D) and the rotary
+// position embedding of the first R values of each head. One thread per output value: x is the value in the head,
+// y the token, z batch * H + head. cos and sin are (tokens, R) for each batch, CosBatchStride apart (0 when all
+// batches share them). Interleaved pairs value 2j with 2j + 1; otherwise value d pairs with d + R / 2.
+
+StructuredBuffer<float> Xptr;
+StructuredBuffer<float> Cosptr;
+StructuredBuffer<float> Sinptr;
+RWStructuredBuffer<float> Optr;
+uint T, H, D, R, CosBatchStride, Interleaved;
+
+[numthreads(64, 1, 1)]
+void Rotary(uint3 id : SV_DispatchThreadID)
+{
+    uint d = id.x;
+    if (d >= D)
+        return;
+    uint t = id.y;
+    uint bh = id.z;
+    uint b = bh / H;
+    uint h = bh % H;
+    uint src = ((b * T + t) * H + h) * D;
+    uint dst = (bh * T + t) * D + d;
+    float value = Xptr[src + d];
+    if (d >= R)
+    {
+        Optr[dst] = value;
+        return;
+    }
+    float turned;
+    if (Interleaved)
+    {
+        turned = (d & 1) ? Xptr[src + d - 1] : -Xptr[src + d + 1];
+    }
+    else
+    {
+        uint halfR = R / 2;
+        turned = d < halfR ? -Xptr[src + d + halfR] : Xptr[src + d - halfR];
+    }
+    uint c = b * CosBatchStride + t * R + d;
+    Optr[dst] = value * Cosptr[c] + turned * Sinptr[c];
+}

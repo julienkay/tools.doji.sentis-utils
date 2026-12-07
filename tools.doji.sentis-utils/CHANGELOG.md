@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 - `BlockQuant.ExpertMatMul` applies selected expert matrices per token on CPU and GPUCompute. It reads the weights from packed blocks.
 
+- `Attention.ApplyRotaryPosEmb` applies the rotary position embedding to a query or a key in one layer, as `apply_rotary_pos_emb` of transformers. It also transposes the input from (batch, tokens, heads, head size) to (batch, heads, tokens, head size). It supports half and neighbor pairing and partial rotary embedding. A model with this layer can be saved to a `.sentis` file.
+
 ### Changed
 
 - `BlockQuant.MatMul` on the GPU has new kernels for 2 to 16 rows of input. They read each weight block once for all rows. A run of a few tokens (a speculative draft, a short chat turn) now costs about as much as one token, not several times as much. The tiled kernels now start at 17 rows.
