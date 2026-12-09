@@ -1,0 +1,192 @@
+#pragma kernel WinogradWeights
+#pragma kernel WinogradInput
+#pragma kernel WinogradOutput
+#pragma multi_compile_local _ USEBIAS
+
+// WinogradConv of sentis-utils: a 3 x 3 Conv with stride 1 and dilation 1 as Winograd F(4 x 4, 3 x 3) (Lavin and
+// Gray, "Fast Algorithms for Convolutional Neural Networks"). The output is cut into tiles of 4 x 4; each tile reads
+// 6 x 6 input values. With U = G g G^T (weights) and V = B^T d B (input tiles), the 36 coefficients xi of the output
+// tile are M[xi] = sum over input channels of U[xi] V[xi]: 36 matrix products (output channels x input channels) x
+// (input channels x tiles), with 4 times fewer multiplications than the direct Conv. The output is A^T M A.
+// The transforms are the ones of the Winograd experiments of unity-ml-performance-lab (F(4,3), float32).
+//
+// Layouts: U[xi][co][ci], V[xi][ci][t], M[xi][co][t], with t the tile in the chunk (TileCount tiles from FirstTile).
+
+StructuredBuffer<float> Xptr;
+StructuredBuffer<float> Wptr;
+StructuredBuffer<float> Bptr;
+StructuredBuffer<float> Mptr;
+RWStructuredBuffer<float> Uptr;
+RWStructuredBuffer<float> Vptr;
+RWStructuredBuffer<float> Optr;
+
+uint InChannels, OutChannels;
+uint InHeight, InWidth, OutHeight, OutWidth;
+int PadY, PadX;
+uint TilesX, TilesPerImage, TileCount, FirstTile, TotalTiles;
+float MinValue;
+
+#define THREADS 64
+
+// U = G g G^T, G = [1/4 0 0; -1/6 -1/6 -1/6; -1/6 1/6 -1/6; 1/24 1/12 1/6; 1/24 -1/12 1/6; 0 0 1].
+void TransformKernel3(float g0, float g1, float g2, out float u[6])
+{
+    u[0] = g0 * 0.25;
+    u[1] = -(g0 + g1 + g2) / 6.0;
+    u[2] = -(g0 - g1 + g2) / 6.0;
+    u[3] = g0 / 24.0 + g1 / 12.0 + g2 / 6.0;
+    u[4] = g0 / 24.0 - g1 / 12.0 + g2 / 6.0;
+    u[5] = g2;
+}
+
+// One thread per (output channel, input channel).
+[numthreads(THREADS, 1, 1)]
+void WinogradWeights(uint3 id : SV_DispatchThreadID)
+{
+    uint pair = id.x + id.y * 65535 * THREADS;
+    if (pair >= OutChannels * InChannels)
+        return;
+    uint co = pair / InChannels;
+    uint ci = pair - co * InChannels;
+    float g[9];
+    [unroll] for (uint i = 0; i < 9; i++)
+        g[i] = Wptr[pair * 9 + i];
+    // Columns first: t[r][c] = (G g)[r][c].
+    float t[18];
+    [unroll] for (uint c = 0; c < 3; c++)
+    {
+        float u[6];
+        TransformKernel3(g[c], g[3 + c], g[6 + c], u);
+        [unroll] for (uint r = 0; r < 6; r++)
+            t[r * 3 + c] = u[r];
+    }
+    uint plane = OutChannels * InChannels;
+    [unroll] for (uint r = 0; r < 6; r++)
+    {
+        float u[6];
+        TransformKernel3(t[r * 3], t[r * 3 + 1], t[r * 3 + 2], u);
+        [unroll] for (uint q = 0; q < 6; q++)
+            Uptr[(r * 6 + q) * plane + pair] = u[q];
+    }
+}
+
+// One thread per (tile, input channel): V = B^T d B.
+[numthreads(THREADS, 1, 1)]
+void WinogradInput(uint3 id : SV_DispatchThreadID)
+{
+    uint local = id.x;
+    uint ci = id.y;
+    if (local >= TileCount)
+        return;
+    uint tile = FirstTile + local;
+    uint plane = InChannels * TileCount;
+    uint vIndex = ci * TileCount + local;
+    if (tile >= TotalTiles)
+    {
+        [unroll] for (uint i = 0; i < 36; i++)
+            Vptr[i * plane + vIndex] = 0;
+        return;
+    }
+    uint n = tile / TilesPerImage;
+    uint inImage = tile - n * TilesPerImage;
+    uint ty = inImage / TilesX;
+    int y0 = (int)(ty * 4) - PadY;
+    int x0 = (int)((inImage - ty * TilesX) * 4) - PadX;
+    uint channel = (n * InChannels + ci) * InHeight * InWidth;
+
+    float d[36];
+    [unroll] for (int r = 0; r < 6; r++)
+    {
+        int y = y0 + r;
+        bool rowValid = y >= 0 && y < (int)InHeight;
+        [unroll] for (int q = 0; q < 6; q++)
+        {
+            int x = x0 + q;
+            bool valid = rowValid && x >= 0 && x < (int)InWidth;
+            float v = Xptr[valid ? channel + (uint)y * InWidth + (uint)x : 0];
+            d[r * 6 + q] = valid ? v : 0;
+        }
+    }
+    // B^T d: over the rows of each column.
+    float t[36];
+    [unroll] for (uint c = 0; c < 6; c++)
+    {
+        float a = d[24 + c] - 4 * d[12 + c], b = d[18 + c] - 4 * d[6 + c];
+        t[c] = 4 * d[c] - 5 * d[12 + c] + d[24 + c];
+        t[6 + c] = a + b;
+        t[12 + c] = a - b;
+        a = d[24 + c] - d[12 + c];
+        b = 2 * (d[18 + c] - d[6 + c]);
+        t[18 + c] = a + b;
+        t[24 + c] = a - b;
+        t[30 + c] = 4 * d[6 + c] - 5 * d[18 + c] + d[30 + c];
+    }
+    // (B^T d) B: over the columns of each row.
+    [unroll] for (uint row = 0; row < 6; row++)
+    {
+        float v0 = t[row * 6], v1 = t[row * 6 + 1], v2 = t[row * 6 + 2], v3 = t[row * 6 + 3], v4 = t[row * 6 + 4], v5 = t[row * 6 + 5];
+        float a = v4 - 4 * v2, b = v3 - 4 * v1;
+        Vptr[(row * 6 + 0) * plane + vIndex] = 4 * v0 - 5 * v2 + v4;
+        Vptr[(row * 6 + 1) * plane + vIndex] = a + b;
+        Vptr[(row * 6 + 2) * plane + vIndex] = a - b;
+        a = v4 - v2;
+        b = 2 * (v3 - v1);
+        Vptr[(row * 6 + 3) * plane + vIndex] = a + b;
+        Vptr[(row * 6 + 4) * plane + vIndex] = a - b;
+        Vptr[(row * 6 + 5) * plane + vIndex] = 4 * v1 - 5 * v3 + v5;
+    }
+}
+
+// One thread per (tile, output channel): O = A^T M A + bias,
+// A^T = [1 1 1 1 1 0; 0 1 -1 2 -2 0; 0 1 1 4 4 0; 0 1 -1 8 -8 1].
+[numthreads(THREADS, 1, 1)]
+void WinogradOutput(uint3 id : SV_DispatchThreadID)
+{
+    uint local = id.x;
+    uint co = id.y;
+    uint tile = FirstTile + local;
+    if (local >= TileCount || tile >= TotalTiles)
+        return;
+    uint plane = OutChannels * TileCount;
+    uint mIndex = co * TileCount + local;
+    float m[36];
+    [unroll] for (uint i = 0; i < 36; i++)
+        m[i] = Mptr[i * plane + mIndex];
+    float t[24];
+    [unroll] for (uint c = 0; c < 6; c++)
+    {
+        float sum12 = m[6 + c] + m[12 + c], difference12 = m[6 + c] - m[12 + c];
+        float sum34 = m[18 + c] + m[24 + c], difference34 = m[18 + c] - m[24 + c];
+        t[c] = m[c] + sum12 + sum34;
+        t[6 + c] = difference12 + 2 * difference34;
+        t[12 + c] = sum12 + 4 * sum34;
+        t[18 + c] = difference12 + 8 * difference34 + m[30 + c];
+    }
+    float bias = 0;
+#if defined(USEBIAS)
+    bias = Bptr[co];
+#endif
+    uint n = tile / TilesPerImage;
+    uint inImage = tile - n * TilesPerImage;
+    uint ty = inImage / TilesX;
+    uint y0 = ty * 4;
+    uint x0 = (inImage - ty * TilesX) * 4;
+    uint channel = (n * OutChannels + co) * OutHeight * OutWidth;
+    [unroll] for (uint r = 0; r < 4; r++)
+    {
+        float sum12 = t[r * 6 + 1] + t[r * 6 + 2], difference12 = t[r * 6 + 1] - t[r * 6 + 2];
+        float sum34 = t[r * 6 + 3] + t[r * 6 + 4], difference34 = t[r * 6 + 3] - t[r * 6 + 4];
+        float4 o = float4(t[r * 6] + sum12 + sum34, difference12 + 2 * difference34, sum12 + 4 * sum34,
+            difference12 + 8 * difference34 + t[r * 6 + 5]) + bias;
+        o = max(o, MinValue);
+        uint y = y0 + r;
+        if (y >= OutHeight)
+            break;
+        uint rowIndex = channel + y * OutWidth + x0;
+        [unroll] for (uint q = 0; q < 4; q++)
+        {
+            if (x0 + q < OutWidth)
+                Optr[rowIndex + q] = o[q];
+        }
+    }
+}

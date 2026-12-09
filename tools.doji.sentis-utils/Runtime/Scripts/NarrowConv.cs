@@ -54,7 +54,7 @@ namespace Doji.AI {
             return count;
         }
 
-        /// <summary>Whether the weights are a constant of rank 3 or 4 with at most 4 output channels, and one group.</summary>
+        /// <summary>Whether the weights are a constant of rank 3 or 4 that <see cref="Narrow"/> accepts, and one group.</summary>
         private static bool Fits(Model model, int[] inputs, int group, int[] kernelShape) {
             if (group != 1 || inputs.Length < 2) {
                 return false;
@@ -73,7 +73,7 @@ namespace Doji.AI {
         }
 
         /// <summary>The shape of the constant at <paramref name="index"/>, or behind a few Cast layers; null if it is not a constant.</summary>
-        private static TensorShape? ConstantShape(Model model, int index, int depth) {
+        internal static TensorShape? ConstantShape(Model model, int index, int depth) {
             foreach (var constant in model.constants) {
                 if (constant.index == index) {
                     return constant.shape;

@@ -21,7 +21,7 @@ namespace Doji.AI {
     /// </summary>
     /// <remarks>
     /// The order: attention, <see cref="Attention.UseUpdateCache"/>, <see cref="HalfPrecision.Apply"/>,
-    /// <see cref="FunctionalResize.UseFastResize"/>, <see cref="Doji.AI.NarrowConv.Apply"/>, <see cref="Doji.AI.LargeConv.Apply"/>, <see cref="Doji.AI.ZeroCopyReshape.Apply"/>. UpdateCache looks
+    /// <see cref="FunctionalResize.UseFastResize"/>, <see cref="Doji.AI.WinogradConv.Apply"/>, <see cref="Doji.AI.NarrowConv.Apply"/>, <see cref="Doji.AI.LargeConv.Apply"/>, <see cref="Doji.AI.ZeroCopyReshape.Apply"/>. UpdateCache looks
     /// for a Concat that reads a cache input, and HalfPrecision puts a cast between the two, so UpdateCache goes first.
     /// Do not save the model afterwards with <c>ModelWriter.Save</c>.
     /// </remarks>
@@ -47,6 +47,9 @@ namespace Doji.AI {
 
         /// <summary>Replace the Resize layers with the faster GPU kernel of <see cref="FunctionalResize"/>.</summary>
         public bool FastResize { get; set; }
+
+        /// <summary>Run the 3 x 3 Conv layers with stride 1 and at least 32 input and output channels as Winograd F(4 x 4, 3 x 3) (<see cref="Doji.AI.WinogradConv"/>).</summary>
+        public bool WinogradConv { get; set; }
 
         /// <summary>Run the Conv layers with 1 to 32 output channels with GPU kernels made for them (<see cref="Doji.AI.NarrowConv"/>).</summary>
         public bool NarrowConv { get; set; }
@@ -77,6 +80,9 @@ namespace Doji.AI {
             if (FastResize) {
                 result.Resizes = FunctionalResize.UseFastResize(model);
             }
+            if (WinogradConv) {
+                result.WinogradConvs = Doji.AI.WinogradConv.Apply(model);
+            }
             if (NarrowConv) {
                 result.NarrowConvs = Doji.AI.NarrowConv.Apply(model);
             }
@@ -106,8 +112,10 @@ namespace Doji.AI {
         public int Convs;
         /// <summary>Conv layers with 1 to 32 output channels replaced.</summary>
         public int NarrowConvs;
+        /// <summary>3 x 3 Conv layers replaced with Winograd.</summary>
+        public int WinogradConvs;
 
         public override string ToString() =>
-            $"attentions {Attentions}, cache updates {CacheUpdates}, half precision {HalfPrecision}, resizes {Resizes}, narrow convs {NarrowConvs}, convs {Convs}, zero-copy views {ZeroCopyViews}";
+            $"attentions {Attentions}, cache updates {CacheUpdates}, half precision {HalfPrecision}, resizes {Resizes}, winograd convs {WinogradConvs}, narrow convs {NarrowConvs}, convs {Convs}, zero-copy views {ZeroCopyViews}";
     }
 }

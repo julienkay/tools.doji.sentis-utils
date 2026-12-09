@@ -1,6 +1,7 @@
 // Copied from com.unity.ai.inference 2.6.1, Runtime/Core/Resources/Sentis/ComputeShaders/Compute.Shaders.Conv.gen.compute.
 // Changed for sentis-utils (LargeConv): _GroupOffsetX is added to the thread group index of the spatial axis,
-// so one convolution can run as several dispatches of at most 65535 thread groups.
+// so one convolution can run as several dispatches of at most 65535 thread groups. Conv2D_1x1 also reads the weights
+// of batch z at z * _WeightBatchStride (0 for a Conv), so WinogradConv runs its 36 matrix products as one batch.
 
 
 #pragma kernel Conv2D_KxK
@@ -11,6 +12,7 @@
 #pragma multi_compile_local _ USEBIAS
 
 uint _GroupOffsetX;
+uint _WeightBatchStride;
 StructuredBuffer<float> Xptr;
 StructuredBuffer<float> Wptr;
 StructuredBuffer<float> Bptr;
@@ -493,56 +495,56 @@ void Conv2D_1x1(uint3 groupThreadID : SV_GroupThreadID, uint3 groupID : SV_Group
             {
                 float wVal = 0.0f;
                 if (oy < kernelLength)
-                    wVal = Wptr[oy];
+                    wVal = Wptr[oy + groupID.z * _WeightBatchStride];
                 wLoad_y0 = wVal;
                 oy += kyyStride;
             }
             {
                 float wVal = 0.0f;
                 if (oy < kernelLength)
-                    wVal = Wptr[oy];
+                    wVal = Wptr[oy + groupID.z * _WeightBatchStride];
                 wLoad_y1 = wVal;
                 oy += kyyStride;
             }
             {
                 float wVal = 0.0f;
                 if (oy < kernelLength)
-                    wVal = Wptr[oy];
+                    wVal = Wptr[oy + groupID.z * _WeightBatchStride];
                 wLoad_y2 = wVal;
                 oy += kyyStride;
             }
             {
                 float wVal = 0.0f;
                 if (oy < kernelLength)
-                    wVal = Wptr[oy];
+                    wVal = Wptr[oy + groupID.z * _WeightBatchStride];
                 wLoad_y3 = wVal;
                 oy += kyyStride;
             }
             {
                 float wVal = 0.0f;
                 if (oy < kernelLength)
-                    wVal = Wptr[oy];
+                    wVal = Wptr[oy + groupID.z * _WeightBatchStride];
                 wLoad_y4 = wVal;
                 oy += kyyStride;
             }
             {
                 float wVal = 0.0f;
                 if (oy < kernelLength)
-                    wVal = Wptr[oy];
+                    wVal = Wptr[oy + groupID.z * _WeightBatchStride];
                 wLoad_y5 = wVal;
                 oy += kyyStride;
             }
             {
                 float wVal = 0.0f;
                 if (oy < kernelLength)
-                    wVal = Wptr[oy];
+                    wVal = Wptr[oy + groupID.z * _WeightBatchStride];
                 wLoad_y6 = wVal;
                 oy += kyyStride;
             }
             {
                 float wVal = 0.0f;
                 if (oy < kernelLength)
-                    wVal = Wptr[oy];
+                    wVal = Wptr[oy + groupID.z * _WeightBatchStride];
                 wLoad_y7 = wVal;
                 oy += kyyStride;
             }

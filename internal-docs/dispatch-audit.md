@@ -37,11 +37,13 @@ A warp is 32 threads in the order X, then Y, then Z of the group. A write is fas
 - **`LargeDepthToSpace`** (`FunctionalReshape.DepthToSpace`, `FunctionalReshape.PixelShuffle`): one thread per output value, in output order, and thread groups over two axes. No size limit, and 2 to 3x faster.
 - **`Resize2D`** (`FunctionalResize.Interpolate`, and `FunctionalResize.UseFastResize` for a loaded model): the same layout for the 2D Resize, with the scale, bias and rounding of Inference Engine (`OpsUtils.GetScaleAndBias`), so the output is the same. Other ranks, a resize of N or C, and the CPU backend run Inference Engine's Resize.
 
-- **`LargeConv`** (`LargeConv.Apply`, `ModelFile.UseLargeConv`, `ModelOptimizations.LargeConv`): replaces each Conv with `SplitDispatchConv` and each ConvTranspose with `SplitDispatchConvTranspose`. Above 4194240 output positions on the GPU, they run copies of Inference Engine's conv kernels (`Compute.Shaders.LargeConv`, `LargeConvTranspose`, `LargeConvGeneric`, from Inference Engine 2.6.1) in several dispatches of at most 65535 thread groups. The only change in the kernels: `_GroupOffsetX` is added to the thread group index of the spatial axis. `LargeConvKernels` picks the kernel and sets its parameters as `GPUComputeBackend` does, so the output is the same. Below the limit, on the CPU and for a depthwise Conv, the layers run Inference Engine's Conv and ConvTranspose unchanged. After an Inference Engine upgrade, compare the copied kernels with the new ones.
+- **`LargeConv`** (`LargeConv.Apply`, `ModelFile.UseLargeConv`, `ModelOptimizations.LargeConv`): replaces each Conv with `SplitDispatchConv` and each ConvTranspose with `SplitDispatchConvTranspose`. Above 4194240 output positions on the GPU, they run copies of Inference Engine's conv kernels (`Compute.Shaders.LargeConv`, `LargeConvTranspose`, `LargeConvGeneric`, from Inference Engine 2.6.1) in several dispatches of at most 65535 thread groups. The only change in the kernels: `_GroupOffsetX` is added to the thread group index of the spatial axis, and `Conv2D_1x1` and the generic kernels read the weights of batch z at z * `_WeightBatchStride` (0 for a Conv; `WinogradConv` uses it). `LargeConvKernels` picks the kernel and sets its parameters as `GPUComputeBackend` does, so the output is the same. Below the limit, on the CPU and for a depthwise Conv, the layers run Inference Engine's Conv and ConvTranspose unchanged. After an Inference Engine upgrade, compare the copied kernels with the new ones.
 
   A first version ran the Conv in bands of output rows (slice of the input rows with the kernel's extent, Conv, copy into the output), with Inference Engine's own kernels. It cost 13 to 16 percent more per output position for the copies; the split dispatch costs nothing measurable.
 
 - **`NarrowConv`** (`NarrowConv.Apply`, `ModelFile.UseNarrowConv`, `ModelOptimizations.NarrowConv`): replaces each 1D and 2D Conv with one group and 1 to 4 output channels, or 5 to 32 with a kernel larger than 1 x 1 (the weights a constant, or a constant behind Cast), with its own layer. For 1 to 4 output channels, its kernel (`Compute.Shaders.NarrowConv`) gives each thread the 4 output channels (a float4) of 4 output positions of one row, 16 apart, in thread groups of 16 x 16 (2D) or 256 x 1 (1D). For a chunk of input channels, the group copies the input tile it reads and the weights to groupshared memory; each thread computes the offsets of its tile values once, for all channels. The groups form a grid over width and height, so the output size has no practical limit. For 5 to 32 output channels, or a tile that does not fit in groupshared memory (large stride or dilation), `NarrowConvTiled` computes the Conv as a matrix product, as Inference Engine's `Conv2D_KxK`, with a tile of 32 output channels x 128 positions instead of 64 x 64: 32 x 4 threads of 8 channels x 4 positions, steps of 16 values of K (input channels x kernel positions). The 32 threads of a warp read the same 8 weights, as 2 float4. `NarrowConvTiled3x3` knows the kernel size at compile time; with a runtime kernel size, the divisions that map K to channel and kernel position cost about a third of the time. 3D and the CPU run Inference Engine's Conv (`LargeConvKernels` above the dispatch limit). The sums run in another order than Inference Engine's, so the output differs by rounding (relative error below 1e-4 in the tests). See [Conv throughput](#conv-throughput) for the gain.
+
+- **`WinogradConv`** (`WinogradConv.Apply`, `ModelFile.UseWinogradConv`, `ModelOptimizations.WinogradConv`): replaces each 2D Conv with a 3 x 3 kernel, stride 1, dilation 1, one group and at least 32 input and output channels with its own layer, which runs Winograd F(4 x 4, 3 x 3) (Lavin and Gray 2016; cuDNN, ncnn and TensorRT use it for these shapes). See [Winograd](#winograd) below.
 
 The pattern of the first two: `index = (group.y * GroupsX + group.x) * 256 + thread`, with `GroupsX` at most 32768, then the output coordinates from the index. Neighboring threads write neighboring values, and a dispatch of any size stays under 65535 groups per axis.
 
@@ -152,3 +154,39 @@ What this says:
 - The 1 x 1 Conv is bound by memory, and both kernels take the same time. `NarrowConv.Apply` leaves 1 x 1 Convs with 5 to 32 output channels to Inference Engine. Run alone, the tiled 1 x 1 took 0.36 ms on both APIs; in a run after the other cases it took 1.1 to 1.2 ms twice, not explained.
 - First tiled version, with the kernel size at runtime: 2.73 ms for 64 to 32 and 6.90 ms for 160 to 32 (Direct3D 11).
 - Vulkan, Inference Engine's 320 to 32: median 3.35 ms, min 1.28 ms; the median was disturbed.
+
+### Winograd
+
+`WinogradConv` cuts the output in tiles of 4 x 4. Each tile reads 6 x 6 input values. Four passes (`Compute.Shaders.WinogradConv`, then `LargeConvKernels.BatchedMatMul`):
+
+1. `WinogradWeights`: U = G g G^T for each pair of output and input channel, as (36, output channels, input channels). It runs in each run of the layer, so the layer keeps no copy of the weights: the transformed weights are 4 times as large (36 values for 9).
+2. `WinogradInput`: V = B^T d B for each tile and input channel, as (36, input channels, tiles).
+3. 36 matrix products M = U V over the input channels, as (36, output channels, tiles): one dispatch of the copied 1 x 1 Conv kernel of Inference Engine (`Conv2D_1x1` on Direct3D, `Conv2D_1x1_Generic` elsewhere) with a batch of 36, where batch z reads its weights at z * `_WeightBatchStride`.
+4. `WinogradOutput`: A^T M A, plus bias and the fused Relu, written to the 4 x 4 output positions of the tile.
+
+The tiles run in chunks: V and M of one chunk take at most `WinogradConv.ChunkBytes` (default 256 MiB), so the temporary buffers stay small at 1024 x 1024. With fewer tiles than one per 32 channels (1280 channels at 16 x 16), the weight transform costs more than it saves, and the layer runs Inference Engine's Conv. The CPU runs Inference Engine's Conv.
+
+Lessons from the Winograd experiments of unity-ml-performance-lab (`investigations/android-quest/worker-winograd.md`, LaMa on Quest and an RTX 3060): F(4 x 4, 3 x 3) in float32 is accurate enough (their largest error against the original model about 2e-5 to 3e-5); the transforms of `WinogradHalf.compute` are reused here; a separate matrix product per coefficient through Inference Engine's MatMul was the first step, and tuned matrix kernels gave about 10 percent more; direct and implicit convolution kernels lost against Winograd. Here, Inference Engine's batched MatMul reached about 3 TFLOPS on these products, and its 1 x 1 Conv kernel about 6.5: with MatMul, the VAE 512 to 512 at 256 x 256 took 30.0 ms instead of 17.9 ms.
+
+Precision: the transforms multiply values by up to 8 and add them, so the rounding error scales with the largest values of the output, not with each value. In the tests the error is below 1e-4 of the largest output value; a single output of 0.15 in a Conv with 256 input channels was off by 1e-3.
+
+`WinogradConv` against Inference Engine's Conv, same setup and date. TFLOPS count the multiply-adds of the direct Conv, so they can exceed the spec peak.
+
+| Conv | Output | Inference Engine, Direct3D 11 | `WinogradConv`, Direct3D 11 | Inference Engine, Vulkan | `WinogradConv`, Vulkan |
+|---|---|---|---|---|---|
+| VAE 512 to 512 | 128 x 128 | 13.19 ms | 3.67 ms (3.6 x) | 14.27 ms | 4.31 ms |
+| VAE 512 to 512 | 256 x 256 | 52.65 ms | 17.87 ms (2.9 x) | 56.54 ms | 21.15 ms |
+| VAE 256 to 256 | 512 x 512 | 52.73 ms | 18.08 ms (2.9 x) | 56.81 ms | 20.86 ms |
+| VAE 128 to 128 | 1024 x 1024 | 52.56 ms | 24.29 ms (2.2 x) | 57.07 ms | 28.17 ms |
+| UNet 320 to 320 | 64 x 64 | 1.38 ms | 0.48 ms | 1.46 ms | 0.54 ms |
+| UNet 640 to 640 | 32 x 32 | 1.45 ms | 0.65 ms | 1.62 ms | 0.68 ms |
+| UNet 1280 to 1280 | 32 x 32 | 5.29 ms | 2.28 ms | 6.25 ms | 2.44 ms |
+| UNet 1280 to 1280 | 16 x 16 | 1.63 ms | 2.14 ms before the fallback; now Inference Engine's Conv | 1.64 ms | 1.67 ms (fallback) |
+| ESRGAN 192 to 64 | 512 x 512 | 10.03 ms | 6.14 ms | 10.92 ms | 6.85 ms |
+| ESRGAN 64 to 64 | 1024 x 1024 | 13.32 ms | 9.74 ms | 14.61 ms | 10.41 ms |
+| 64 to 64 | 256 x 256 | 0.86 ms | 0.60 ms | 0.93 ms | 0.64 ms |
+| 32 to 32 | 512 x 512 | 1.66 ms | 1.17 ms | 1.85 ms | 1.27 ms |
+
+- 2.2 to 3.6 times faster for the wide Convs of a VAE decoder and a UNet. The gain falls with the output size per channel: at 1024 x 1024 with 128 channels, the transforms move more memory per multiplication.
+- With 32 to 64 channels, 1.4 times: the transforms, bound by memory, take a large part.
+- The 36 products reach about 6 TFLOPS, as Inference Engine's Conv. A matrix kernel tuned for them (larger tiles, as in the lab) or transforms fused with the products (no V and M in memory) would gain more.

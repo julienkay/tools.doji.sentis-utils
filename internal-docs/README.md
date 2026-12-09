@@ -20,7 +20,7 @@ To pick the features for a model, start at [Choosing optimizations](choosing.md)
 | [GatedDeltaRule](gated-delta-rule.md) | The linear attention of Gated DeltaNet in one layer, for any number of tokens. | flash-linear-attention `fused_recurrent_gated_delta_rule` |
 | [Rotary](rotary.md) | The transpose and the rotary embedding of a query or key in one layer, not about ten. | HF kernels hub `rotary`, llama.cpp `rope` |
 | [Fused](fused.md) | The residual add and the next RMSNorm in one layer, and the SiLU of the gate times the up projection in one layer. | vLLM `fused_add_rms_norm` and `silu_and_mul` |
-| [Dispatch audit](dispatch-audit.md) | Which GPU kernels of Inference Engine fail above a size or write slowly, measured; `LargeDepthToSpace`, `Resize2D` and `LargeConv` fix three. Conv throughput, and `NarrowConv` for Convs with few output channels. | Coalesced memory access, grid-stride indexing in CUDA kernels |
+| [Dispatch audit](dispatch-audit.md) | Which GPU kernels of Inference Engine fail above a size or write slowly, measured; `LargeDepthToSpace`, `Resize2D` and `LargeConv` fix three. Conv throughput, `NarrowConv` for Convs with few output channels, `WinogradConv` for 3 x 3 Convs. | Coalesced memory access, grid-stride indexing in CUDA kernels |
 | [BlockQuant](block-quant.md) | Linear and embedding weights stay in Q8_0, Q4_K, Q5_K or Q6_K blocks on the device. | llama.cpp `mul_mat` and `get_rows` on quantized tensors |
 
 For the KV cache and chunked prefill of language models, see `internal-docs/` in tools.doji.transformers.

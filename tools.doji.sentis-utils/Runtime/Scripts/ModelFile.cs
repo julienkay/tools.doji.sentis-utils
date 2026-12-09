@@ -177,6 +177,16 @@ namespace Doji.AI {
         }
 
         /// <summary>
+        /// Runs the 3 x 3 Conv layers with stride 1 of the workers created after this as Winograd F(4 x 4, 3 x 3) on
+        /// the GPU, as <see cref="WinogradConv.Apply"/> does.
+        /// </summary>
+        /// <returns>The number of replaced layers.</returns>
+        public int UseWinogradConv() {
+            ThrowIfDisposed();
+            return WinogradConv.Apply(_model);
+        }
+
+        /// <summary>
         /// Runs the Conv layers with 1 to 32 output channels of the workers created after this with GPU kernels made
         /// for them, as <see cref="NarrowConv.Apply"/> does.
         /// </summary>

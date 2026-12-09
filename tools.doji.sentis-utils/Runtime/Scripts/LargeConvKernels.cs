@@ -20,7 +20,8 @@ namespace Unity.InferenceEngine {
         /// <summary>The output positions per thread group on the spatial axis: 16 threads of 4.</summary>
         internal const int PositionsPerGroup = 64;
 
-        private static readonly int GroupOffsetXID = Shader.PropertyToID("_GroupOffsetX");
+        private static readonly int GroupOffsetXID = Shader.PropertyToID("_GroupOffsetX"),
+            WeightBatchStrideID = Shader.PropertyToID("_WeightBatchStride");
 
         private static ComputeShader s_Conv, s_ConvTranspose, s_Generic;
         private static ComputeFunction s_Conv2D_KxK, s_Conv2D_1x1, s_Conv1D_KxK, s_Conv1D_1x1;
@@ -67,15 +68,16 @@ namespace Unity.InferenceEngine {
 
         /// <summary>
         /// Dispatches <paramref name="fn"/> in parts of at most 65535 thread groups on X, with the offset of each part
-        /// in <c>_GroupOffsetX</c>.
+        /// in <c>_GroupOffsetX</c>. Batch z reads its weights at z * <paramref name="weightBatchStride"/>.
         /// </summary>
-        private static void Dispatch(CommandBuffer cb, ComputeFunction fn, int workItemsX, int workItemsY, int workItemsZ) {
+        private static void Dispatch(CommandBuffer cb, ComputeFunction fn, int workItemsX, int workItemsY, int workItemsZ, int weightBatchStride = 0) {
             int x = ComputeHelper.IDivC(workItemsX, (int)fn.threadGroupSizeX);
             int y = ComputeHelper.IDivC(workItemsY, (int)fn.threadGroupSizeY);
             int z = ComputeHelper.IDivC(workItemsZ, (int)fn.threadGroupSizeZ);
             if (y > MaxGroups || z > MaxGroups) {
                 throw new NotSupportedException($"LargeConv: {y} thread groups of output channels or {z} of batches is above the GPU dispatch limit of {MaxGroups}.");
             }
+            cb.SetComputeIntParam(fn.shader, WeightBatchStrideID, weightBatchStride);
             cb.BeginSample(fn.profilerMarker);
             for (int offset = 0; offset < x; offset += MaxGroups) {
                 cb.SetComputeIntParam(fn.shader, GroupOffsetXID, offset);
@@ -95,63 +97,83 @@ namespace Unity.InferenceEngine {
         /// <summary>As <c>GPUComputeBackend.Conv</c>, for any output size. Not for a depthwise Conv.</summary>
         internal static void Conv(GPUComputeBackend backend, Tensor<float> X, Tensor<float> K, Tensor<float> B, Tensor<float> O,
             int groups, Span<int> strides, Span<int> pads, Span<int> dilations, Layers.FusableActivation fusedActivation) {
+            Conv(backend, X, K, B, O, X.shape, K.shape, O.shape, groups, strides, pads, dilations, fusedActivation, 0);
+        }
+
+        /// <summary>
+        /// A batch of matrix products, as a 1 x 1 Conv: O[z] (output channels x positions) = K[z] (output channels x
+        /// input channels) X[z] (input channels x positions), with the shapes (batch, input channels, 1, positions),
+        /// (output channels, input channels, 1, 1) and (batch, output channels, 1, positions), and weights of batch z
+        /// at z * output channels * input channels in <paramref name="K"/>. The tensors only give the buffers.
+        /// </summary>
+        internal static void BatchedMatMul(GPUComputeBackend backend, Tensor<float> X, Tensor<float> K, Tensor<float> O,
+            int batch, int inChannels, int outChannels, int positions) {
+            Span<int> ones = stackalloc int[2] { 1, 1 };
+            Span<int> zeros = stackalloc int[4] { 0, 0, 0, 0 };
+            Conv(backend, X, K, null, O, new TensorShape(batch, inChannels, 1, positions), new TensorShape(outChannels, inChannels, 1, 1),
+                new TensorShape(batch, outChannels, 1, positions), 1, ones, zeros, ones, Layers.FusableActivation.None, outChannels * inChannels);
+        }
+
+        private static void Conv(GPUComputeBackend backend, Tensor<float> X, Tensor<float> K, Tensor<float> B, Tensor<float> O,
+            TensorShape xs, TensorShape ks, TensorShape os, int groups, Span<int> strides, Span<int> pads, Span<int> dilations,
+            Layers.FusableActivation fusedActivation, int weightBatchStride) {
             Load();
             var cb = backend.GetCommandBuffer();
-            if (groups != 1 || !ComputeInfo.IsDirect3DAPI || X.shape.rank == 5) {
-                ConvGeneric(cb, X, K, B, O, groups, strides, pads, dilations, fusedActivation);
+            if (groups != 1 || !ComputeInfo.IsDirect3DAPI || xs.rank == 5) {
+                ConvGeneric(cb, X, K, B, O, xs, ks, os, groups, strides, pads, dilations, fusedActivation, weightBatchStride);
                 return;
             }
 
             ComputeFunction fn;
             int workItemsX, workItemsY, workItemsZ;
-            if (X.shape.rank == 4) {
-                workItemsX = ComputeHelper.IDivC(O.shape[2] * O.shape[3], 4);
-                workItemsY = ComputeHelper.IDivC(O.shape[1], 8);
-                workItemsZ = O.shape[0];
-                fn = K.shape.Length(2) == 1 ? s_Conv2D_1x1 : s_Conv2D_KxK;
+            if (xs.rank == 4) {
+                workItemsX = ComputeHelper.IDivC(os[2] * os[3], 4);
+                workItemsY = ComputeHelper.IDivC(os[1], 8);
+                workItemsZ = os[0];
+                fn = ks.Length(2) == 1 ? s_Conv2D_1x1 : s_Conv2D_KxK;
                 SetBuffers(cb, fn, X, K, B, O);
-                cb.SetComputeIntParam(fn.shader, k_ID_inputChannels, X.shape[1]);
-                cb.SetComputeIntParam(fn.shader, k_ID_inputHeight, X.shape[2]);
-                cb.SetComputeIntParam(fn.shader, k_ID_inputWidth, X.shape[3]);
-                cb.SetComputeIntParam(fn.shader, k_ID_kernelHeight, K.shape[2]);
-                cb.SetComputeIntParam(fn.shader, k_ID_kernelWidth, K.shape[3]);
-                cb.SetComputeIntParam(fn.shader, k_ID_outputChannels, O.shape[1]);
-                cb.SetComputeIntParam(fn.shader, k_ID_outputHeight, O.shape[2]);
-                cb.SetComputeIntParam(fn.shader, k_ID_outputWidth, O.shape[3]);
+                cb.SetComputeIntParam(fn.shader, k_ID_inputChannels, xs[1]);
+                cb.SetComputeIntParam(fn.shader, k_ID_inputHeight, xs[2]);
+                cb.SetComputeIntParam(fn.shader, k_ID_inputWidth, xs[3]);
+                cb.SetComputeIntParam(fn.shader, k_ID_kernelHeight, ks[2]);
+                cb.SetComputeIntParam(fn.shader, k_ID_kernelWidth, ks[3]);
+                cb.SetComputeIntParam(fn.shader, k_ID_outputChannels, os[1]);
+                cb.SetComputeIntParam(fn.shader, k_ID_outputHeight, os[2]);
+                cb.SetComputeIntParam(fn.shader, k_ID_outputWidth, os[3]);
                 cb.SetComputeIntParam(fn.shader, k_ID_strideHeight, strides[0]);
                 cb.SetComputeIntParam(fn.shader, k_ID_strideWidth, strides[1]);
                 cb.SetComputeIntParam(fn.shader, k_ID_padHeight, pads[0]);
                 cb.SetComputeIntParam(fn.shader, k_ID_padWidth, pads[1]);
                 cb.SetComputeIntParam(fn.shader, k_ID_dilationHeight, dilations != null ? dilations[0] : 1);
                 cb.SetComputeIntParam(fn.shader, k_ID_dilationWidth, dilations != null ? dilations[1] : 1);
-                cb.SetComputeIntParam(fn.shader, k_ID_inputChannelsSize, X.shape[1] * X.shape[2] * X.shape[3]);
-                cb.SetComputeIntParam(fn.shader, k_ID_outputChannelsSize, O.shape[1] * O.shape[2] * O.shape[3]);
-                cb.SetComputeIntParam(fn.shader, k_ID_kernelChannelSize, K.shape[1] * K.shape[2] * K.shape[3]);
-                cb.SetComputeIntParam(fn.shader, k_ID_inputSize, X.shape[2] * X.shape[3]);
-                cb.SetComputeIntParam(fn.shader, k_ID_outputSize, O.shape[2] * O.shape[3]);
+                cb.SetComputeIntParam(fn.shader, k_ID_inputChannelsSize, xs[1] * xs[2] * xs[3]);
+                cb.SetComputeIntParam(fn.shader, k_ID_outputChannelsSize, os[1] * os[2] * os[3]);
+                cb.SetComputeIntParam(fn.shader, k_ID_kernelChannelSize, ks[1] * ks[2] * ks[3]);
+                cb.SetComputeIntParam(fn.shader, k_ID_inputSize, xs[2] * xs[3]);
+                cb.SetComputeIntParam(fn.shader, k_ID_outputSize, os[2] * os[3]);
             } else {
-                workItemsX = ComputeHelper.IDivC(O.shape[2], 4);
-                workItemsY = ComputeHelper.IDivC(O.shape[1], 8);
-                workItemsZ = O.shape[0];
-                fn = K.shape.Length(2) == 1 ? s_Conv1D_1x1 : s_Conv1D_KxK;
+                workItemsX = ComputeHelper.IDivC(os[2], 4);
+                workItemsY = ComputeHelper.IDivC(os[1], 8);
+                workItemsZ = os[0];
+                fn = ks.Length(2) == 1 ? s_Conv1D_1x1 : s_Conv1D_KxK;
                 SetBuffers(cb, fn, X, K, B, O);
-                cb.SetComputeIntParam(fn.shader, k_ID_inputChannels, X.shape[1]);
-                cb.SetComputeIntParam(fn.shader, k_ID_inputHeight, X.shape[2]);
-                cb.SetComputeIntParam(fn.shader, k_ID_kernelHeight, K.shape[2]);
-                cb.SetComputeIntParam(fn.shader, k_ID_outputChannels, O.shape[1]);
-                cb.SetComputeIntParam(fn.shader, k_ID_outputHeight, O.shape[2]);
+                cb.SetComputeIntParam(fn.shader, k_ID_inputChannels, xs[1]);
+                cb.SetComputeIntParam(fn.shader, k_ID_inputHeight, xs[2]);
+                cb.SetComputeIntParam(fn.shader, k_ID_kernelHeight, ks[2]);
+                cb.SetComputeIntParam(fn.shader, k_ID_outputChannels, os[1]);
+                cb.SetComputeIntParam(fn.shader, k_ID_outputHeight, os[2]);
                 cb.SetComputeIntParam(fn.shader, k_ID_strideHeight, strides[0]);
                 cb.SetComputeIntParam(fn.shader, k_ID_padHeight, pads[0]);
                 cb.SetComputeIntParam(fn.shader, k_ID_dilationHeight, dilations[0]);
-                cb.SetComputeIntParam(fn.shader, k_ID_inputChannelsSize, X.shape[1] * X.shape[2]);
-                cb.SetComputeIntParam(fn.shader, k_ID_outputChannelsSize, O.shape[1] * O.shape[2]);
-                cb.SetComputeIntParam(fn.shader, k_ID_kernelChannelSize, K.shape[1] * K.shape[2]);
-                cb.SetComputeIntParam(fn.shader, k_ID_inputSize, X.shape[2]);
-                cb.SetComputeIntParam(fn.shader, k_ID_outputSize, O.shape[2]);
+                cb.SetComputeIntParam(fn.shader, k_ID_inputChannelsSize, xs[1] * xs[2]);
+                cb.SetComputeIntParam(fn.shader, k_ID_outputChannelsSize, os[1] * os[2]);
+                cb.SetComputeIntParam(fn.shader, k_ID_kernelChannelSize, ks[1] * ks[2]);
+                cb.SetComputeIntParam(fn.shader, k_ID_inputSize, xs[2]);
+                cb.SetComputeIntParam(fn.shader, k_ID_outputSize, os[2]);
             }
-            cb.SetComputeIntParam(fn.shader, k_ID_kernelLength, K.shape.length);
+            cb.SetComputeIntParam(fn.shader, k_ID_kernelLength, ks.length);
             cb.SetComputeFloatParam(fn.shader, k_ID__MinValue, MinValue(fusedActivation));
-            Dispatch(cb, fn, workItemsX, workItemsY, workItemsZ);
+            Dispatch(cb, fn, workItemsX, workItemsY, workItemsZ, weightBatchStride);
         }
 
         private static void SetBuffers(CommandBuffer cb, ComputeFunction fn, Tensor<float> X, Tensor<float> W, Tensor<float> B, Tensor<float> O) {
@@ -172,39 +194,40 @@ namespace Unity.InferenceEngine {
 
         /// <summary>As <c>ConvGeneric</c> and <c>GroupedConvGeneric</c> of Inference Engine.</summary>
         private static void ConvGeneric(CommandBuffer cb, Tensor<float> X, Tensor<float> K, Tensor<float> B, Tensor<float> O,
-            int groups, Span<int> strides, Span<int> pads, Span<int> dilations, Layers.FusableActivation fusedActivation) {
+            TensorShape xs, TensorShape ks, TensorShape os, int groups, Span<int> strides, Span<int> pads, Span<int> dilations,
+            Layers.FusableActivation fusedActivation, int weightBatchStride) {
             bool unitStrides;
             ComputeFunction fn;
-            if (X.shape.rank == 5) {
+            if (xs.rank == 5) {
                 unitStrides = strides[0] * strides[1] * strides[2] == 1;
-                fn = K.shape.Length(2) == 1 ? s_Conv3D_1x1_Generic : s_Conv3D_Generic;
-                cb.SetComputeIntParam(fn.shader, k_ID_O_depth, O.shape[2]);
-                cb.SetComputeIntParam(fn.shader, k_ID_O_height, O.shape[3]);
-                cb.SetComputeIntParam(fn.shader, k_ID_O_width, O.shape[4]);
-                cb.SetComputeIntParam(fn.shader, k_ID_X_depth, X.shape[2]);
-                cb.SetComputeIntParam(fn.shader, k_ID_X_height, X.shape[3]);
-                cb.SetComputeIntParam(fn.shader, k_ID_X_width, X.shape[4]);
-                cb.SetComputeIntParam(fn.shader, k_ID_K_depth, K.shape[2]);
-                cb.SetComputeIntParam(fn.shader, k_ID_K_height, K.shape[3]);
-                cb.SetComputeIntParam(fn.shader, k_ID_K_width, K.shape[4]);
-            } else if (X.shape.rank == 4) {
+                fn = ks.Length(2) == 1 ? s_Conv3D_1x1_Generic : s_Conv3D_Generic;
+                cb.SetComputeIntParam(fn.shader, k_ID_O_depth, os[2]);
+                cb.SetComputeIntParam(fn.shader, k_ID_O_height, os[3]);
+                cb.SetComputeIntParam(fn.shader, k_ID_O_width, os[4]);
+                cb.SetComputeIntParam(fn.shader, k_ID_X_depth, xs[2]);
+                cb.SetComputeIntParam(fn.shader, k_ID_X_height, xs[3]);
+                cb.SetComputeIntParam(fn.shader, k_ID_X_width, xs[4]);
+                cb.SetComputeIntParam(fn.shader, k_ID_K_depth, ks[2]);
+                cb.SetComputeIntParam(fn.shader, k_ID_K_height, ks[3]);
+                cb.SetComputeIntParam(fn.shader, k_ID_K_width, ks[4]);
+            } else if (xs.rank == 4) {
                 unitStrides = strides[0] * strides[1] == 1;
-                fn = K.shape.Length(2) == 1 ? s_Conv2D_1x1_Generic : s_Conv2D_Generic;
-                cb.SetComputeIntParam(fn.shader, k_ID_O_height, O.shape[2]);
-                cb.SetComputeIntParam(fn.shader, k_ID_O_width, O.shape[3]);
-                cb.SetComputeIntParam(fn.shader, k_ID_X_height, X.shape[2]);
-                cb.SetComputeIntParam(fn.shader, k_ID_X_width, X.shape[3]);
-                cb.SetComputeIntParam(fn.shader, k_ID_K_height, K.shape[2]);
-                cb.SetComputeIntParam(fn.shader, k_ID_K_width, K.shape[3]);
+                fn = ks.Length(2) == 1 ? s_Conv2D_1x1_Generic : s_Conv2D_Generic;
+                cb.SetComputeIntParam(fn.shader, k_ID_O_height, os[2]);
+                cb.SetComputeIntParam(fn.shader, k_ID_O_width, os[3]);
+                cb.SetComputeIntParam(fn.shader, k_ID_X_height, xs[2]);
+                cb.SetComputeIntParam(fn.shader, k_ID_X_width, xs[3]);
+                cb.SetComputeIntParam(fn.shader, k_ID_K_height, ks[2]);
+                cb.SetComputeIntParam(fn.shader, k_ID_K_width, ks[3]);
             } else {
                 unitStrides = strides[0] == 1;
-                fn = K.shape.Length(2) == 1 ? s_Conv1D_1x1_Generic : s_Conv1D_Generic;
-                cb.SetComputeIntParam(fn.shader, k_ID_O_width, O.shape[2]);
-                cb.SetComputeIntParam(fn.shader, k_ID_X_width, X.shape[2]);
-                cb.SetComputeIntParam(fn.shader, k_ID_K_width, K.shape[2]);
+                fn = ks.Length(2) == 1 ? s_Conv1D_1x1_Generic : s_Conv1D_Generic;
+                cb.SetComputeIntParam(fn.shader, k_ID_O_width, os[2]);
+                cb.SetComputeIntParam(fn.shader, k_ID_X_width, xs[2]);
+                cb.SetComputeIntParam(fn.shader, k_ID_K_width, ks[2]);
             }
 
-            int outputChannelsPerGroup = O.shape[1] / groups;
+            int outputChannelsPerGroup = os[1] / groups;
             SetGroupKeywords(cb, groups, outputChannelsPerGroup);
             cb.SetTensorAsBuffer(fn, k_ID_Xptr, Pin(X));
             cb.SetTensorAsBuffer(fn, k_ID_Kptr, Pin(K));
@@ -216,19 +239,19 @@ namespace Unity.InferenceEngine {
             }
             cb.SetKeyword(fn.shader, new LocalKeyword(fn.shader, "UNIT_STRIDES"), unitStrides);
             cb.SetTensorAsBuffer(fn, k_ID_Optr, Pin(O));
-            cb.SetComputeIntParam(fn.shader, k_ID_O_batch, O.shape[0]);
-            cb.SetComputeIntParam(fn.shader, k_ID_O_channels, O.shape[1]);
-            cb.SetComputeIntParam(fn.shader, k_ID_X_channels, X.shape[1]);
+            cb.SetComputeIntParam(fn.shader, k_ID_O_batch, os[0]);
+            cb.SetComputeIntParam(fn.shader, k_ID_O_channels, os[1]);
+            cb.SetComputeIntParam(fn.shader, k_ID_X_channels, xs[1]);
             cb.SetInt4(fn, k_ID__Stride, strides);
             cb.SetInt4(fn, k_ID__Pad, pads);
             cb.SetInt4(fn, k_ID__Dilation, dilations);
             if (groups > 1) {
                 cb.SetComputeIntParam(fn.shader, k_ID__Groups, groups);
-                cb.SetComputeIntParam(fn.shader, k_ID_X_channelsPerGroup, X.shape[1] / groups);
+                cb.SetComputeIntParam(fn.shader, k_ID_X_channelsPerGroup, xs[1] / groups);
                 cb.SetComputeIntParam(fn.shader, k_ID_O_channelsPerGroup, outputChannelsPerGroup);
             }
             cb.SetComputeFloatParam(fn.shader, k_ID__MinValue, MinValue(fusedActivation));
-            Dispatch(cb, fn, ComputeHelper.IDivC(O.shape.Length(2), 4), ComputeHelper.IDivC(O.shape[1], 8), O.shape[0]);
+            Dispatch(cb, fn, ComputeHelper.IDivC(os.Length(2), 4), ComputeHelper.IDivC(os[1], 8), os[0], weightBatchStride);
             if (groups > 1) {
                 SetGroupKeywords(cb, 1, 0);
             }

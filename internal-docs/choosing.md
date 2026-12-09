@@ -41,6 +41,7 @@ Decode runs hundreds of small layers per token, so the number of layers matters 
 | GroupNorm, GroupNorm + SiLU | `Fused.GroupNorm(input, scale, bias, groups, epsilon, silu)` | [Fused](fused.md) |
 | Nearest or bilinear upsample | `FunctionalResize.Interpolate` (graph in code), `FunctionalResize.UseFastResize` (loaded model) | [Dispatch audit](dispatch-audit.md) |
 | Pixel shuffle, DepthToSpace | `FunctionalReshape.PixelShuffle` (torch order), `FunctionalReshape.DepthToSpace` (ONNX DCR) | [Dispatch audit](dispatch-audit.md) |
+| 3 x 3 Conv with stride 1 and at least 32 input and output channels (VAE decoder, UNet, ESRGAN) | `WinogradConv.Apply`, `ModelFile.UseWinogradConv`: 2 to 3.6 times faster on the GPU for wide Convs; error up to 1e-4 of the largest output value | [Dispatch audit](dispatch-audit.md) |
 | Conv with 1 to 32 output channels (conv_out of a VAE decoder, last Conv of an upscaler, dense blocks of ESRGAN) | `NarrowConv.Apply`, `ModelFile.UseNarrowConv`: 6 to 7 times faster on the GPU with 1 to 4 output channels, 1.4 times with 32 (3 x 3) | [Dispatch audit](dispatch-audit.md) |
 | Conv or ConvTranspose with more than 4194240 output positions (2048 x 2048) | `LargeConv.Apply`, `ModelFile.UseLargeConv` | [Dispatch audit](dispatch-audit.md) |
 | Large images | Process in tiles that keep every op under the limits below | [Dispatch audit](dispatch-audit.md) |
@@ -62,9 +63,10 @@ Several edits look for patterns of Inference Engine layers, and an earlier edit 
 2. `UseUpdateCache`. It looks for a Concat that reads a cache input.
 3. `UseHalfPrecision`. It puts a cast after each float16 input, which hides the Concat from `UseUpdateCache`: so after it.
 4. `UseFastResize`. No other edit looks for Resize.
-5. `UseNarrowConv`. It also replaces the layers of `UseLargeConv`, but goes first by habit.
-6. `UseLargeConv`. No other edit looks for Conv or ConvTranspose.
-7. `UseZeroCopyReshape`, last by habit. The other edits see through its `ZeroCopyView` layers (`GraphIndex` gives the wrapped Reshape), so an attention fusion after it still finds `repeat_kv`.
+5. `UseWinogradConv`. Before `UseNarrowConv`, so a 3 x 3 Conv with 32 output channels runs as Winograd.
+6. `UseNarrowConv`. Both also replace the layers of `UseLargeConv`, but go first by habit.
+7. `UseLargeConv`. No other edit looks for Conv or ConvTranspose.
+8. `UseZeroCopyReshape`, last by habit. The other edits see through its `ZeroCopyView` layers (`GraphIndex` gives the wrapped Reshape), so an attention fusion after it still finds `repeat_kv`.
 
 `QuantizedGather.Fuse` and `Readbacks.Avoid` run when `ModelFile` opens a file, before all of these.
 

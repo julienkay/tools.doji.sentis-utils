@@ -1,0 +1,166 @@
+using System;
+using NUnit.Framework;
+using Unity.InferenceEngine;
+using F = Unity.InferenceEngine.Functional;
+
+namespace Doji.AI.Editor.Tests {
+
+    /// <summary>
+    /// <see cref="WinogradConv"/> on the GPU against the Conv of Inference Engine on the CPU.
+    /// </summary>
+    public class WinogradConvTest {
+
+        private long _chunkBytes;
+
+        [SetUp]
+        public void SaveChunk() {
+            _chunkBytes = WinogradConv.ChunkBytes;
+        }
+
+        [TearDown]
+        public void Collect() {
+            WinogradConv.ChunkBytes = _chunkBytes;
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+        }
+
+        private static float[] Values(int count, int seed) {
+            var values = new float[count];
+            for (int i = 0; i < count; i++) {
+                values[i] = ((i + seed) * 7919 % 1000) * 0.002f - 1f;
+            }
+            return values;
+        }
+
+        private static FunctionalTensor Conv(FunctionalTensor x, TensorShape weight, bool bias, int stride, int padding) {
+            var w = F.Constant(new Tensor<float>(weight, Values(weight.length, 1)));
+            var b = bias ? F.Constant(new Tensor<float>(new TensorShape(weight[0]), Values(weight[0], 2))) : null;
+            return F.Conv2D(x, w, b, stride, padding);
+        }
+
+        private static Model Build(TensorShape input, TensorShape weight, bool bias, int padding, bool relu) {
+            var graph = new FunctionalGraph();
+            var x = graph.AddInput<float>(input);
+            var y = Conv(x, weight, bias, 1, padding);
+            return graph.Compile(relu ? F.Relu(y) : y);
+        }
+
+        private static float[] Run(Model model, TensorShape input, BackendType backend) {
+            using var worker = new Worker(model, backend);
+            using var x = new Tensor<float>(input, Values(input.length, 3));
+            worker.Schedule(x);
+            var output = worker.PeekOutput() as Tensor<float>;
+            if (output.dataOnBackend is ComputeTensorData gpu) {
+                var values = new float[output.shape.length];
+                gpu.buffer.GetData(values, 0, 0, values.Length);
+                return values;
+            }
+            return output.DownloadToArray();
+        }
+
+        /// <summary>
+        /// The transforms of F(4 x 4, 3 x 3) scale values by up to 8 and add them, so the rounding error scales with
+        /// the largest values of the output, not with each value: the error is measured against the largest value.
+        /// </summary>
+        private static void AssertClose(float[] expected, float[] actual, float tolerance = 1e-4f) {
+            Assert.That(actual.Length, Is.EqualTo(expected.Length));
+            float scale = 1f;
+            foreach (float v in expected) {
+                scale = Math.Max(scale, Math.Abs(v));
+            }
+            float largest = 0;
+            int at = 0;
+            for (int i = 0; i < expected.Length; i++) {
+                float error = Math.Abs(expected[i] - actual[i]) / scale;
+                if (error > largest) {
+                    largest = error;
+                    at = i;
+                }
+            }
+            Assert.That(largest, Is.LessThan(tolerance), $"largest error at {at}: expected {expected[at]}, got {actual[at]}, largest value {scale}");
+        }
+
+        private static readonly (string name, TensorShape input, TensorShape weight, bool bias, int padding, bool relu)[] Cases = {
+            ("64 to 64, partial tiles", new TensorShape(1, 64, 37, 45), new TensorShape(64, 64, 3, 3), true, 1, false),
+            ("32 to 48, no padding, relu", new TensorShape(1, 32, 30, 29), new TensorShape(48, 32, 3, 3), true, 0, true),
+            ("batch 2, no bias", new TensorShape(2, 40, 20, 24), new TensorShape(36, 40, 3, 3), false, 1, false),
+            ("256 to 128", new TensorShape(1, 256, 32, 32), new TensorShape(128, 256, 3, 3), true, 1, false),
+            ("padding 2", new TensorShape(1, 32, 17, 19), new TensorShape(32, 32, 3, 3), true, 2, false),
+        };
+
+        private static string[] CaseNames() => Array.ConvertAll(Cases, c => c.name);
+
+        [Test]
+        public void WinogradConv_MatchesConv([ValueSource(nameof(CaseNames))] string name) {
+            var c = Array.Find(Cases, x => x.name == name);
+            var model = Build(c.input, c.weight, c.bias, c.padding, c.relu);
+            var expected = Run(model, c.input, BackendType.CPU);
+            Assert.That(WinogradConv.Apply(model), Is.EqualTo(1));
+            AssertClose(expected, Run(model, c.input, BackendType.GPUCompute));
+            AssertClose(expected, Run(model, c.input, BackendType.CPU), 1e-6f);
+        }
+
+        /// <summary>Several chunks of tiles, the last one partly empty, over two images.</summary>
+        [Test]
+        public void WinogradConv_InChunks_MatchesConv() {
+            var input = new TensorShape(2, 48, 41, 43);
+            var model = Build(input, new TensorShape(40, 48, 3, 3), true, 1, false);
+            var expected = Run(model, input, BackendType.CPU);
+            Assert.That(WinogradConv.Apply(model), Is.EqualTo(1));
+            WinogradConv.ChunkBytes = 36L * 4 * (48 + 40) * 100;
+            AssertClose(expected, Run(model, input, BackendType.GPUCompute));
+        }
+
+        /// <summary>Above the dispatch limit of Inference Engine's Conv (4194240 output positions).</summary>
+        [Test]
+        public void WinogradConv_AboveDispatchLimit_MatchesConv() {
+            var input = new TensorShape(1, 32, 2049, 2049);
+            var model = Build(input, new TensorShape(32, 32, 3, 3), true, 1, false);
+            var expected = Run(model, input, BackendType.CPU);
+            Assert.That(WinogradConv.Apply(model), Is.EqualTo(1));
+            AssertClose(expected, Run(model, input, BackendType.GPUCompute));
+        }
+
+        /// <summary>One tile for 64 channels: Inference Engine's Conv runs, with its exact output.</summary>
+        [Test]
+        public void WinogradConv_FewTiles_RunsConv() {
+            var input = new TensorShape(1, 64, 4, 4);
+            var model = Build(input, new TensorShape(64, 64, 3, 3), true, 1, false);
+            var expected = Run(model, input, BackendType.GPUCompute);
+            Assert.That(WinogradConv.Apply(model), Is.EqualTo(1));
+            Assert.That(Run(model, input, BackendType.GPUCompute), Is.EqualTo(expected));
+        }
+
+        /// <summary>Winograd goes before NarrowConv, so it takes the 3 x 3 Conv with 32 output channels.</summary>
+        [Test]
+        public void Optimize_WinogradBeforeNarrowConv() {
+            var input = new TensorShape(1, 64, 24, 24);
+            var graph = new FunctionalGraph();
+            var x = graph.AddInput<float>(input);
+            var model = graph.Compile(Conv(Conv(x, new TensorShape(32, 64, 3, 3), true, 1, 1), new TensorShape(3, 32, 3, 3), true, 1, 1));
+            var expected = Run(model, input, BackendType.CPU);
+            var result = new ModelOptimizations { WinogradConv = true, NarrowConv = true, LargeConv = true }.Apply(model);
+            Assert.That(result.WinogradConvs, Is.EqualTo(1));
+            Assert.That(result.NarrowConvs, Is.EqualTo(1));
+            Assert.That(result.Convs, Is.EqualTo(0));
+            AssertClose(expected, Run(model, input, BackendType.GPUCompute));
+        }
+
+        [Test]
+        public void Apply_ReplacesOnly3x3Stride1() {
+            var input = new TensorShape(1, 32, 16, 16);
+            var graph = new FunctionalGraph();
+            var x = graph.AddInput<float>(input);
+            var winograd = Conv(x, new TensorShape(48, 32, 3, 3), true, 1, 1);
+            var strided = Conv(winograd, new TensorShape(48, 48, 3, 3), true, 2, 1);
+            var pointwise = Conv(strided, new TensorShape(40, 48, 1, 1), true, 1, 0);
+            var narrow = Conv(pointwise, new TensorShape(16, 40, 3, 3), true, 1, 1);
+            var model = graph.Compile(narrow);
+            var expected = Run(model, input, BackendType.CPU);
+            Assert.That(WinogradConv.Apply(model), Is.EqualTo(1));
+            Assert.That(WinogradConv.Apply(model), Is.EqualTo(0), "a second call finds nothing to replace");
+            AssertClose(expected, Run(model, input, BackendType.GPUCompute));
+        }
+    }
+}
