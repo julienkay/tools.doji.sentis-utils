@@ -74,8 +74,14 @@ namespace Doji.AI.Editor.Tests {
             ("40 to 3, 7 x 7, two weight chunks", new TensorShape(1, 40, 24, 24), new TensorShape(3, 40, 7, 7), true, 1, 3, 1, false),
             ("batch 2, no padding", new TensorShape(2, 8, 17, 66), new TensorShape(3, 8, 3, 3), true, 1, 0, 1, true),
             ("1D 32 to 3, kernel 7", new TensorShape(1, 32, 300), new TensorShape(3, 32, 7), true, 1, 3, 1, false),
-            ("dilation 40, too large a tile: Inference Engine's Conv", new TensorShape(1, 4, 100, 100), new TensorShape(3, 4, 3, 3), true, 1, 40, 40, false),
+            ("dilation 40, too large a tile: tiled kernel", new TensorShape(1, 4, 100, 100), new TensorShape(3, 4, 3, 3), true, 1, 40, 40, false),
             ("1D 4 to 1, 3000 long", new TensorShape(1, 4, 3000), new TensorShape(1, 4, 5), false, 1, 2, 1, true),
+            ("64 to 32, 3 x 3, tiled", new TensorShape(1, 64, 50, 70), new TensorShape(32, 64, 3, 3), true, 1, 1, 1, false),
+            ("20 to 7, stride 2, tiled", new TensorShape(1, 20, 41, 39), new TensorShape(7, 20, 3, 3), true, 2, 1, 1, true),
+            ("3 to 16, 5 x 5, no bias, tiled", new TensorShape(1, 3, 30, 45), new TensorShape(16, 3, 5, 5), false, 1, 2, 1, false),
+            ("192 to 32, 1 x 3, tiled", new TensorShape(1, 192, 24, 40), new TensorShape(32, 192, 1, 3), true, 1, 0, 1, false),
+            ("batch 2, 8 to 24, dilation 2, tiled", new TensorShape(2, 8, 33, 35), new TensorShape(24, 8, 3, 3), true, 1, 2, 2, true),
+            ("1D 32 to 32, kernel 7, tiled", new TensorShape(1, 32, 500), new TensorShape(32, 32, 7), true, 1, 3, 1, false),
             ("1D stride 3", new TensorShape(2, 6, 100), new TensorShape(2, 6, 4), true, 3, 1, 1, false),
         };
 
@@ -101,15 +107,26 @@ namespace Doji.AI.Editor.Tests {
             AssertClose(expected, Run(model, input, BackendType.GPUCompute));
         }
 
+        /// <summary>The tiled kernel above the dispatch limit of Inference Engine's Conv.</summary>
+        [Test]
+        public void NarrowConv_Tiled_AboveDispatchLimit_MatchesConv() {
+            var input = new TensorShape(1, 4, 2049, 2049);
+            var model = Build(input, new TensorShape(32, 4, 3, 3), true, 1, 1, 1, false);
+            var expected = Run(model, input, BackendType.CPU);
+            Assert.That(NarrowConv.Apply(model), Is.EqualTo(1));
+            AssertClose(expected, Run(model, input, BackendType.GPUCompute));
+        }
+
         [Test]
         public void Apply_ReplacesOnlyNarrowConvs() {
             var input = new TensorShape(1, 3, 16, 16);
             var graph = new FunctionalGraph();
             var x = graph.AddInput<float>(input);
-            var wide = Conv(x, new TensorShape(8, 3, 3, 3), true, 1, 1, 1);
-            var grouped = F.Conv2D(wide, F.Constant(new Tensor<float>(new TensorShape(4, 4, 3, 3), Values(144, 4))), null, 1, 1, 1, 2);
+            var wide = Conv(x, new TensorShape(40, 3, 3, 3), true, 1, 1, 1);
+            var grouped = F.Conv2D(wide, F.Constant(new Tensor<float>(new TensorShape(4, 20, 3, 3), Values(720, 4))), null, 1, 1, 1, 2);
             var narrow = Conv(grouped, new TensorShape(3, 4, 3, 3), true, 1, 1, 1);
-            var model = graph.Compile(narrow);
+            var pointwise = Conv(narrow, new TensorShape(8, 3, 1, 1), true, 1, 0, 1);
+            var model = graph.Compile(pointwise);
             var expected = Run(model, input, BackendType.CPU);
             Assert.That(NarrowConv.Apply(model), Is.EqualTo(1));
             Assert.That(NarrowConv.Apply(model), Is.EqualTo(0), "a second call finds nothing to replace");
@@ -121,7 +138,7 @@ namespace Doji.AI.Editor.Tests {
             var input = new TensorShape(1, 32, 40, 40);
             var graph = new FunctionalGraph();
             var x = graph.AddInput<float>(input);
-            var model = graph.Compile(Conv(Conv(x, new TensorShape(16, 32, 3, 3), true, 1, 1, 1), new TensorShape(3, 16, 3, 3), true, 1, 1, 1));
+            var model = graph.Compile(Conv(Conv(x, new TensorShape(48, 32, 3, 3), true, 1, 1, 1), new TensorShape(3, 48, 3, 3), true, 1, 1, 1));
             var expected = Run(model, input, BackendType.CPU);
             var result = new ModelOptimizations { NarrowConv = true, LargeConv = true }.Apply(model);
             Assert.That(result.NarrowConvs, Is.EqualTo(1));

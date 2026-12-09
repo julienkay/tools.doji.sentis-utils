@@ -41,7 +41,7 @@ A warp is 32 threads in the order X, then Y, then Z of the group. A write is fas
 
   A first version ran the Conv in bands of output rows (slice of the input rows with the kernel's extent, Conv, copy into the output), with Inference Engine's own kernels. It cost 13 to 16 percent more per output position for the copies; the split dispatch costs nothing measurable.
 
-- **`NarrowConv`** (`NarrowConv.Apply`, `ModelFile.UseNarrowConv`, `ModelOptimizations.NarrowConv`): replaces each 1D and 2D Conv with 1 to 4 output channels and one group (the weights a constant, or a constant behind Cast) with its own layer. Its kernel (`Compute.Shaders.NarrowConv`) gives each thread the 4 output channels (a float4) of 4 output positions of one row, 16 apart, in thread groups of 16 x 16 (2D) or 256 x 1 (1D). For a chunk of input channels, the group copies the input tile it reads and the weights to groupshared memory; each thread computes the offsets of its tile values once, for all channels. The groups form a grid over width and height, so the output size has no practical limit. A tile that does not fit in groupshared memory (large stride or dilation), 3D, and the CPU run Inference Engine's Conv (`LargeConvKernels` above the dispatch limit). The sums run in another order than Inference Engine's, so the output differs by rounding (relative error below 1e-4 in the tests). See [Conv throughput](#conv-throughput) for the gain.
+- **`NarrowConv`** (`NarrowConv.Apply`, `ModelFile.UseNarrowConv`, `ModelOptimizations.NarrowConv`): replaces each 1D and 2D Conv with one group and 1 to 4 output channels, or 5 to 32 with a kernel larger than 1 x 1 (the weights a constant, or a constant behind Cast), with its own layer. For 1 to 4 output channels, its kernel (`Compute.Shaders.NarrowConv`) gives each thread the 4 output channels (a float4) of 4 output positions of one row, 16 apart, in thread groups of 16 x 16 (2D) or 256 x 1 (1D). For a chunk of input channels, the group copies the input tile it reads and the weights to groupshared memory; each thread computes the offsets of its tile values once, for all channels. The groups form a grid over width and height, so the output size has no practical limit. For 5 to 32 output channels, or a tile that does not fit in groupshared memory (large stride or dilation), `NarrowConvTiled` computes the Conv as a matrix product, as Inference Engine's `Conv2D_KxK`, with a tile of 32 output channels x 128 positions instead of 64 x 64: 32 x 4 threads of 8 channels x 4 positions, steps of 16 values of K (input channels x kernel positions). The 32 threads of a warp read the same 8 weights, as 2 float4. `NarrowConvTiled3x3` knows the kernel size at compile time; with a runtime kernel size, the divisions that map K to channel and kernel position cost about a third of the time. 3D and the CPU run Inference Engine's Conv (`LargeConvKernels` above the dispatch limit). The sums run in another order than Inference Engine's, so the output differs by rounding (relative error below 1e-4 in the tests). See [Conv throughput](#conv-throughput) for the gain.
 
 The pattern of the first two: `index = (group.y * GroupsX + group.x) * 256 + thread`, with `GroupsX` at most 32768, then the output coordinates from the index. Neighboring threads write neighboring values, and a dispatch of any size stays under 65535 groups per axis.
 
@@ -118,7 +118,7 @@ What this says:
 
 - **Wide convolutions run at about 6 TFLOPS, about half the spec peak.** That is good for a direct convolution in a compute shader. The Vulkan (generic) kernels are about 10 percent slower. A faster kernel for wide 3 x 3 convolutions would need a different algorithm: Winograd F(2x2, 3x3) does 2.25 times fewer multiplications, and cuDNN and ncnn use it for these shapes. That is a large kernel to write and check.
 - **Few output channels waste almost all of the work.** A thread group computes 64 output channels (8 threads of 8), so a Conv with 3 output channels computes 61 channels that it throws away: 0.28 TFLOPS. The conv_out of the VAE at 1024 x 1024 takes 25 ms, half the time of the 128 to 128 Conv before it, for 1/43 of its work. The last conv of an upscaler has the same problem. `NarrowConv` fixes it (table below).
-- **32 output channels waste half the group:** 3 TFLOPS. The dense blocks of ESRGAN (growth 32) run every second Conv at this rate. A variant with 32 output channels per group would close it.
+- **32 output channels waste half the group:** 3 TFLOPS. The dense blocks of ESRGAN (growth 32) run every second Conv at this rate. `NarrowConv` has a kernel with 32 output channels per group (second table below).
 
 `NarrowConv` against Inference Engine's Conv, same setup and date. TFLOPS count the real output channels.
 
@@ -135,3 +135,20 @@ What this says:
 - The 1 x 1 Conv reads its input at about 290 GB/s, near the memory bandwidth of the RTX 3060 (360 GB/s). The 128 to 3 Conv at 1024 x 1024 reads 512 MiB of input, at least 1.4 ms at that bandwidth; it takes 3.4 ms. A faster version could read the rows of the tile as float4 for stride 1.
 - A small output with many input channels (512 to 4 at 128 x 128) has only 16 thread groups for 28 multiprocessors. Splitting the input channels over groups would fill the GPU.
 - Earlier versions, for the record. One thread per 4 output positions, the input read directly from the buffer, the weights in groupshared memory: 14.5 ms for the 128 to 3 Conv at 1024 x 1024; the 9 reads per channel and position went to the L2 cache. The groupshared tile with offsets computed in the copy loop: 4.0 ms. With offsets computed once: 3.4 ms.
+
+`NarrowConv` with 5 to 32 output channels (`NarrowConvTiled3x3`) against Inference Engine's Conv, same setup and date.
+
+| Conv | Output | Inference Engine, Direct3D 11 | `NarrowConv`, Direct3D 11 | Inference Engine, Vulkan | `NarrowConv`, Vulkan |
+|---|---|---|---|---|---|
+| ESRGAN 64 to 32, 3 x 3 | 512 x 512 | 3.25 ms | 2.27 ms (4.26 TFLOPS) | 3.68 ms | 2.50 ms |
+| ESRGAN 160 to 32, 3 x 3 | 512 x 512 | 8.14 ms | 5.61 ms (4.31 TFLOPS) | 8.66 ms | 5.75 ms |
+| 64 to 16, 3 x 3 | 512 x 512 | 3.18 ms | 2.24 ms | 3.44 ms | 2.30 ms |
+| 64 to 8, 3 x 3 | 512 x 512 | 3.22 ms | 2.22 ms | 3.43 ms | 2.28 ms |
+| 320 to 32, 3 x 3 | 128 x 128 | 1.12 ms | 0.95 ms | 1.28 ms (min) | 1.05 ms |
+| 64 to 32, 1 x 1 | 512 x 512 | 0.37 ms | 0.36 ms | 0.42 ms | 0.36 ms |
+
+- 1.4 to 1.5 times faster at 32 output channels, 3 x 3. Per useful output channel, the kernel reaches about 4.3 TFLOPS, below the 6 TFLOPS of Inference Engine's kernel at 64 output channels: it copies 128 + 32 values per step of K for 32 x 128 products, against 64 + 64 for 64 x 64.
+- Below 32 output channels the time stays the same: the tile computes 32 channels and throws away the rest. A tile of 16 or 8 channels would gain more at 8 and 16 output channels.
+- The 1 x 1 Conv is bound by memory, and both kernels take the same time. `NarrowConv.Apply` leaves 1 x 1 Convs with 5 to 32 output channels to Inference Engine. Run alone, the tiled 1 x 1 took 0.36 ms on both APIs; in a run after the other cases it took 1.1 to 1.2 ms twice, not explained.
+- First tiled version, with the kernel size at runtime: 2.73 ms for 64 to 32 and 6.90 ms for 160 to 32 (Direct3D 11).
+- Vulkan, Inference Engine's 320 to 32: median 3.35 ms, min 1.28 ms; the median was disturbed.

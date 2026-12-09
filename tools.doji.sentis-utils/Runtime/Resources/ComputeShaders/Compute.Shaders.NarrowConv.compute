@@ -1,5 +1,7 @@
 #pragma kernel NarrowConv2D TX=16 TY=16
 #pragma kernel NarrowConv1D TX=256 TY=1
+#pragma kernel NarrowConvTiled
+#pragma kernel NarrowConvTiled3x3 TILED_KERNEL=3
 #pragma multi_compile_local _ USEBIAS
 
 // NarrowConv of sentis-utils: a 2D Conv (or a 1D Conv as height 1) with 1 to 4 output channels and one group.
@@ -9,6 +11,14 @@
 // positions; group.z is the batch. For a chunk of input channels, the thread group first copies the input tile that its
 // outputs read, and the weights as float4 over the output channels, to groupshared memory. NarrowConv2D has 16 x 16
 // threads; NarrowConv1D has 256 threads in a row, for a height of 1.
+//
+// NarrowConvTiled: for 5 to 32 output channels, a matrix product of the weights (output channels x K, K = input
+// channels x kernel positions) and the input positions (K x output positions), as Inference Engine's Conv2D_KxK, but
+// with a tile of 32 output channels x 128 output positions instead of 64 x 64. Each thread of the 32 x 4 threads
+// computes 8 output channels (y, y + 4, ..., y + 28) of 4 output positions (x, x + 32, x + 64, x + 96). Per step of 16
+// values of K, the thread group copies 16 x 128 input values and 32 x 16 weights to groupshared memory. The 32
+// threads of a warp share their y, so they read the same weights. Thread groups over x and y (GroupsX per row) cover
+// the output positions; group.z is the batch.
 
 StructuredBuffer<float> Xptr;
 StructuredBuffer<float> Wptr;
@@ -31,6 +41,7 @@ float MinValue;             // 0 for a fused Relu, else the lowest float
 groupshared float gsX[GS_X];
 groupshared float4 gsW[GS_W];
 
+#if defined(TX)
 [numthreads(TX, TY, 1)]
 #if TY == 1
 void NarrowConv1D(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID, uint flat : SV_GroupIndex)
@@ -150,3 +161,145 @@ void NarrowConv2D(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID, uint f
         if (OutChannels > 3) Optr[oBase + 3 * outPlane + ox] = o.w;
     }
 }
+#endif
+
+#if !defined(TX)
+uint GroupsX;
+
+// NarrowConvTiled3x3 knows the kernel size at compile time, so the index math of K is cheap.
+#if defined(TILED_KERNEL)
+#define TILED_KW TILED_KERNEL
+#define TILED_KS (TILED_KERNEL * TILED_KERNEL)
+#else
+#define TILED_KW KernelWidth
+#define TILED_KS (KernelHeight * KernelWidth)
+#endif
+
+#define T_X 32
+#define T_Y 4
+#define T_K 16
+#define T_POS (T_X * 4)
+#define T_CH (T_Y * 8)
+
+groupshared float gsTileX[T_K * T_POS];
+groupshared float4 gsTileW[T_K * T_CH / 4];
+
+[numthreads(T_X, T_Y, 1)]
+#if !defined(TILED_KERNEL)
+void NarrowConvTiled(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID, uint flat : SV_GroupIndex)
+#else
+void NarrowConvTiled3x3(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID, uint flat : SV_GroupIndex)
+#endif
+{
+    uint base = (group.y * GroupsX + group.x) * T_POS;
+    uint n = group.z;
+    uint kernelSize = TILED_KS;
+    uint K = InChannels * kernelSize;
+    uint inPlane = InHeight * InWidth;
+    uint outSize = OutHeight * OutWidth;
+    uint xBatch = n * InChannels * inPlane;
+
+    int ihBase[4], iwBase[4];
+    bool posValid[4];
+    [unroll] for (uint b0 = 0; b0 < 4; b0++)
+    {
+        uint pos = base + tid.x + b0 * T_X;
+        posValid[b0] = pos < outSize;
+        uint oy = pos / OutWidth;
+        ihBase[b0] = (int)oy * StrideY - PadY;
+        iwBase[b0] = (int)(pos - oy * OutWidth) * StrideX - PadX;
+    }
+
+    float4 acc[8];
+    [unroll] for (uint a = 0; a < 8; a++)
+        acc[a] = 0;
+
+    for (uint k0 = 0; k0 < K; k0 += T_K)
+    {
+        // This thread copies the input values of K rows tid.y + 4 j and positions tid.x + 32 b0.
+        float xv[4][4];
+        [unroll] for (uint j = 0; j < 4; j++)
+        {
+            uint k = k0 + tid.y + j * T_Y;
+            uint ic = k / kernelSize;
+            uint r = k - ic * kernelSize;
+            uint kh = r / TILED_KW;
+            int dy = (int)kh * DilationY;
+            int dx = (int)(r - kh * TILED_KW) * DilationX;
+            uint channel = xBatch + ic * inPlane;
+            [unroll] for (uint b1 = 0; b1 < 4; b1++)
+            {
+                int ih = ihBase[b1] + dy;
+                int iw = iwBase[b1] + dx;
+                bool valid = posValid[b1] && k < K && ih >= 0 && ih < (int)InHeight && iw >= 0 && iw < (int)InWidth;
+                float v = Xptr[valid ? channel + (uint)ih * InWidth + (uint)iw : 0];
+                xv[j][b1] = valid ? v : 0;
+            }
+        }
+        // And the weights of output channel idx / 16 at K step idx % 16, idx = flat + 128 j.
+        float wv[4];
+        [unroll] for (uint jw = 0; jw < 4; jw++)
+        {
+            uint idx = flat + jw * T_X * T_Y;
+            uint ch = idx >> 4;
+            uint k = k0 + (idx & 15);
+            bool valid = ch < OutChannels && k < K;
+            float v = Wptr[valid ? ch * K + k : 0];
+            wv[jw] = valid ? v : 0;
+        }
+
+        GroupMemoryBarrierWithGroupSync();
+        [unroll] for (uint js = 0; js < 4; js++)
+        {
+            [unroll] for (uint b2 = 0; b2 < 4; b2++)
+                gsTileX[(tid.y + js * T_Y) * T_POS + tid.x + b2 * T_X] = xv[js][b2];
+        }
+        [unroll] for (uint jt = 0; jt < 4; jt++)
+        {
+            // Output channel ch = y + 4 by goes to slot y * 8 + by of its K row, so a thread reads its 8 weights as 2 float4.
+            uint idx = flat + jt * T_X * T_Y;
+            uint ch = idx >> 4;
+            uint slot = (idx & 15) * T_CH + (ch & 3) * 8 + (ch >> 2);
+            gsTileW[slot >> 2][slot & 3] = wv[jt];
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        [unroll] for (uint kk = 0; kk < T_K; kk++)
+        {
+            float4 x;
+            x.x = gsTileX[kk * T_POS + tid.x];
+            x.y = gsTileX[kk * T_POS + tid.x + T_X];
+            x.z = gsTileX[kk * T_POS + tid.x + 2 * T_X];
+            x.w = gsTileX[kk * T_POS + tid.x + 3 * T_X];
+            float4 w0 = gsTileW[kk * (T_CH / 4) + tid.y * 2];
+            float4 w1 = gsTileW[kk * (T_CH / 4) + tid.y * 2 + 1];
+            acc[0] = mad(x, w0.x, acc[0]);
+            acc[1] = mad(x, w0.y, acc[1]);
+            acc[2] = mad(x, w0.z, acc[2]);
+            acc[3] = mad(x, w0.w, acc[3]);
+            acc[4] = mad(x, w1.x, acc[4]);
+            acc[5] = mad(x, w1.y, acc[5]);
+            acc[6] = mad(x, w1.z, acc[6]);
+            acc[7] = mad(x, w1.w, acc[7]);
+        }
+    }
+
+    [unroll] for (uint by = 0; by < 8; by++)
+    {
+        uint ch = tid.y + by * T_Y;
+        if (ch >= OutChannels)
+            continue;
+        float bias = 0;
+#if defined(USEBIAS)
+        bias = Bptr[ch];
+#endif
+        uint oBase = (n * OutChannels + ch) * outSize;
+        [unroll] for (uint b3 = 0; b3 < 4; b3++)
+        {
+            uint pos = base + tid.x + b3 * T_X;
+            if (posValid[b3])
+                Optr[oBase + pos] = max(acc[by][b3] + bias, MinValue);
+        }
+    }
+}
+#endif

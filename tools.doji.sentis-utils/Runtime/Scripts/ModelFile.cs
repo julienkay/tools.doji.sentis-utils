@@ -177,7 +177,7 @@ namespace Doji.AI {
         }
 
         /// <summary>
-        /// Runs the Conv layers with 1 to 4 output channels of the workers created after this with a GPU kernel made
+        /// Runs the Conv layers with 1 to 32 output channels of the workers created after this with GPU kernels made
         /// for them, as <see cref="NarrowConv.Apply"/> does.
         /// </summary>
         /// <returns>The number of replaced layers.</returns>

@@ -7,24 +7,25 @@ using static Unity.InferenceEngine.ComputeTensorData;
 namespace Doji.AI {
 
     /// <summary>
-    /// Runs the 1D and 2D Conv layers with 1 to 4 output channels with a GPU kernel made for them.
+    /// Runs the 1D and 2D Conv layers with 1 to 32 output channels with GPU kernels made for them.
     /// </summary>
     /// <remarks>
     /// On the GPU, a thread group of Inference Engine's Conv computes 64 output channels. A Conv with 3 output channels,
     /// such as the last Conv of a VAE decoder or of an upscaler, throws away most of that work, and can take as long as
-    /// a Conv with many more output channels. <see cref="Apply"/> replaces each Conv with at most 4 output channels and
-    /// one group with <c>NarrowConv</c>. On the GPU it computes all output channels of a position in one thread. It
-    /// has no dispatch limit at large sizes. On the CPU, and for a large kernel, stride or dilation, it runs
-    /// Inference Engine's Conv.
+    /// a Conv with many more output channels. A Conv with 32 output channels, such as in the dense blocks of an ESRGAN
+    /// upscaler, throws away half. <see cref="Apply"/> replaces each Conv with at most 32 output channels and one group
+    /// with <c>NarrowConv</c>. On the GPU, with 1 to 4 output channels, it computes all output channels of a position
+    /// in one thread; with 5 to 32, it computes tiles of 32 output channels. It has no dispatch limit at large sizes.
+    /// On the CPU it runs Inference Engine's Conv.
     /// </remarks>
     public static class NarrowConv {
 
         /// <summary>The most output channels of a Conv that <see cref="Apply"/> replaces.</summary>
-        public const int MaxOutputChannels = 4;
+        public const int MaxOutputChannels = 32;
 
         /// <summary>
-        /// Replaces each 1D and 2D Conv of <paramref name="model"/> with 1 to 4 output channels and one group with a
-        /// layer that runs a GPU kernel made for them. The Conv layers that <see cref="LargeConv.Apply"/> replaced count
+        /// Replaces each 1D and 2D Conv of <paramref name="model"/> with 1 to 32 output channels and one group with a
+        /// layer that runs GPU kernels made for them. The Conv layers that <see cref="LargeConv.Apply"/> replaced count
         /// too. Apply it before a worker is created. Do not save the model with <c>ModelWriter</c>.
         /// </summary>
         /// <returns>The number of replaced layers.</returns>
@@ -59,7 +60,16 @@ namespace Doji.AI {
                 return false;
             }
             var shape = ConstantShape(model, inputs[1], 4);
-            return shape.HasValue && (shape.Value.rank == 3 || shape.Value.rank == 4) && shape.Value[0] <= MaxOutputChannels;
+            return shape.HasValue && (shape.Value.rank == 3 || shape.Value.rank == 4) && Narrow(shape.Value[0], shape.Value.Length(2));
+        }
+
+        /// <summary>
+        /// Whether the kernels of <c>NarrowConv</c> are faster than Inference Engine's for a Conv with these output
+        /// channels and kernel positions: 1 to 4 output channels, or 5 to 32 with a kernel larger than 1 x 1. A 1 x 1
+        /// Conv with 5 to 32 output channels is bound by memory, and Inference Engine's Conv is as fast.
+        /// </summary>
+        internal static bool Narrow(int outputChannels, int kernelSize) {
+            return outputChannels <= 4 || (outputChannels <= MaxOutputChannels && kernelSize > 1);
         }
 
         /// <summary>The shape of the constant at <paramref name="index"/>, or behind a few Cast layers; null if it is not a constant.</summary>
@@ -87,7 +97,7 @@ namespace Doji.AI {
 namespace Unity.InferenceEngine.Layers {
 
     /// <summary>
-    /// The Conv layer of Inference Engine, with a GPU kernel for 1D and 2D Conv with 1 to 4 output channels and one
+    /// The Conv layer of Inference Engine, with GPU kernels for 1D and 2D Conv with 1 to 32 output channels and one
     /// group (see <see cref="Doji.AI.NarrowConv"/>).
     /// </summary>
     [Operator(category = "Custom")]
@@ -106,7 +116,13 @@ namespace Unity.InferenceEngine.Layers {
         /// <summary>The groupshared floats of the kernel for the input tiles and for the float4 weights.</summary>
         private const int TileValues = 5120, MaxWeights = 256;
 
-        private static ComputeFunction s_Fn2D, s_Fn1D;
+        /// <summary>The most output channels of the kernels with one thread per position.</summary>
+        private const int MaxThreadChannels = 4;
+
+        /// <summary>The tiled kernel: 32 x 4 threads, 128 output positions per thread group.</summary>
+        private const int TiledThreadsX = 32, TiledThreadsY = 4, TiledPositions = 128, TiledGroupsX = 32768;
+
+        private static ComputeFunction s_Fn2D, s_Fn1D, s_FnTiled, s_FnTiled3x3;
         private static LocalKeyword s_UseBias;
         private static readonly int XID = Shader.PropertyToID("Xptr"), WID = Shader.PropertyToID("Wptr"),
             BID = Shader.PropertyToID("Bptr"), OID = Shader.PropertyToID("Optr"),
@@ -118,7 +134,7 @@ namespace Unity.InferenceEngine.Layers {
             PadYID = Shader.PropertyToID("PadY"), PadXID = Shader.PropertyToID("PadX"),
             DilationYID = Shader.PropertyToID("DilationY"), DilationXID = Shader.PropertyToID("DilationX"),
             ChunkChannelsID = Shader.PropertyToID("ChunkChannels"), TileHeightID = Shader.PropertyToID("TileHeight"),
-            TileWidthID = Shader.PropertyToID("TileWidth"), MinValueID = Shader.PropertyToID("MinValue");
+            TileWidthID = Shader.PropertyToID("TileWidth"), GroupsXID = Shader.PropertyToID("GroupsX"), MinValueID = Shader.PropertyToID("MinValue");
 
         internal static PartialTensor InferPartial(PartialTensor X, PartialTensor W, PartialTensor B, AutoPad autoPad,
             int[] dilations, int group, int[] pads, int[] strides, int[] kernelShape, FusableActivation fusedActivation) {
@@ -155,8 +171,10 @@ namespace Unity.InferenceEngine.Layers {
             long tileHeight = (threadsY - 1L) * strideY + (kernelHeight - 1L) * dilationY + 1;
             long tileWidth = (4L * threadsX - 1) * strideX + (kernelWidth - 1L) * dilationX + 1;
             long chunk = Math.Min(X.shape[1], Math.Min(TileValues / (tileHeight * tileWidth), MaxWeights / (kernelHeight * kernelWidth)));
-            bool fits = group == 1 && numSpatialDims <= 2 && O.shape[1] <= Doji.AI.NarrowConv.MaxOutputChannels && chunk >= 1
-                && O.shape[0] <= LargeConvKernels.MaxGroups;
+            bool fits = group == 1 && numSpatialDims <= 2 && O.shape[0] <= LargeConvKernels.MaxGroups
+                && Doji.AI.NarrowConv.Narrow(O.shape[1], W.shape.Length(2));
+            // One thread per position for 1 to 4 output channels when the input tile fits; else the tiled kernel.
+            bool perThread = O.shape[1] <= MaxThreadChannels && chunk >= 1;
             if (ctx.backend is not GPUComputeBackend gpu || !fits) {
                 if (ctx.backend is GPUComputeBackend largeGpu && LargeConvKernels.ExceedsDispatchLimit(O.shape)) {
                     LargeConvKernels.Conv(largeGpu, X, W, B, O, group, stridesSpan, padsSpan, dilationsSpan, fusedActivation);
@@ -170,9 +188,13 @@ namespace Unity.InferenceEngine.Layers {
                 var shader = Resources.Load<ComputeShader>("ComputeShaders/Compute.Shaders.NarrowConv");
                 s_Fn2D = new ComputeFunction(shader, "NarrowConv2D");
                 s_Fn1D = new ComputeFunction(shader, "NarrowConv1D");
+                s_FnTiled = new ComputeFunction(shader, "NarrowConvTiled");
+                s_FnTiled3x3 = new ComputeFunction(shader, "NarrowConvTiled3x3");
                 s_UseBias = new LocalKeyword(shader, "USEBIAS");
             }
-            var fn = twoD ? s_Fn2D : s_Fn1D;
+            var fn = perThread ? (twoD ? s_Fn2D : s_Fn1D)
+                : kernelHeight == 3 && kernelWidth == 3 ? s_FnTiled3x3
+                : s_FnTiled;
             var cb = gpu.GetCommandBuffer();
             cb.SetTensorAsBuffer(fn, XID, Pin(X));
             cb.SetTensorAsBuffer(fn, WID, Pin(W));
@@ -199,6 +221,14 @@ namespace Unity.InferenceEngine.Layers {
             cb.SetComputeIntParam(fn.shader, TileWidthID, (int)tileWidth);
             cb.SetComputeIntParam(fn.shader, ChunkChannelsID, (int)chunk);
             cb.SetComputeFloatParam(fn.shader, MinValueID, fusedActivation == FusableActivation.Relu ? 0f : float.MinValue);
+
+            if (!perThread) {
+                int tiles = ComputeHelper.IDivC(outHeight * outWidth, TiledPositions);
+                int tilesX = Math.Min(tiles, TiledGroupsX);
+                cb.SetComputeIntParam(fn.shader, GroupsXID, tilesX);
+                cb.Dispatch(fn, tilesX * TiledThreadsX, ComputeHelper.IDivC(tiles, tilesX) * TiledThreadsY, O.shape[0]);
+                return;
+            }
 
             int groupsX = ComputeHelper.IDivC(outWidth, 4 * threadsX);
             int groupsY = ComputeHelper.IDivC(outHeight, threadsY);

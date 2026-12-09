@@ -48,7 +48,7 @@ namespace Doji.AI {
         /// <summary>Replace the Resize layers with the faster GPU kernel of <see cref="FunctionalResize"/>.</summary>
         public bool FastResize { get; set; }
 
-        /// <summary>Run the Conv layers with 1 to 4 output channels with a GPU kernel made for them (<see cref="Doji.AI.NarrowConv"/>).</summary>
+        /// <summary>Run the Conv layers with 1 to 32 output channels with GPU kernels made for them (<see cref="Doji.AI.NarrowConv"/>).</summary>
         public bool NarrowConv { get; set; }
 
         /// <summary>Let the Conv and ConvTranspose layers run on the GPU at any output size (<see cref="Doji.AI.LargeConv"/>).</summary>
@@ -104,7 +104,7 @@ namespace Doji.AI {
         public int ZeroCopyViews;
         /// <summary>Conv and ConvTranspose layers replaced.</summary>
         public int Convs;
-        /// <summary>Conv layers with 1 to 4 output channels replaced.</summary>
+        /// <summary>Conv layers with 1 to 32 output channels replaced.</summary>
         public int NarrowConvs;
 
         public override string ToString() =>

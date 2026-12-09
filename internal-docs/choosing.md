@@ -41,7 +41,7 @@ Decode runs hundreds of small layers per token, so the number of layers matters 
 | GroupNorm, GroupNorm + SiLU | `Fused.GroupNorm(input, scale, bias, groups, epsilon, silu)` | [Fused](fused.md) |
 | Nearest or bilinear upsample | `FunctionalResize.Interpolate` (graph in code), `FunctionalResize.UseFastResize` (loaded model) | [Dispatch audit](dispatch-audit.md) |
 | Pixel shuffle, DepthToSpace | `FunctionalReshape.PixelShuffle` (torch order), `FunctionalReshape.DepthToSpace` (ONNX DCR) | [Dispatch audit](dispatch-audit.md) |
-| Conv with 1 to 4 output channels (conv_out of a VAE decoder, last Conv of an upscaler) | `NarrowConv.Apply`, `ModelFile.UseNarrowConv`: 6 to 7 times faster on the GPU | [Dispatch audit](dispatch-audit.md) |
+| Conv with 1 to 32 output channels (conv_out of a VAE decoder, last Conv of an upscaler, dense blocks of ESRGAN) | `NarrowConv.Apply`, `ModelFile.UseNarrowConv`: 6 to 7 times faster on the GPU with 1 to 4 output channels, 1.4 times with 32 (3 x 3) | [Dispatch audit](dispatch-audit.md) |
 | Conv or ConvTranspose with more than 4194240 output positions (2048 x 2048) | `LargeConv.Apply`, `ModelFile.UseLargeConv` | [Dispatch audit](dispatch-audit.md) |
 | Large images | Process in tiles that keep every op under the limits below | [Dispatch audit](dispatch-audit.md) |
 
