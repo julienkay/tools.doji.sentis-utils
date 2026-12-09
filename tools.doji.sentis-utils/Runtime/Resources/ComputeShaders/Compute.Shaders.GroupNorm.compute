@@ -1,0 +1,143 @@
+#pragma kernel GroupNormPartial
+#pragma kernel GroupNormStats
+#pragma kernel GroupNormApply
+
+// FusedGroupNormalization of sentis-utils: nn.GroupNorm (and optionally SiLU) of an (N, C, ...) tensor in three
+// dispatches. The values of group g of item n are one contiguous segment of SegmentLength = C / groups * spatial
+// values; segment s = n * groups + g.
+// 1. GroupNormPartial: the mean and M2 (sum of squared differences from the mean) of each chunk of ChunkLength values
+//    of a segment. Group index = segment * Chunks + chunk.
+// 2. GroupNormStats: one group per segment combines its chunks (Chan et al.) to the mean and 1 / sqrt(var + eps).
+// 3. GroupNormApply: O = (X - mean) * rstd * S[c] + B[c], then O * sigmoid(O) if Silu.
+
+StructuredBuffer<float> Xptr;
+StructuredBuffer<float> Sptr;
+StructuredBuffer<float> Bptr;
+RWStructuredBuffer<float> Optr;
+RWStructuredBuffer<float> Pptr;
+RWStructuredBuffer<float> Statptr;
+uint SegmentLength, ChunkLength, Chunks, Segments, Length, Spatial, Channels, GroupsX, Silu;
+float Epsilon;
+
+#define THREADS 256
+#define ITEMS 16
+
+groupshared float s_Count[THREADS];
+groupshared float s_Mean[THREADS];
+groupshared float s_M2[THREADS];
+
+// Combines the statistics of thread t + stride into those of thread t.
+void Combine(uint t, uint stride)
+{
+    float na = s_Count[t], nb = s_Count[t + stride];
+    float n = na + nb;
+    if (nb > 0 && n > 0)
+    {
+        float delta = s_Mean[t + stride] - s_Mean[t];
+        s_Mean[t] = s_Mean[t] + delta * (nb / n);
+        s_M2[t] = s_M2[t] + s_M2[t + stride] + delta * delta * (na * nb / n);
+        s_Count[t] = n;
+    }
+}
+
+void Reduce(uint t)
+{
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for (uint stride = THREADS / 2; stride > 0; stride >>= 1)
+    {
+        if (t < stride)
+            Combine(t, stride);
+        GroupMemoryBarrierWithGroupSync();
+    }
+}
+
+[numthreads(THREADS, 1, 1)]
+void GroupNormPartial(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+{
+    uint index = group.y * GroupsX + group.x;
+    uint t = thread.x;
+    if (index >= Segments * Chunks)
+        return;
+    uint segment = index / Chunks, chunk = index % Chunks;
+    uint begin = chunk * ChunkLength;
+    uint end = min(begin + ChunkLength, SegmentLength);
+    uint base = segment * SegmentLength;
+    float values[ITEMS];
+    float count = 0, sum = 0;
+    [unroll]
+    for (uint i = 0; i < ITEMS; i++)
+    {
+        uint j = begin + t + i * THREADS;
+        values[i] = j < end ? Xptr[base + j] : 0;
+        if (j < end)
+        {
+            sum += values[i];
+            count += 1;
+        }
+    }
+    float mean = count > 0 ? sum / count : 0;
+    float m2 = 0;
+    [unroll]
+    for (uint k = 0; k < ITEMS; k++)
+    {
+        if (begin + t + k * THREADS < end)
+        {
+            float d = values[k] - mean;
+            m2 += d * d;
+        }
+    }
+    s_Count[t] = count;
+    s_Mean[t] = mean;
+    s_M2[t] = m2;
+    Reduce(t);
+    if (t == 0)
+    {
+        Pptr[index * 2] = s_Mean[0];
+        Pptr[index * 2 + 1] = s_M2[0];
+    }
+}
+
+[numthreads(THREADS, 1, 1)]
+void GroupNormStats(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+{
+    uint segment = group.y * GroupsX + group.x;
+    uint t = thread.x;
+    if (segment >= Segments)
+        return;
+    float count = 0, mean = 0, m2 = 0;
+    for (uint chunk = t; chunk < Chunks; chunk += THREADS)
+    {
+        float nb = (float)(min((chunk + 1) * ChunkLength, SegmentLength) - chunk * ChunkLength);
+        float meanB = Pptr[(segment * Chunks + chunk) * 2];
+        float m2B = Pptr[(segment * Chunks + chunk) * 2 + 1];
+        float n = count + nb;
+        float delta = meanB - mean;
+        mean += delta * (nb / n);
+        m2 += m2B + delta * delta * (count * nb / n);
+        count = n;
+    }
+    s_Count[t] = count;
+    s_Mean[t] = mean;
+    s_M2[t] = m2;
+    Reduce(t);
+    if (t == 0)
+    {
+        Statptr[segment * 2] = s_Mean[0];
+        Statptr[segment * 2 + 1] = rsqrt(s_M2[0] / (float)SegmentLength + Epsilon);
+    }
+}
+
+[numthreads(THREADS, 1, 1)]
+void GroupNormApply(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+{
+    uint i = (group.y * GroupsX + group.x) * THREADS + thread.x;
+    if (i >= Length)
+        return;
+    uint segment = i / SegmentLength;
+    uint c = (i / Spatial) % Channels;
+    float y = (Xptr[i] - Statptr[segment * 2]) * Statptr[segment * 2 + 1] * Sptr[c] + Bptr[c];
+    if (Silu != 0)
+        y = y / (1.0f + exp(-y));
+    Optr[i] = y;
+}

@@ -429,6 +429,20 @@ namespace Doji.AI {
             return FunctionalLayer.BiasGeluTanh(input, bias);
         }
 
+        /// <summary>
+        /// <c>nn.GroupNorm</c> of <paramref name="groups"/> groups, optionally followed by SiLU, in one layer, as the
+        /// norms of the resnet blocks of diffusion VAEs and UNets: each group of channels is normalized by its mean and
+        /// variance over its channels and all positions, then scaled and shifted per channel.
+        /// </summary>
+        /// <param name="input">(N, C, ...), float; C a multiple of <paramref name="groups"/>.</param>
+        /// <param name="scale">The weight of the norm, (C).</param>
+        /// <param name="bias">The bias of the norm, (C).</param>
+        /// <param name="silu">Apply <c>x * sigmoid(x)</c> to the result.</param>
+        public static FunctionalTensor GroupNorm(FunctionalTensor input, FunctionalTensor scale, FunctionalTensor bias, int groups,
+            float epsilon, bool silu = false) {
+            return FunctionalLayer.FusedGroupNormalization(input, scale, bias, groups, epsilon, silu);
+        }
+
         internal static unsafe float* Data(Tensor<float> tensor) {
             var data = CPUTensorData.Pin(tensor);
             data.CompleteAllPendingOperations();

@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 - `Fused.BiasGeluTanh` adds a bias and applies the GELU with the tanh approximation (`gelu(approximate="tanh")` of PyTorch) in one layer. `Functional.Gelu` is the exact form.
 
+- `Fused.GroupNorm` applies `nn.GroupNorm`, and optionally SiLU after it, in one layer, as the norms of the resnet blocks of diffusion VAEs and UNets. Built from Inference Engine layers, the same work takes a Reshape, an InstanceNorm, a Reshape, a Mul, an Add and a Swish, each a full pass over the tensor.
+
 - `WorkerUtils.TryReleaseActivations` frees the memory of a worker's tensors and buffer pool, except its weights and the inputs the caller set. A worker of `ModelFile.CreateWorker` that is kept for later runs then holds only its weights, and the next run needs no weight upload.
 
 - `BlockQuant.IntegerDotProducts` turns the integer kernels of `BlockQuant.MatMul` on or off (see Changed).
