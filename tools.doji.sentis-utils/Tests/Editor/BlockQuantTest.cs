@@ -574,7 +574,7 @@ namespace Doji.AI.Editor.Tests {
 
         /// <summary>
         /// The tiled GPU kernels with integer dot products (Dp4aTiled*), for many rows of input, on Direct3D 12 and
-        /// Vulkan. M and N are not multiples of the tile of 64, and k holds more than one chunk of 64 values of each
+        /// Vulkan, with tiles of 64 rows (17 rows) and 128 rows (70, 130). M and N are not multiples of the tiles, and k holds more than one chunk of 64 values of each
         /// super-block.
         /// </summary>
         [Test]

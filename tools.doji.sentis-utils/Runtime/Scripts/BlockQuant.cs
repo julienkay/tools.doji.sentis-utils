@@ -284,6 +284,13 @@ namespace Unity.InferenceEngine.Layers {
 
         private static ComputeFunction s_QuantizeRows;
         private static readonly ComputeFunction[] s_Dp4aTiled = new ComputeFunction[FormatCount];
+        private static readonly ComputeFunction[] s_Dp4aTiledTall = new ComputeFunction[FormatCount];
+
+        /// <summary>
+        /// Rows of the output tile of the tiled integer kernels, for more than 64 rows of input: 128 (Dp4aTiledTall*,
+        /// which decode each column of the weight once for twice as many rows) or 64.
+        /// </summary>
+        internal static int Dp4aTileRows = 128;
 
         internal static bool UsesDp4aTiled(BlockQuantFormat format, int m, int k) =>
             UseDp4a && UseDp4aTiled && format is BlockQuantFormat.Q4_K or BlockQuantFormat.Q5_K or BlockQuantFormat.Q6_K or BlockQuantFormat.Q8_0 &&
@@ -292,7 +299,7 @@ namespace Unity.InferenceEngine.Layers {
         /// <summary>
         /// Many rows of input with integer dot products: the rows are quantized to int8 in blocks of 32 values into a
         /// temporary tensor (M x K / 4 words of values, then the scales and the scaled sums), then each group computes a
-        /// tile of 64 x 64 outputs. As mul_mat_q of llama.cpp.
+        /// tile of 128 (or 64) x 64 outputs. As mul_mat_q of llama.cpp.
         /// </summary>
         private static bool TryMatMulDp4aTiled(ExecutionContext ctx, GPUComputeBackend gpu, BlockQuantFormat format, Tensor<float> input,
             Tensor<int> weight, Tensor<float> output, int m, int k, int n) {
@@ -300,7 +307,11 @@ namespace Unity.InferenceEngine.Layers {
                 return false;
             }
             s_QuantizeRows ??= new ComputeFunction(s_Dp4aShader, "QuantizeRowsQ8_1");
-            var fn = s_Dp4aTiled[(int)format] ??= new ComputeFunction(s_Dp4aShader, $"Dp4aTiled{format}");
+            bool tall = Dp4aTileRows == 128 && m > 64;
+            var fn = tall
+                ? s_Dp4aTiledTall[(int)format] ??= new ComputeFunction(s_Dp4aShader, $"Dp4aTiledTall{format}")
+                : s_Dp4aTiled[(int)format] ??= new ComputeFunction(s_Dp4aShader, $"Dp4aTiled{format}");
+            int tileRows = tall ? 128 : 64;
             var qx = ctx.storage.AllocateTensor(new TensorShape(m * (k / 4 + 2 * (k / 32))), DataType.Int, BackendType.GPUCompute) as Tensor<int>;
             var cb = gpu.GetCommandBuffer();
             cb.SetComputeIntParam(s_QuantizeRows.shader, MID, m);
@@ -314,7 +325,7 @@ namespace Unity.InferenceEngine.Layers {
             cb.SetTensorAsBuffer(fn, QXID, Pin(qx));
             cb.SetTensorAsBuffer(fn, WID, Pin(weight));
             cb.SetTensorAsBuffer(fn, OID, Pin(output));
-            cb.DispatchCompute(fn.shader, fn.kernelIndex, (n + 63) / 64, (m + 63) / 64, 1);
+            cb.DispatchCompute(fn.shader, fn.kernelIndex, (n + 63) / 64, (m + tileRows - 1) / tileRows, 1);
             ctx.storage.Dispose(qx);
             return true;
         }

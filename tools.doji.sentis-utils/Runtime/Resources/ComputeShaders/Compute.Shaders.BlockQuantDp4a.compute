@@ -34,6 +34,10 @@
 #pragma kernel Dp4aTiledQ5_K
 #pragma kernel Dp4aTiledQ6_K
 #pragma kernel Dp4aTiledQ8_0
+#pragma kernel Dp4aTiledTallQ4_K
+#pragma kernel Dp4aTiledTallQ5_K
+#pragma kernel Dp4aTiledTallQ6_K
+#pragma kernel Dp4aTiledTallQ8_0
 
 StructuredBuffer<float> Xptr;
 StructuredBuffer<uint> Wptr;
@@ -485,23 +489,26 @@ void TileScalesQ8_0(uint n, uint k0, out float4 d, out float2 m)
     m = 0;
 }
 
-// Group (x, y) computes outputs n0 .. n0 + 63 of rows m0 .. m0 + 63, with 8 x 8 threads. Thread (tx, ty) computes rows
-// 4 ty .. 4 ty + 3 and 32 + 4 ty .. + 3, and the same columns of tx, as the float tiled kernels. For each chunk of 64
-// values of k (two sub-blocks of 32), the group writes the int8 values of X and of W to groupshared memory, 4 rows or
-// 4 columns per uint4, with the scales of each row and column. A thread then adds 8 x 8 dot products of 4 int8 pairs
-// per word of k into ints, and applies the scales once per GROUP values (32, or 16 for the formats with a scale per
-// 16 values): d_x d_w sum(q_x q_w), and - (d_x sum(q_x)) m_w once per 32 values for the formats with mins.
+// Group (x, y) computes outputs n0 .. n0 + 63 of rows m0 .. m0 + QM - 1 (QM = 64 MY), with 8 x 8 MY threads. Thread
+// (tx, ty) computes rows 4 ty .. 4 ty + 3 and QM / 2 + 4 ty .. + 3, and columns 4 tx .. 4 tx + 3 and 32 + 4 tx .. + 3.
+// For each chunk of 64 values of k (two sub-blocks of 32), the group writes the int8 values of X and of W to
+// groupshared memory, 4 rows or 4 columns per uint4, with the scales of each row and column. A thread then adds 8 x 8
+// dot products of 4 int8 pairs per word of k into ints, and applies the scales once per GROUP values (32, or 16 for the
+// formats with a scale per 16 values): d_x d_w sum(q_x q_w), and - (d_x sum(q_x)) m_w once per 32 values for the
+// formats with mins. A taller tile (MY = 2) decodes each column of W once for twice as many rows.
 #define QTILE 64
 #define QROW (QTILE / 4 + 1)
-groupshared uint4 qTileX[16 * QROW];
 groupshared uint4 qTileW[16 * QROW];
-groupshared float qXd[2 * QTILE], qXs[2 * QTILE], qWd[4 * QTILE], qWm[2 * QTILE];
+groupshared float qWd[4 * QTILE], qWm[2 * QTILE];
+groupshared uint4 qTileX1[16 * (16 + 1)], qTileX2[16 * (32 + 1)];
+groupshared float qXd1[2 * 64], qXs1[2 * 64], qXd2[2 * 128], qXs2[2 * 128];
 
-#define DP4A_TILED(FORMAT, GROUP, MINS) \
-[numthreads(8, 8, 1)] \
-void Dp4aTiled##FORMAT(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID, uint tid : SV_GroupIndex) \
+#define DP4A_TILED(NAME, FORMAT, GROUP, MINS, MY, TX, XD, XS) \
+[numthreads(8, 8 * MY, 1)] \
+void NAME(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID, uint tid : SV_GroupIndex) \
 { \
-    uint n0 = groupID.x * QTILE, m0 = groupID.y * QTILE; \
+    const uint QM = 64 * MY, XROW = 16 * MY + 1; \
+    uint n0 = groupID.x * QTILE, m0 = groupID.y * QM; \
     uint i, j, h; \
     float4 acc[8][2]; \
     [unroll] for (i = 0; i < 8; i++) { acc[i][0] = 0; acc[i][1] = 0; } \
@@ -516,29 +523,30 @@ void Dp4aTiled##FORMAT(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThre
             uint4 q; \
             [unroll] for (i = 0; i < 4; i++) \
             { \
-                uint m = m0 + 4 * (xr4 + 4 * h) + i; \
+                uint m = m0 + 4 * (xr4 + 4 * MY * h) + i; \
                 q[i] = m < M ? QXptr[m * (K / 4) + k0 / 4 + xw] : 0; \
             } \
-            qTileX[xw * QROW + xr4 + 4 * h] = q; \
+            TX[xw * XROW + xr4 + 4 * MY * h] = q; \
         } \
         { \
             uint m = m0 + tid; \
             bool inside = m < M; \
-            qXd[tid] = inside ? asfloat(QXptr[sx + m * (K / 32) + kb]) : 0; \
-            qXd[QTILE + tid] = inside ? asfloat(QXptr[sx + m * (K / 32) + kb + 1]) : 0; \
-            qXs[tid] = inside ? asfloat(QXptr[ss + m * (K / 32) + kb]) : 0; \
-            qXs[QTILE + tid] = inside ? asfloat(QXptr[ss + m * (K / 32) + kb + 1]) : 0; \
+            XD[tid] = inside ? asfloat(QXptr[sx + m * (K / 32) + kb]) : 0; \
+            XD[QM + tid] = inside ? asfloat(QXptr[sx + m * (K / 32) + kb + 1]) : 0; \
+            XS[tid] = inside ? asfloat(QXptr[ss + m * (K / 32) + kb]) : 0; \
+            XS[QM + tid] = inside ? asfloat(QXptr[ss + m * (K / 32) + kb + 1]) : 0; \
         } \
-        [unroll] for (h = 0; h < 2; h++) \
+        [unroll] for (h = 0; h < 2 / MY; h++) \
         { \
             uint4 lo, hi; \
             [unroll] for (i = 0; i < 4; i++) \
             { \
-                TileW##FORMAT(min(n0 + 4 * (wc4 + 8 * h) + i, N - 1), k0, ww, lo[i], hi[i]); \
+                TileW##FORMAT(min(n0 + 4 * (wc4 + 8 * MY * h) + i, N - 1), k0, ww, lo[i], hi[i]); \
             } \
-            qTileW[ww * QROW + wc4 + 8 * h] = lo; \
-            qTileW[(8 + ww) * QROW + wc4 + 8 * h] = hi; \
+            qTileW[ww * QROW + wc4 + 8 * MY * h] = lo; \
+            qTileW[(8 + ww) * QROW + wc4 + 8 * MY * h] = hi; \
         } \
+        if (tid < QTILE) \
         { \
             float4 d; \
             float2 mn; \
@@ -556,9 +564,10 @@ void Dp4aTiled##FORMAT(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThre
                 [unroll] for (i = 0; i < 8; i++) { sumi[i][0] = 0; sumi[i][1] = 0; } \
                 [unroll] for (uint kw = 0; kw < GROUP / 4; kw++) \
                 { \
-                    uint r = (8 * half + (GROUP / 4) * g + kw) * QROW; \
-                    uint4 a0 = qTileX[r + threadID.y], a1 = qTileX[r + 8 + threadID.y]; \
-                    uint4 b0 = qTileW[r + threadID.x], b1 = qTileW[r + 8 + threadID.x]; \
+                    uint kr = 8 * half + (GROUP / 4) * g + kw; \
+                    uint r = kr * XROW, rw = kr * QROW; \
+                    uint4 a0 = TX[r + threadID.y], a1 = TX[r + 8 * MY + threadID.y]; \
+                    uint4 b0 = qTileW[rw + threadID.x], b1 = qTileW[rw + 8 + threadID.x]; \
                     uint a[8] = { a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w }; \
                     [unroll] for (i = 0; i < 8; i++) \
                     { \
@@ -578,7 +587,7 @@ void Dp4aTiled##FORMAT(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThre
                 float4 wd1 = float4(qWd[c1], qWd[c1 + 1], qWd[c1 + 2], qWd[c1 + 3]); \
                 [unroll] for (i = 0; i < 8; i++) \
                 { \
-                    float xd = qXd[QTILE * half + 4 * threadID.y + i % 4 + (i / 4) * (QTILE / 2)]; \
+                    float xd = XD[QM * half + 4 * threadID.y + i % 4 + (i / 4) * (QM / 2)]; \
                     acc[i][0] += (float4)sumi[i][0] * (xd * wd0); \
                     acc[i][1] += (float4)sumi[i][1] * (xd * wd1); \
                 } \
@@ -590,7 +599,7 @@ void Dp4aTiled##FORMAT(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThre
                 float4 wm1 = float4(qWm[c1], qWm[c1 + 1], qWm[c1 + 2], qWm[c1 + 3]); \
                 [unroll] for (i = 0; i < 8; i++) \
                 { \
-                    float xs = qXs[QTILE * half + 4 * threadID.y + i % 4 + (i / 4) * (QTILE / 2)]; \
+                    float xs = XS[QM * half + 4 * threadID.y + i % 4 + (i / 4) * (QM / 2)]; \
                     acc[i][0] -= xs * wm0; \
                     acc[i][1] -= xs * wm1; \
                 } \
@@ -600,7 +609,7 @@ void Dp4aTiled##FORMAT(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThre
     } \
     [unroll] for (i = 0; i < 8; i++) \
     { \
-        uint m = m0 + 4 * threadID.y + i % 4 + (i / 4) * (QTILE / 2); \
+        uint m = m0 + 4 * threadID.y + i % 4 + (i / 4) * (QM / 2); \
         if (m < M) \
         { \
             [unroll] for (j = 0; j < 8; j++) \
@@ -612,7 +621,11 @@ void Dp4aTiled##FORMAT(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThre
     } \
 }
 
-DP4A_TILED(Q4_K, 32, true)
-DP4A_TILED(Q5_K, 32, true)
-DP4A_TILED(Q6_K, 16, false)
-DP4A_TILED(Q8_0, 32, false)
+#define DP4A_TILED_KERNELS(FORMAT, GROUP, MINS) \
+    DP4A_TILED(Dp4aTiled##FORMAT, FORMAT, GROUP, MINS, 1, qTileX1, qXd1, qXs1) \
+    DP4A_TILED(Dp4aTiledTall##FORMAT, FORMAT, GROUP, MINS, 2, qTileX2, qXd2, qXs2)
+
+DP4A_TILED_KERNELS(Q4_K, 32, true)
+DP4A_TILED_KERNELS(Q5_K, 32, true)
+DP4A_TILED_KERNELS(Q6_K, 16, false)
+DP4A_TILED_KERNELS(Q8_0, 32, false)
