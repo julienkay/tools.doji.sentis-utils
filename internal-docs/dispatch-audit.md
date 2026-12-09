@@ -1,0 +1,79 @@
+# Dispatch audit
+
+How the GPU kernels of Inference Engine map work to thread groups, where that breaks above a size, and where it is slow. Read from the source of `com.unity.ai.inference` (`Runtime/Core/Backends/GPUCompute/GPUCompute.cs`, `Compute.Backend.gen.cs` and the compute shaders in `Runtime/Core/Resources/Sentis/ComputeShaders/`). Timings are in [Measurements](#measurements).
+
+## The two ways Inference Engine dispatches
+
+- **Split.** `UnrolledDispatch` and `UnrolledDispatchFast` (`CommandBufferHelper.cs`) treat the work as one flat range of threads and spread the thread groups over X and Y, so no axis has more than 65535 groups. The elementwise ops of `Compute.Backend.gen.cs`, `Split`, `MemCopy` and `MemSet` split the same way by hand. These ops have no size limit.
+- **Plain.** `cb.Dispatch(fn, x, y, z)` divides each axis by the thread group size and dispatches. Above 65535 groups on an axis it logs only a warning ("Exceeded safe compute dispatch group count limit per dimension"). The dispatch then does not run, and the output keeps whatever the buffer held. The reductions of `Compute.Backend.gen.cs` check the limit and fall back to a split kernel; the ops below do not.
+
+## Ops that break above a size
+
+The limit is 65535 groups on one axis. "Fails above" is the size at which that axis reaches 65536 groups.
+
+| Op (kernel) | Thread group | Axes (X, Y, Z) | Fails above | Who hits it |
+|---|---|---|---|---|
+| DepthToSpace (`DepthToSpace*`), SpaceToDepth, RoiAlign | 8 x 8 x 1 | N C, H W, 1 | 524280 output pixels (768 x 768) | Pixel shuffle in upscalers and VAE decoders. Confirmed: wrong output. `LargeDepthToSpace` replaces it. |
+| ScaleBias, BatchNormalization | 8 x 8 x 1 | H W, C / 4, N | 524280 pixels per channel | BatchNorm or a fused scale and bias at high resolution |
+| LayerNormalization, InstanceNormalization (the mean and variance pass, `AverageVariancePoolReduce` and `GlobalAverageVariancePool`) | 1 x 64 x 1 | rows, length / 4, 1 | 65535 rows (LayerNorm: tokens; InstanceNorm: N C) | LayerNorm over more than 65535 tokens, for example the video tokens of a video DiT |
+| LayerNormalization, RMSNormalization (tail) | 8 x 8 x 1 | axis, rows, 1 | 524280 rows | Same models, after the limit above |
+| Conv (`Conv*_Generic`, `Conv*_1x1_Generic`), ConvTranspose generic | 16 x 8 x 1, 4 pixels per thread | H W / 4, C out, N | 4194240 output pixels (2048 x 2048) | Convolutions at 4K output, for example the last layers of an upscaler |
+| Upsample 1D and 2D (`Upsample*`, Resize) | 1 x 8 x 8 | N C, H, W | 65535 channels | Unlikely |
+| ScatterND | 8 x 16 x 1 | slice length, indices, 1 | 524280 values per slice | Unlikely |
+| TopK | 8 x 8 x 1 | inner, outer, 1 | 524280 rows | Unlikely |
+| Transpose2D | 16 x 16 x 1 | W, H, 1 | 1048560 rows or columns | Unlikely |
+
+## Ops that are slow by layout
+
+A warp is 32 threads in the order X, then Y, then Z of the group. A write is fast when the 32 threads of a warp write 32 neighboring values.
+
+- **DepthToSpace.** X is the channel, Y is the pixel. A warp of an 8 x 8 group covers 8 channels x 4 pixels, so it writes 8 pieces of 16 bytes, each H W values apart. With 3 output channels (an RGB pixel shuffle), 5 of the 8 X threads have no work. `LargeDepthToSpace` puts the pixel innermost: one thread per output value, in output order.
+- **Upsample2D.** The group is 1 x 8 x 8 over (N C, H, W): a warp covers 8 rows x 4 columns, so it writes 8 pieces of 16 bytes. A layout with W on X writes 128 neighboring bytes.
+- **InstanceNormalization.** The mean and variance pass reduces 256 values per group of 64 threads, in passes, until one group is left per channel. A GroupNorm with 32 groups gives only 32 rows, so the last passes keep only 32 groups busy.
+- **Transpose (not 2D) and Slice.** One thread per output value, with rank-8 index math; the read side is not coalesced. This is expected for a general gather; a fused or 2D path is faster where the pattern is known.
+
+## Fixes in sentis-utils
+
+- **`LargeDepthToSpace`** (`FunctionalReshape.DepthToSpace`, `FunctionalReshape.PixelShuffle`): one thread per output value, in output order, and thread groups over two axes. No size limit, and 2 to 3x faster.
+- **`Resize2D`** (`FunctionalResize.Interpolate`, and `FunctionalResize.UseFastResize` for a loaded model): the same layout for the 2D Resize, with the scale, bias and rounding of Inference Engine (`OpsUtils.GetScaleAndBias`), so the output is the same. Other ranks, a resize of N or C, and the CPU backend run Inference Engine's Resize.
+
+The pattern of both: `index = (group.y * GroupsX + group.x) * 256 + thread`, with `GroupsX` at most 32768, then the output coordinates from the index. Neighboring threads write neighboring values, and a dispatch of any size stays under 65535 groups per axis.
+
+## Measurements
+
+One op per model, on the GPU backend, 20 runs per sync, median of 5. GB/s counts one read of the input and one write of the output; a norm reads its input twice, so it moves more than shown. The copy (`x * 1.5`, split dispatch) is the reference for what the GPU reaches. The raw kernels are compute shaders dispatched outside Inference Engine, with output equal to Inference Engine's (max difference 0). RTX 3060 12 GB, Unity 6000.6.4f1, Direct3D 11, Inference Engine 2.6.1, float32, 2026-12-09. The table shows the first run. Three more runs (two on Direct3D 11, one on Direct3D 12; the second Direct3D 11 run overlapped another Unity process) gave the same picture: Inference Engine's Upsample 40 to 63 GB/s, the raw one-thread-per-output kernel 235 to 249 GB/s; DepthToSpace 45 to 76 GB/s, `LargeDepthToSpace` 131 to 240 GB/s. GroupNorm on 1 x 512 x 128 x 128 varied most, 0.94 to 1.81 ms.
+
+| Op | Shape (input) | Inference Engine | Alternative | Speedup |
+|---|---|---|---|---|
+| Copy (reference) | 1 x 64 x 512 x 512 | 0.455 ms, 295 GB/s | | |
+| DepthToSpace r2 | 1 x 12 x 360 x 360 (RGB 720) | 0.156 ms, 80 GB/s | `LargeDepthToSpace` 0.070 ms, 179 GB/s | 2.2x |
+| DepthToSpace r4 | 1 x 48 x 180 x 180 (RGB 720) | 0.157 ms, 79 GB/s | `LargeDepthToSpace` 0.066 ms, 189 GB/s | 2.4x |
+| DepthToSpace r2 | 1 x 256 x 128 x 128 | 0.430 ms, 78 GB/s | `LargeDepthToSpace` 0.144 ms, 233 GB/s | 3.0x |
+| Upsample nearest 2x | 1 x 512 x 128 x 128 | 2.95 ms, 57 GB/s | raw, one thread per input value 0.531 ms, 316 GB/s | 5.6x |
+| Upsample nearest 2x | 1 x 256 x 256 x 256 | 5.41 ms, 62 GB/s | raw, one thread per output value 1.35 ms, 248 GB/s | 4.0x |
+| Upsample nearest 2x | 1 x 128 x 512 x 512 | 11.0 ms, 61 GB/s | raw, one thread per output value 2.71 ms, 248 GB/s | 4.1x |
+| InstanceNorm | 1 x 512 x 128 x 128 | 0.470 ms, 143 GB/s | | |
+| GroupNorm 32 (Reshape, InstanceNorm, Reshape) | 1 x 512 x 128 x 128 | 0.935 ms, 72 GB/s | | |
+| GroupNorm 32 | 1 x 128 x 512 x 512 | 3.22 ms, 83 GB/s | | |
+| LayerNorm | 4096 x 3072 | 0.622 ms, 162 GB/s | | |
+| RMSNorm | 4096 x 3072 | 0.590 ms, 171 GB/s | | |
+| Permute (0, 2, 1, 3) | 1 x 4096 x 24 x 128 | 0.577 ms, 174 GB/s | | |
+| Permute (1, 0), Transpose2D | 4096 x 3072 | 0.379 ms, 266 GB/s | | |
+| Reshape | 4096 x 3072 | 0.336 ms, 299 GB/s | | |
+
+`Resize2D` through a worker, as a user runs it (`FunctionalResize.Interpolate` vs `Functional.Interpolate`), median of 3 runs, same machine, Direct3D 11:
+
+| Mode | Shape (input), scale 2 | Inference Engine | `Resize2D` | Speedup |
+|---|---|---|---|---|
+| nearest | 1 x 512 x 128 x 128 | 2.95 ms, 57 GB/s | 0.729 ms, 230 GB/s | 4.0x |
+| nearest | 1 x 256 x 256 x 256 | 5.41 ms, 62 GB/s | 1.43 ms, 234 GB/s | 3.8x |
+| nearest | 1 x 128 x 512 x 512 | 10.9 ms, 62 GB/s | 2.86 ms, 235 GB/s | 3.8x |
+| linear | 1 x 256 x 256 x 256 | 5.94 ms, 57 GB/s | 1.74 ms, 192 GB/s | 3.4x |
+
+What this says:
+
+- **Upsample is the largest gain.** Inference Engine's nearest upsample reaches a fifth of the bandwidth at every size. A VAE decoder upsamples three times at growing sizes, so a 1024 x 1024 decode of an SD-style VAE (512 channels from 128 to 256 and to 512, 256 channels from 512 to 1024) spends about 35 ms on it per image, extrapolated from the rows above; the alternative would take about 9 ms.
+- **DepthToSpace** gains 2 to 3x from `LargeDepthToSpace`, on top of working above 524280 pixels.
+- **Reshape is a full copy on the GPU** (`GPUComputeBackend.Reshape` calls `MemCopy`). It runs at copy speed, but it should cost nothing. GroupNorm, which ONNX models export as Reshape, InstanceNorm, Reshape, takes twice the time of the InstanceNorm alone because of the two copies. A reshape that shares the buffer of its input needs support in the storage (`FittedModelStorage`), since Inference Engine frees each tensor on its own.
+- **GroupNorm** has its own layer since `Fused.GroupNorm`, which also removes the two copies.
+- **The norms and Permute (0, 2, 1, 3)** reach 55 to 60 percent of the copy. A norm moves at least three passes of data (two reads, one write), so they are near their limit; no change planned.

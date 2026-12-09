@@ -1,0 +1,67 @@
+#pragma kernel Resize2D_Nearest_Floor NEAREST FLOOR
+#pragma kernel Resize2D_Nearest_Ceil NEAREST CEIL
+#pragma kernel Resize2D_Linear LINEAR
+
+// Resize2D of sentis-utils: the 2D Resize (Upsample2D) of Inference Engine with one thread per output value, in output
+// order, so the threads of a warp write neighboring values. Index = (group.y * GroupsX + group.x) * 256 + thread, so
+// no axis of the dispatch exceeds 65535 groups. The math is the one of Inference Engine's Resize.compute, so the
+// output is the same.
+
+StructuredBuffer<float> Xptr;
+RWStructuredBuffer<float> Optr;
+uint Length, GroupsX;
+uint InHeight, InWidth, OutHeight, OutWidth;
+float2 Scale; // (y, x)
+float2 Bias;
+
+#define THREADS 256
+
+[numthreads(THREADS, 1, 1)]
+#if defined(NEAREST) && defined(FLOOR)
+void Resize2D_Nearest_Floor(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+#elif defined(NEAREST)
+void Resize2D_Nearest_Ceil(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+#else
+void Resize2D_Linear(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+#endif
+{
+    uint i = (group.y * GroupsX + group.x) * THREADS + thread.x;
+    if (i >= Length)
+        return;
+    uint x = i % OutWidth;
+    uint t = i / OutWidth;
+    uint y = t % OutHeight;
+    uint bc = t / OutHeight;
+    uint plane = bc * InHeight * InWidth;
+
+    float srcPosY = y * Scale.x + Bias.x;
+    float srcPosX = x * Scale.y + Bias.y;
+
+#if defined(LINEAR)
+    float floorSrcPosX = floor(srcPosX);
+    float floorSrcPosY = floor(srcPosY);
+    float fracSrcPosX = srcPosX - floorSrcPosX;
+    float fracSrcPosY = srcPosY - floorSrcPosY;
+    int y0 = clamp((int)floorSrcPosY + 0, 0, (int)InHeight - 1);
+    int y1 = clamp((int)floorSrcPosY + 1, 0, (int)InHeight - 1);
+    int x0 = clamp((int)floorSrcPosX + 0, 0, (int)InWidth - 1);
+    int x1 = clamp((int)floorSrcPosX + 1, 0, (int)InWidth - 1);
+    float p00 = Xptr[plane + y0 * InWidth + x0];
+    float p01 = Xptr[plane + y1 * InWidth + x0];
+    float p10 = Xptr[plane + y0 * InWidth + x1];
+    float p11 = Xptr[plane + y1 * InWidth + x1];
+    Optr[i] = p00 * (1 - fracSrcPosX) * (1 - fracSrcPosY) +
+              p01 * (1 - fracSrcPosX) * fracSrcPosY +
+              p10 * fracSrcPosX       * (1 - fracSrcPosY) +
+              p11 * fracSrcPosX       * fracSrcPosY;
+#else
+    #if defined(FLOOR)
+    int oy = (int)floor(srcPosY);
+    int ox = (int)floor(srcPosX);
+    #else
+    int oy = (int)ceil(srcPosY);
+    int ox = (int)ceil(srcPosX);
+    #endif
+    Optr[i] = Xptr[plane + clamp(oy, 0, (int)InHeight - 1) * InWidth + clamp(ox, 0, (int)InWidth - 1)];
+#endif
+}
