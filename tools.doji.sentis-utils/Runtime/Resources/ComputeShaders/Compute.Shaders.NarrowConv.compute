@@ -1,0 +1,152 @@
+#pragma kernel NarrowConv2D TX=16 TY=16
+#pragma kernel NarrowConv1D TX=256 TY=1
+#pragma multi_compile_local _ USEBIAS
+
+// NarrowConv of sentis-utils: a 2D Conv (or a 1D Conv as height 1) with 1 to 4 output channels and one group.
+// Inference Engine's Conv kernels compute 64 output channels per thread group, so with 3 output channels they throw
+// away 61 of them. Here each thread computes all output channels (a float4) of 4 output positions of one row, at x,
+// x + TX, x + 2 TX and x + 3 TX, so neighboring threads read neighboring values. A thread group covers 4 TX x TY output
+// positions; group.z is the batch. For a chunk of input channels, the thread group first copies the input tile that its
+// outputs read, and the weights as float4 over the output channels, to groupshared memory. NarrowConv2D has 16 x 16
+// threads; NarrowConv1D has 256 threads in a row, for a height of 1.
+
+StructuredBuffer<float> Xptr;
+StructuredBuffer<float> Wptr;
+StructuredBuffer<float> Bptr;
+RWStructuredBuffer<float> Optr;
+
+uint InChannels, InHeight, InWidth;
+uint OutChannels, OutHeight, OutWidth;
+uint KernelHeight, KernelWidth;
+int StrideY, StrideX, PadY, PadX, DilationY, DilationX;
+uint TileHeight, TileWidth; // the input tile of a thread group: (TY - 1) StrideY + (KernelHeight - 1) DilationY + 1, ...
+uint ChunkChannels;         // ChunkChannels * TileHeight * TileWidth <= GS_X, ChunkChannels * KernelHeight * KernelWidth <= GS_W
+float MinValue;             // 0 for a fused Relu, else the lowest float
+
+#define PX 4
+#define GS_X 5120
+#define GS_W 256
+#define SLOTS 8 // tile values per thread per channel with precomputed offsets: tiles of up to SLOTS * TX * TY values
+
+groupshared float gsX[GS_X];
+groupshared float4 gsW[GS_W];
+
+[numthreads(TX, TY, 1)]
+#if TY == 1
+void NarrowConv1D(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID, uint flat : SV_GroupIndex)
+#else
+void NarrowConv2D(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID, uint flat : SV_GroupIndex)
+#endif
+{
+    uint oy = group.y * TY + tid.y;
+    uint ox0 = group.x * (TX * PX) + tid.x;
+    uint n = group.z;
+    int iy0 = (int)(group.y * TY) * StrideY - PadY;
+    int ix0 = (int)(group.x * TX * PX) * StrideX - PadX;
+    uint kernelSize = KernelHeight * KernelWidth;
+    uint inPlane = InHeight * InWidth;
+    uint tileSize = TileHeight * TileWidth;
+    uint wOutStride = InChannels * kernelSize;
+    uint xBatch = n * InChannels * inPlane;
+
+    // The tile values of one channel that this thread copies, with their offsets in the input of one channel. They
+    // depend only on the position, so they are computed once for all channels.
+    bool slotted = tileSize <= SLOTS * TX * TY;
+    uint slotOffset[SLOTS];
+    bool slotValid[SLOTS];
+    [unroll] for (uint s = 0; s < SLOTS; s++)
+    {
+        uint r = flat + s * TX * TY;
+        uint ty = r / TileWidth;
+        int iy = iy0 + (int)ty;
+        int ix = ix0 + (int)(r - ty * TileWidth);
+        slotValid[s] = r < tileSize && iy >= 0 && iy < (int)InHeight && ix >= 0 && ix < (int)InWidth;
+        slotOffset[s] = slotValid[s] ? xBatch + (uint)iy * InWidth + (uint)ix : 0;
+    }
+
+    float4 acc[PX];
+    [unroll] for (uint a = 0; a < PX; a++)
+        acc[a] = 0;
+
+    for (uint c0 = 0; c0 < InChannels; c0 += ChunkChannels)
+    {
+        uint cn = min(ChunkChannels, InChannels - c0);
+        GroupMemoryBarrierWithGroupSync();
+        uint weights = cn * kernelSize;
+        for (uint i = flat; i < weights; i += TX * TY)
+        {
+            uint w = c0 * kernelSize + i;
+            float4 v = 0;
+            v.x = Wptr[w];
+            if (OutChannels > 1) v.y = Wptr[w + wOutStride];
+            if (OutChannels > 2) v.z = Wptr[w + 2 * wOutStride];
+            if (OutChannels > 3) v.w = Wptr[w + 3 * wOutStride];
+            gsW[i] = v;
+        }
+        if (slotted)
+        {
+            for (uint c = 0; c < cn; c++)
+            {
+                uint channel = (c0 + c) * inPlane;
+                [unroll] for (uint s = 0; s < SLOTS; s++)
+                {
+                    uint r = flat + s * TX * TY;
+                    if (r < tileSize)
+                        gsX[c * tileSize + r] = slotValid[s] ? Xptr[slotOffset[s] + channel] : 0;
+                }
+            }
+        }
+        else
+        for (uint k = flat; k < cn * tileSize; k += TX * TY)
+        {
+            uint c = k / tileSize;
+            uint r = k - c * tileSize;
+            uint ty = r / TileWidth;
+            int iy = iy0 + (int)ty;
+            int ix = ix0 + (int)(r - ty * TileWidth);
+            bool valid = iy >= 0 && iy < (int)InHeight && ix >= 0 && ix < (int)InWidth;
+            uint index = xBatch + (c0 + c) * inPlane + (uint)iy * InWidth + (uint)ix;
+            gsX[k] = valid ? Xptr[valid ? index : 0] : 0;
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        for (uint c = 0; c < cn; c++)
+        {
+            for (uint ky = 0; ky < KernelHeight; ky++)
+            {
+                uint rowBase = c * tileSize + (tid.y * StrideY + ky * DilationY) * TileWidth + tid.x * StrideX;
+                uint wBase = c * kernelSize + ky * KernelWidth;
+                for (uint kx = 0; kx < KernelWidth; kx++)
+                {
+                    float4 w = gsW[wBase + kx];
+                    uint xBase = rowBase + kx * DilationX;
+                    [unroll] for (uint p = 0; p < PX; p++)
+                        acc[p] += gsX[xBase + p * TX * StrideX] * w;
+                }
+            }
+        }
+    }
+
+    if (oy >= OutHeight)
+        return;
+    float4 bias = 0;
+#if defined(USEBIAS)
+    bias.x = Bptr[0];
+    if (OutChannels > 1) bias.y = Bptr[1];
+    if (OutChannels > 2) bias.z = Bptr[2];
+    if (OutChannels > 3) bias.w = Bptr[3];
+#endif
+    uint outPlane = OutHeight * OutWidth;
+    uint oBase = n * OutChannels * outPlane + oy * OutWidth;
+    [unroll] for (uint q = 0; q < PX; q++)
+    {
+        uint ox = ox0 + q * TX;
+        if (ox >= OutWidth)
+            continue;
+        float4 o = max(acc[q] + bias, MinValue);
+        Optr[oBase + ox] = o.x;
+        if (OutChannels > 1) Optr[oBase + outPlane + ox] = o.y;
+        if (OutChannels > 2) Optr[oBase + 2 * outPlane + ox] = o.z;
+        if (OutChannels > 3) Optr[oBase + 3 * outPlane + ox] = o.w;
+    }
+}

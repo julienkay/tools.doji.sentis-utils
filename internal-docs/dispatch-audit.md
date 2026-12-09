@@ -41,6 +41,8 @@ A warp is 32 threads in the order X, then Y, then Z of the group. A write is fas
 
   A first version ran the Conv in bands of output rows (slice of the input rows with the kernel's extent, Conv, copy into the output), with Inference Engine's own kernels. It cost 13 to 16 percent more per output position for the copies; the split dispatch costs nothing measurable.
 
+- **`NarrowConv`** (`NarrowConv.Apply`, `ModelFile.UseNarrowConv`, `ModelOptimizations.NarrowConv`): replaces each 1D and 2D Conv with 1 to 4 output channels and one group (the weights a constant, or a constant behind Cast) with its own layer. Its kernel (`Compute.Shaders.NarrowConv`) gives each thread the 4 output channels (a float4) of 4 output positions of one row, 16 apart, in thread groups of 16 x 16 (2D) or 256 x 1 (1D). For a chunk of input channels, the group copies the input tile it reads and the weights to groupshared memory; each thread computes the offsets of its tile values once, for all channels. The groups form a grid over width and height, so the output size has no practical limit. A tile that does not fit in groupshared memory (large stride or dilation), 3D, and the CPU run Inference Engine's Conv (`LargeConvKernels` above the dispatch limit). The sums run in another order than Inference Engine's, so the output differs by rounding (relative error below 1e-4 in the tests). See [Conv throughput](#conv-throughput) for the gain.
+
 The pattern of the first two: `index = (group.y * GroupsX + group.x) * 256 + thread`, with `GroupsX` at most 32768, then the output coordinates from the index. Neighboring threads write neighboring values, and a dispatch of any size stays under 65535 groups per axis.
 
 ## Measurements
@@ -92,3 +94,44 @@ What this says:
 - **Reshape is a full copy on the GPU** (`GPUComputeBackend.Reshape` calls `MemCopy`). It runs at copy speed, but it should cost nothing. GroupNorm, which ONNX models export as Reshape, InstanceNorm, Reshape, takes twice the time of the InstanceNorm alone because of the two copies. Since `ZeroCopyReshape`, a Reshape, Flatten, Squeeze, Unsqueeze or Identity that is the last reader of its input moves the buffer to its output instead (see [ZeroCopyReshape](zero-copy-reshape.md)).
 - **GroupNorm** has its own layer since `Fused.GroupNorm`, which also removes the two copies.
 - **The norms and Permute (0, 2, 1, 3)** reach 55 to 60 percent of the copy. A norm moves at least three passes of data (two reads, one write), so they are near their limit; no change planned.
+
+### Conv throughput
+
+Inference Engine's Conv at the shapes of an SD-style VAE decoder (1024 x 1024 output), a UNet at 64 x 64 latents and an ESRGAN-style upscaler (RRDB blocks at 512 x 512, then 2x). Batch 1, padding k / 2, stride 1, float32, median of 5 rounds of 20 runs, RTX 3060 12 GB, Unity 6000.6.4f1, Inference Engine 2.6.1, 2026-12-09. TFLOPS counts 2 x multiply-adds of the convolution. The spec peak of the RTX 3060 is about 12.7 TFLOPS float32, at its boost clock. Direct3D runs `Conv2D_KxK` and `Conv2D_1x1`; Vulkan runs `Conv2D_Generic` and `Conv2D_1x1_Generic`.
+
+| Conv | Output | Direct3D 11 | TFLOPS | Vulkan | TFLOPS |
+|---|---|---|---|---|---|
+| VAE 512 to 512, 3 x 3 | 128 x 128 | 12.96 ms | 5.97 | 14.27 ms | 5.42 |
+| VAE 512 to 512, 3 x 3 | 256 x 256 | 51.35 ms | 6.02 | 56.54 ms | 5.47 |
+| VAE 256 to 256, 3 x 3 | 512 x 512 | 51.93 ms | 5.96 | 56.81 ms | 5.44 |
+| VAE 512 to 256, 1 x 1 | 512 x 512 | 10.60 ms | 6.48 | 11.98 ms | 5.74 |
+| VAE 128 to 128, 3 x 3 | 1024 x 1024 | 52.41 ms | 5.90 | 57.07 ms | 5.42 |
+| VAE 128 to 3, 3 x 3 (conv_out) | 1024 x 1024 | 25.47 ms | 0.28 | 27.86 ms | 0.26 |
+| UNet 320 to 320, 3 x 3 | 64 x 64 | 1.39 ms | 5.44 | 1.46 ms | 5.17 |
+| UNet 1280 to 1280, 3 x 3 | 16 x 16 | 1.64 ms | 4.62 | 1.64 ms | 4.61 |
+| ESRGAN 64 to 32, 3 x 3 | 512 x 512 | 3.25 ms | 2.97 | 3.59 ms | 2.69 |
+| ESRGAN 192 to 64, 3 x 3 | 512 x 512 | 9.75 ms | 5.95 | 10.92 ms | 5.31 |
+| ESRGAN 64 to 64, 3 x 3 | 1024 x 1024 | 13.06 ms | 5.92 | 14.61 ms | 5.29 |
+| ESRGAN 64 to 3, 3 x 3 (last conv) | 1024 x 1024 | 12.73 ms | 0.28 | 13.81 ms | 0.26 |
+
+What this says:
+
+- **Wide convolutions run at about 6 TFLOPS, about half the spec peak.** That is good for a direct convolution in a compute shader. The Vulkan (generic) kernels are about 10 percent slower. A faster kernel for wide 3 x 3 convolutions would need a different algorithm: Winograd F(2x2, 3x3) does 2.25 times fewer multiplications, and cuDNN and ncnn use it for these shapes. That is a large kernel to write and check.
+- **Few output channels waste almost all of the work.** A thread group computes 64 output channels (8 threads of 8), so a Conv with 3 output channels computes 61 channels that it throws away: 0.28 TFLOPS. The conv_out of the VAE at 1024 x 1024 takes 25 ms, half the time of the 128 to 128 Conv before it, for 1/43 of its work. The last conv of an upscaler has the same problem. `NarrowConv` fixes it (table below).
+- **32 output channels waste half the group:** 3 TFLOPS. The dense blocks of ESRGAN (growth 32) run every second Conv at this rate. A variant with 32 output channels per group would close it.
+
+`NarrowConv` against Inference Engine's Conv, same setup and date. TFLOPS count the real output channels.
+
+| Conv | Output | Inference Engine, Direct3D 11 | `NarrowConv`, Direct3D 11 | Inference Engine, Vulkan | `NarrowConv`, Vulkan |
+|---|---|---|---|---|---|
+| VAE 128 to 3, 3 x 3 (conv_out) | 1024 x 1024 | 24.65 ms | 3.36 ms (2.16 TFLOPS) | 27.86 ms | 3.82 ms |
+| VAE 128 to 3, 3 x 3 (conv_out) | 512 x 512 | 6.21 ms | 0.90 ms | 6.85 ms | 1.04 ms |
+| ESRGAN 64 to 3, 3 x 3 (last conv) | 1024 x 1024 | 12.51 ms | 1.68 ms | 13.81 ms | 1.88 ms |
+| 64 to 1, 3 x 3 | 1024 x 1024 | 12.55 ms | 1.68 ms | 13.77 ms | 1.89 ms |
+| 64 to 3, 1 x 1 | 1024 x 1024 | 1.46 ms | 0.91 ms | 1.60 ms | 0.90 ms |
+| 512 to 4, 3 x 3 | 128 x 128 | 1.73 ms | 0.68 ms | 1.89 ms | 0.74 ms |
+
+- 6 to 7 times faster for a 3 x 3 Conv. The kernel computes 4 output channels; with 3, a quarter of its work is thrown away.
+- The 1 x 1 Conv reads its input at about 290 GB/s, near the memory bandwidth of the RTX 3060 (360 GB/s). The 128 to 3 Conv at 1024 x 1024 reads 512 MiB of input, at least 1.4 ms at that bandwidth; it takes 3.4 ms. A faster version could read the rows of the tile as float4 for stride 1.
+- A small output with many input channels (512 to 4 at 128 x 128) has only 16 thread groups for 28 multiprocessors. Splitting the input channels over groups would fill the GPU.
+- Earlier versions, for the record. One thread per 4 output positions, the input read directly from the buffer, the weights in groupshared memory: 14.5 ms for the 128 to 3 Conv at 1024 x 1024; the 9 reads per channel and position went to the L2 cache. The groupshared tile with offsets computed in the copy loop: 4.0 ms. With offsets computed once: 3.4 ms.

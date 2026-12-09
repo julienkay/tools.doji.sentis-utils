@@ -21,7 +21,7 @@ namespace Doji.AI {
     /// </summary>
     /// <remarks>
     /// The order: attention, <see cref="Attention.UseUpdateCache"/>, <see cref="HalfPrecision.Apply"/>,
-    /// <see cref="FunctionalResize.UseFastResize"/>, <see cref="Doji.AI.LargeConv.Apply"/>, <see cref="Doji.AI.ZeroCopyReshape.Apply"/>. UpdateCache looks
+    /// <see cref="FunctionalResize.UseFastResize"/>, <see cref="Doji.AI.NarrowConv.Apply"/>, <see cref="Doji.AI.LargeConv.Apply"/>, <see cref="Doji.AI.ZeroCopyReshape.Apply"/>. UpdateCache looks
     /// for a Concat that reads a cache input, and HalfPrecision puts a cast between the two, so UpdateCache goes first.
     /// Do not save the model afterwards with <c>ModelWriter.Save</c>.
     /// </remarks>
@@ -47,6 +47,9 @@ namespace Doji.AI {
 
         /// <summary>Replace the Resize layers with the faster GPU kernel of <see cref="FunctionalResize"/>.</summary>
         public bool FastResize { get; set; }
+
+        /// <summary>Run the Conv layers with 1 to 4 output channels with a GPU kernel made for them (<see cref="Doji.AI.NarrowConv"/>).</summary>
+        public bool NarrowConv { get; set; }
 
         /// <summary>Let the Conv and ConvTranspose layers run on the GPU at any output size (<see cref="Doji.AI.LargeConv"/>).</summary>
         public bool LargeConv { get; set; }
@@ -74,6 +77,9 @@ namespace Doji.AI {
             if (FastResize) {
                 result.Resizes = FunctionalResize.UseFastResize(model);
             }
+            if (NarrowConv) {
+                result.NarrowConvs = Doji.AI.NarrowConv.Apply(model);
+            }
             if (LargeConv) {
                 result.Convs = Doji.AI.LargeConv.Apply(model);
             }
@@ -98,8 +104,10 @@ namespace Doji.AI {
         public int ZeroCopyViews;
         /// <summary>Conv and ConvTranspose layers replaced.</summary>
         public int Convs;
+        /// <summary>Conv layers with 1 to 4 output channels replaced.</summary>
+        public int NarrowConvs;
 
         public override string ToString() =>
-            $"attentions {Attentions}, cache updates {CacheUpdates}, half precision {HalfPrecision}, resizes {Resizes}, convs {Convs}, zero-copy views {ZeroCopyViews}";
+            $"attentions {Attentions}, cache updates {CacheUpdates}, half precision {HalfPrecision}, resizes {Resizes}, narrow convs {NarrowConvs}, convs {Convs}, zero-copy views {ZeroCopyViews}";
     }
 }

@@ -177,6 +177,16 @@ namespace Doji.AI {
         }
 
         /// <summary>
+        /// Runs the Conv layers with 1 to 4 output channels of the workers created after this with a GPU kernel made
+        /// for them, as <see cref="NarrowConv.Apply"/> does.
+        /// </summary>
+        /// <returns>The number of replaced layers.</returns>
+        public int UseNarrowConv() {
+            ThrowIfDisposed();
+            return NarrowConv.Apply(_model);
+        }
+
+        /// <summary>
         /// Lets the Conv and ConvTranspose layers of the workers created after this run on the GPU at any output size, as
         /// <see cref="LargeConv.Apply"/> does.
         /// </summary>
