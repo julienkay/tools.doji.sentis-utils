@@ -41,7 +41,7 @@ Decode runs hundreds of small layers per token, so the number of layers matters 
 | GroupNorm, GroupNorm + SiLU | `Fused.GroupNorm(input, scale, bias, groups, epsilon, silu)` | [Fused](fused.md) |
 | Nearest or bilinear upsample | `FunctionalResize.Interpolate` (graph in code), `FunctionalResize.UseFastResize` (loaded model) | [Dispatch audit](dispatch-audit.md) |
 | Pixel shuffle, DepthToSpace | `FunctionalReshape.PixelShuffle` (torch order), `FunctionalReshape.DepthToSpace` (ONNX DCR) | [Dispatch audit](dispatch-audit.md) |
-| Conv with more than 4194240 output positions (2048 x 2048) | `LargeConv.Apply`, `ModelFile.UseLargeConv` | [Dispatch audit](dispatch-audit.md) |
+| Conv or ConvTranspose with more than 4194240 output positions (2048 x 2048) | `LargeConv.Apply`, `ModelFile.UseLargeConv` | [Dispatch audit](dispatch-audit.md) |
 | Large images | Process in tiles that keep every op under the limits below | [Dispatch audit](dispatch-audit.md) |
 
 ### Any model
@@ -61,7 +61,7 @@ Several edits look for patterns of Inference Engine layers, and an earlier edit 
 2. `UseUpdateCache`. It looks for a Concat that reads a cache input.
 3. `UseHalfPrecision`. It puts a cast after each float16 input, which hides the Concat from `UseUpdateCache`: so after it.
 4. `UseFastResize`. No other edit looks for Resize.
-5. `UseLargeConv`. No other edit looks for Conv.
+5. `UseLargeConv`. No other edit looks for Conv or ConvTranspose.
 6. `UseZeroCopyReshape`, last by habit. The other edits see through its `ZeroCopyView` layers (`GraphIndex` gives the wrapped Reshape), so an attention fusion after it still finds `repeat_kv`.
 
 `QuantizedGather.Fuse` and `Readbacks.Avoid` run when `ModelFile` opens a file, before all of these.

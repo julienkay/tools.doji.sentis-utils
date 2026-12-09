@@ -17,7 +17,7 @@ The limit is 65535 groups on one axis. "Fails above" is the size at which that a
 | ScaleBias, BatchNormalization | 8 x 8 x 1 | H W, C / 4, N | 524280 pixels per channel | BatchNorm or a fused scale and bias at high resolution |
 | LayerNormalization, InstanceNormalization (the mean and variance pass, `AverageVariancePoolReduce` and `GlobalAverageVariancePool`) | 1 x 64 x 1 | rows, length / 4, 1 | 65535 rows (LayerNorm: tokens; InstanceNorm: N C) | LayerNorm over more than 65535 tokens, for example the video tokens of a video DiT |
 | LayerNormalization, RMSNormalization (tail) | 8 x 8 x 1 | axis, rows, 1 | 524280 rows | Same models, after the limit above |
-| Conv (`Conv*_Generic`, `Conv*_1x1_Generic`), ConvTranspose generic | 16 x 8 x 1, 4 pixels per thread | H W / 4, C out, N | 4194240 output pixels (2048 x 2048) | Convolutions at 4K output, for example the last layers of an upscaler, or a VAE decoder at 2048 x 2048. Confirmed: Unity logs "Thread group count is above the maximum allowed limit" as an error, and the output is wrong. On Direct3D, `Conv2D_KxK` and `Conv2D_1x1` have the same limit. `LargeConv` fixes it. |
+| Conv (`Conv*_Generic`, `Conv*_1x1_Generic`, and on Direct3D `Conv2D_KxK`, `Conv2D_1x1`), ConvTranspose (generic and `ConvTranspose*_KxK`) | 16 x 8 x 1, 4 pixels per thread | H W / 4, C out, N | 4194240 output pixels (2048 x 2048) | Convolutions at 4K output, for example the last layers of an upscaler, or a VAE decoder at 2048 x 2048. Confirmed: Unity logs "Thread group count is above the maximum allowed limit" as an error, and the output is wrong. `LargeConv` fixes both. |
 | Upsample 1D and 2D (`Upsample*`, Resize) | 1 x 8 x 8 | N C, H, W | 65535 channels | Unlikely |
 | ScatterND | 8 x 16 x 1 | slice length, indices, 1 | 524280 values per slice | Unlikely |
 | TopK | 8 x 8 x 1 | inner, outer, 1 | 524280 rows | Unlikely |
@@ -37,7 +37,9 @@ A warp is 32 threads in the order X, then Y, then Z of the group. A write is fas
 - **`LargeDepthToSpace`** (`FunctionalReshape.DepthToSpace`, `FunctionalReshape.PixelShuffle`): one thread per output value, in output order, and thread groups over two axes. No size limit, and 2 to 3x faster.
 - **`Resize2D`** (`FunctionalResize.Interpolate`, and `FunctionalResize.UseFastResize` for a loaded model): the same layout for the 2D Resize, with the scale, bias and rounding of Inference Engine (`OpsUtils.GetScaleAndBias`), so the output is the same. Other ranks, a resize of N or C, and the CPU backend run Inference Engine's Resize.
 
-- **`LargeConv`** (`LargeConv.Apply`, `ModelFile.UseLargeConv`, `ModelOptimizations.LargeConv`): replaces each Conv with `BandedConv`. Above 4194240 output positions on the GPU, it runs the Conv of Inference Engine in bands of output rows (the depth in 3D, the length in 1D): it slices the input rows a band reads, with the extent of the kernel and the padding of that band, runs Conv on them, and copies the band into the output with `SliceSet`. The band copy (`MemCopyStride`) has its own limit, 65535 groups of 1024 values, so the bands also stay under it. Below the limit, on the CPU and for a depthwise Conv, it runs Conv unchanged. The copies cost time: see the measurements. A kernel with a group offset would avoid them, but it would mean a copy of Inference Engine's conv shaders. ConvTranspose has the same limit and no fix yet.
+- **`LargeConv`** (`LargeConv.Apply`, `ModelFile.UseLargeConv`, `ModelOptimizations.LargeConv`): replaces each Conv with `SplitDispatchConv` and each ConvTranspose with `SplitDispatchConvTranspose`. Above 4194240 output positions on the GPU, they run copies of Inference Engine's conv kernels (`Compute.Shaders.LargeConv`, `LargeConvTranspose`, `LargeConvGeneric`, from Inference Engine 2.6.1) in several dispatches of at most 65535 thread groups. The only change in the kernels: `_GroupOffsetX` is added to the thread group index of the spatial axis. `LargeConvKernels` picks the kernel and sets its parameters as `GPUComputeBackend` does, so the output is the same. Below the limit, on the CPU and for a depthwise Conv, the layers run Inference Engine's Conv and ConvTranspose unchanged. After an Inference Engine upgrade, compare the copied kernels with the new ones.
+
+  A first version ran the Conv in bands of output rows (slice of the input rows with the kernel's extent, Conv, copy into the output), with Inference Engine's own kernels. It cost 13 to 16 percent more per output position for the copies; the split dispatch costs nothing measurable.
 
 The pattern of the first two: `index = (group.y * GroupsX + group.x) * 256 + thread`, with `GroupsX` at most 32768, then the output coordinates from the index. Neighboring threads write neighboring values, and a dispatch of any size stays under 65535 groups per axis.
 
@@ -72,12 +74,16 @@ One op per model, on the GPU backend, 20 runs per sync, median of 5. GB/s counts
 | nearest | 1 x 128 x 512 x 512 | 10.9 ms, 62 GB/s | 2.86 ms, 235 GB/s | 3.8x |
 | linear | 1 x 256 x 256 x 256 | 5.94 ms, 57 GB/s | 1.74 ms, 192 GB/s | 3.4x |
 
-`LargeConv` against Inference Engine's Conv just below the limit, 3 x 3, padding 1, median of 5 rounds of 20 runs, same machine, Direct3D 11. Inference Engine cannot run the larger size: its output is wrong. CPU tensors of Inference Engine hold at most 2 GiB, so the test input has 120 channels, not 128.
+`LargeConv` against Inference Engine's Conv just below the limit, 3 x 3, padding 1, median of 5 rounds of 20 runs, same machine, Direct3D 11. Inference Engine cannot run the larger size: its output is wrong. Bands: the first version, 120 channels (CPU tensors of Inference Engine hold at most 2 GiB). Split dispatch: the current version, 64 channels, to stay under the RAM limit of the run.
 
-| Conv | Inference Engine, 2047 x 2047 | `LargeConv`, 2049 x 2049, two bands | Cost per output position |
+| Conv | Inference Engine, 2047 x 2047 | `LargeConv`, 2049 x 2049 | Cost per output position |
 |---|---|---|---|
-| 120 to 120 channels | 194 ms | 221 ms | +13 % |
-| 64 to 3 channels | 49.9 ms | 57.9 ms | +16 % |
+| 120 to 120 channels, bands | 194 ms | 221 ms | +13 % |
+| 64 to 3 channels, bands | 49.9 ms | 57.9 ms | +16 % |
+| 64 to 64 channels, split dispatch | 51.5 ms | 51.9 ms | +0.5 % |
+| 64 to 3 channels, split dispatch | 50.0 ms | 50.0 ms | 0 % |
+
+The 64 to 3 Conv takes as long as the 64 to 64 one: the kernel computes 8 output channels per thread and 64 per thread group, so with 3 channels most of the work is thrown away. A Conv with few output channels is a candidate for its own kernel.
 
 What this says:
 

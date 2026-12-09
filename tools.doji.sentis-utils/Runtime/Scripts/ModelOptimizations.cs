@@ -48,7 +48,7 @@ namespace Doji.AI {
         /// <summary>Replace the Resize layers with the faster GPU kernel of <see cref="FunctionalResize"/>.</summary>
         public bool FastResize { get; set; }
 
-        /// <summary>Let the Conv layers run on the GPU at any output size (<see cref="Doji.AI.LargeConv"/>).</summary>
+        /// <summary>Let the Conv and ConvTranspose layers run on the GPU at any output size (<see cref="Doji.AI.LargeConv"/>).</summary>
         public bool LargeConv { get; set; }
 
         /// <summary>Let Reshape, Flatten, Squeeze, Unsqueeze and Identity skip their GPU copy (<see cref="Doji.AI.ZeroCopyReshape"/>).</summary>
@@ -96,7 +96,7 @@ namespace Doji.AI {
         public int Resizes;
         /// <summary>Reshape, Flatten, Squeeze, Unsqueeze and Identity layers replaced.</summary>
         public int ZeroCopyViews;
-        /// <summary>Conv layers replaced.</summary>
+        /// <summary>Conv and ConvTranspose layers replaced.</summary>
         public int Convs;
 
         public override string ToString() =>

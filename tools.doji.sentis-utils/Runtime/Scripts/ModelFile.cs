@@ -177,7 +177,7 @@ namespace Doji.AI {
         }
 
         /// <summary>
-        /// Lets the Conv layers of the workers created after this run on the GPU at any output size, as
+        /// Lets the Conv and ConvTranspose layers of the workers created after this run on the GPU at any output size, as
         /// <see cref="LargeConv.Apply"/> does.
         /// </summary>
         /// <returns>The number of replaced layers.</returns>
