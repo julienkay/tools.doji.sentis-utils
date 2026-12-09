@@ -191,7 +191,19 @@ Precision: the transforms multiply values by up to 8 and add them, so the roundi
 
 - 2.2 to 3.6 times faster for the wide Convs of a VAE decoder and a UNet. The gain falls with the output size per channel: at 1024 x 1024 with 128 channels, the transforms move more memory per multiplication.
 - With 32 to 64 channels, 1.4 times: the transforms, bound by memory, take a large part.
-- The 36 products reach about 6 TFLOPS, as Inference Engine's Conv. A matrix kernel tuned for them (larger tiles, as in the lab) or transforms fused with the products (no V and M in memory) would gain more.
+- The 36 products reach about 5 TFLOPS: the VAE 512 to 512 at 256 x 256 took 3.39 ms without them, 18.42 ms with them. For 128 channels at 1024 x 1024, the transforms take about half the time (11.47 of 24.96 ms).
+- Matrix kernels written for the products (2026-12-09, Direct3D 11) did not beat the copied 1 x 1 Conv kernel, which reads groupshared memory as float4 values:
+
+  | Kernel | VAE 512 to 512, 256 x 256 | VAE 128 to 128, 1024 x 1024 | ESRGAN 64 to 64, 1024 x 1024 | 640 to 640, 32 x 32 |
+  |---|---|---|---|---|
+  | Copied 1 x 1 Conv kernel (64 x 64 tile, 4 x 8 per thread) | 18.42 ms | 24.96 ms | 10.29 ms | 0.68 ms |
+  | 128 x 128 tile, 8 x 8 per thread, scalar groupshared reads | 22.66 ms | 30.47 ms | 15.16 ms | 1.13 ms |
+  | 128 x 128, float4 groupshared reads, 8 input channels per step | 17.70 to 18.14 ms | 25.88 to 26.09 ms | 12.64 to 12.91 ms | 0.95 to 1.04 ms |
+  | Same, 16 input channels per step | 18.59 ms | 27.68 ms | 13.74 ms | 1.02 ms |
+  | 64 x 64, float4 groupshared reads, 4 x 4 per thread | 22.46 ms | 28.33 ms | 10.47 ms | 0.67 ms |
+  | U stored transposed (both operands read in rows), double-buffered groupshared tiles, 128 x 64 | 20.06 ms | 26.51 ms | 13.59 ms | 0.73 ms |
+
+  The best gained 4 percent on the largest Conv and lost on the others. A larger gain needs transforms fused with the products (no V and M in memory), or a compiler other than FXC (`#pragma use_dxc` on Direct3D 12 and Vulkan), not tried.
 
 ### Direct3D 12
 
