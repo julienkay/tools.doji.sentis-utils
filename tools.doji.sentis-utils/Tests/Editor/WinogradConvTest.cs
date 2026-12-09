@@ -147,6 +147,26 @@ namespace Doji.AI.Editor.Tests {
             AssertClose(expected, Run(model, input, BackendType.GPUCompute));
         }
 
+        /// <summary>Weights quantized to uint8 reach the Conv through DequantizeUint8: Winograd and NarrowConv still apply.</summary>
+        [Test]
+        public void Apply_WeightsQuantizedToUint8() {
+            var input = new TensorShape(1, 48, 20, 20);
+            var graph = new FunctionalGraph();
+            var x = graph.AddInput<float>(input);
+            var model = graph.Compile(Conv(Conv(x, new TensorShape(48, 48, 3, 3), true, 1, 1), new TensorShape(3, 48, 3, 3), true, 1, 1));
+            ModelQuantizer.QuantizeWeights(QuantizationType.Uint8, ref model);
+            // As a model file of a package: the quantized constants run only after a save and a load.
+            string path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "WinogradConvTest.sentis");
+            ModelWriter.Save(path, model);
+            model = ModelLoader.Load(path);
+            System.IO.File.Delete(path);
+            Assert.That(model.layers.Exists(l => l.GetType().Name == "DequantizeUint8"), Is.True);
+            var expected = Run(model, input, BackendType.CPU);
+            Assert.That(WinogradConv.Apply(model), Is.EqualTo(1));
+            Assert.That(NarrowConv.Apply(model), Is.EqualTo(1));
+            AssertClose(expected, Run(model, input, BackendType.GPUCompute));
+        }
+
         [Test]
         public void Apply_ReplacesOnly3x3Stride1() {
             var input = new TensorShape(1, 32, 16, 16);

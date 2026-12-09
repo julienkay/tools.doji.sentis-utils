@@ -25,9 +25,9 @@ namespace Doji.AI {
 
         /// <summary>
         /// The most bytes of the transformed input and of the products of one chunk of tiles. A larger chunk makes
-        /// longer matrix products and fewer dispatches, and takes more GPU memory while the layer runs. Default 256 MiB.
+        /// longer matrix products and fewer dispatches, and takes more GPU memory, which the worker keeps in its pool. Default 64 MiB.
         /// </summary>
-        public static long ChunkBytes { get; set; } = 256L << 20;
+        public static long ChunkBytes { get; set; } = 64L << 20;
 
         /// <summary>
         /// Replaces each 2D Conv of <paramref name="model"/> with a 3 x 3 kernel, stride 1, dilation 1, one group and

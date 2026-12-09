@@ -72,7 +72,10 @@ namespace Doji.AI {
             return outputChannels <= 4 || (outputChannels <= MaxOutputChannels && kernelSize > 1);
         }
 
-        /// <summary>The shape of the constant at <paramref name="index"/>, or behind a few Cast layers; null if it is not a constant.</summary>
+        /// <summary>
+        /// The shape of the constant at <paramref name="index"/>, or behind a few Cast or DequantizeUint8 layers (the
+        /// weights of a model quantized to uint8); null if it is not a constant.
+        /// </summary>
         internal static TensorShape? ConstantShape(Model model, int index, int depth) {
             foreach (var constant in model.constants) {
                 if (constant.index == index) {
@@ -83,7 +86,8 @@ namespace Doji.AI {
                 return null;
             }
             foreach (var layer in model.layers) {
-                if (layer is Unity.InferenceEngine.Layers.Cast && layer.outputs.Length > 0 && layer.outputs[0] == index) {
+                if ((layer is Unity.InferenceEngine.Layers.Cast || layer is Unity.InferenceEngine.Layers.DequantizeUint8)
+                    && layer.outputs.Length > 0 && layer.outputs[0] == index) {
                     return ConstantShape(model, layer.inputs[0], depth - 1);
                 }
             }
