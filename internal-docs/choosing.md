@@ -41,6 +41,7 @@ Decode runs hundreds of small layers per token, so the number of layers matters 
 | GroupNorm, GroupNorm + SiLU | `Fused.GroupNorm(input, scale, bias, groups, epsilon, silu)` | [Fused](fused.md) |
 | Nearest or bilinear upsample | `FunctionalResize.Interpolate` (graph in code), `FunctionalResize.UseFastResize` (loaded model) | [Dispatch audit](dispatch-audit.md) |
 | Pixel shuffle, DepthToSpace | `FunctionalReshape.PixelShuffle` (torch order), `FunctionalReshape.DepthToSpace` (ONNX DCR) | [Dispatch audit](dispatch-audit.md) |
+| Conv with more than 4194240 output positions (2048 x 2048) | `LargeConv.Apply`, `ModelFile.UseLargeConv` | [Dispatch audit](dispatch-audit.md) |
 | Large images | Process in tiles that keep every op under the limits below | [Dispatch audit](dispatch-audit.md) |
 
 ### Any model
@@ -60,7 +61,8 @@ Several edits look for patterns of Inference Engine layers, and an earlier edit 
 2. `UseUpdateCache`. It looks for a Concat that reads a cache input.
 3. `UseHalfPrecision`. It puts a cast after each float16 input, which hides the Concat from `UseUpdateCache`: so after it.
 4. `UseFastResize`. No other edit looks for Resize.
-5. `UseZeroCopyReshape`, last by habit. The other edits see through its `ZeroCopyView` layers (`GraphIndex` gives the wrapped Reshape), so an attention fusion after it still finds `repeat_kv`.
+5. `UseLargeConv`. No other edit looks for Conv.
+6. `UseZeroCopyReshape`, last by habit. The other edits see through its `ZeroCopyView` layers (`GraphIndex` gives the wrapped Reshape), so an attention fusion after it still finds `repeat_kv`.
 
 `QuantizedGather.Fuse` and `Readbacks.Avoid` run when `ModelFile` opens a file, before all of these.
 
@@ -69,7 +71,7 @@ A new edit that matches layer types must use `GraphIndex` (or `ZeroCopyView.Unwr
 ## What to look out for
 
 - **Never save a changed model.** A model that uses sentis-utils layers, or that a `Use...` pass changed, must not go through `ModelWriter.Save`. Convert and save the plain model, then apply the passes after each load.
-- **Dispatch limits on the GPU.** Some Inference Engine ops skip their dispatch above 65535 thread groups on one axis. The output is then wrong, and the log shows only a warning, "Exceeded safe compute dispatch group count limit per dimension". Treat that warning as an error. Known limits: DepthToSpace above 524280 output pixels, ScaleBias and BatchNorm above 524280 pixels per channel, LayerNorm above 65535 rows (tokens), Conv above 4194240 output pixels (2048 x 2048). The full table is in [Dispatch audit](dispatch-audit.md).
+- **Dispatch limits on the GPU.** Some Inference Engine ops skip their dispatch above 65535 thread groups on one axis. The output is then wrong, and the log shows only a warning, "Exceeded safe compute dispatch group count limit per dimension". Treat that warning as an error. Known limits: DepthToSpace above 524280 output pixels, ScaleBias and BatchNorm above 524280 pixels per channel, LayerNorm above 65535 rows (tokens), Conv above 4194240 output pixels (2048 x 2048; `LargeConv` fixes it). The full table is in [Dispatch audit](dispatch-audit.md).
 - **Reshape is a full copy on the GPU** in Inference Engine. `ModelFile.UseZeroCopyReshape` removes the copy only when the reshape is the last reader of its input and the worker uses `FittedModelStorage` (a `ModelFile` worker); a plain `Worker` still copies. Prefer the fused layers that take the layout the model needs directly (`mergeHeads` of `ScaledDotProductAttention`, the (batch, tokens, heads * size) states of `UpdateCache`).
 - **Readbacks.** `DownloadToArray` in a batch-mode loop without frames keeps every readback in RAM. Use a reused array with `ComputeBuffer.GetData`, or let a frame pass between runs. A CPU read of a GPU tensor waits for the GPU: keep shape math on the CPU (see [Readbacks](readbacks.md)).
 - **A new kernel or a fused layer needs an output check.** Compare with the unfused graph or the CPU backend in an EditMode test, at a small shape and at a shape above any dispatch limit.

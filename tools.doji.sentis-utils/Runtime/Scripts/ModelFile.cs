@@ -177,6 +177,16 @@ namespace Doji.AI {
         }
 
         /// <summary>
+        /// Lets the Conv layers of the workers created after this run on the GPU at any output size, as
+        /// <see cref="LargeConv.Apply"/> does.
+        /// </summary>
+        /// <returns>The number of replaced layers.</returns>
+        public int UseLargeConv() {
+            ThrowIfDisposed();
+            return LargeConv.Apply(_model);
+        }
+
+        /// <summary>
         /// Applies the chosen graph edits to the workers created after this, in the order that lets each one find
         /// its pattern, as <see cref="ModelOptimizations.Apply"/> does.
         /// </summary>
