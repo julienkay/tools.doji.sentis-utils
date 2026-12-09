@@ -1,0 +1,63 @@
+# Choosing optimizations
+
+Which sentis-utils features to use for a model, and what to look out for. This page is for sessions that add or optimize a model in a package built on Inference Engine (tools.doji.transformers, diffusers, crisp, com.doji.depth-anything, sam3, and others). Each row links to the page that explains the feature; read that page before you use it.
+
+When you add a feature to sentis-utils, add its row here.
+
+## By model type
+
+### Language models (decoder-only transformers)
+
+| Need | Use | Page |
+|---|---|---|
+| Load a large `.sentis` file without a managed copy of the weights | `ModelFile.Open`, `CreateWorker` / `CreateWorkerAsync` | [ModelFile](model-file.md) |
+| Weights from GGUF or another source, graph built in code | `ExternalWeights`, then `Compile` to a `ModelFile` | [ExternalWeights](external-weights.md) |
+| Quantized weights on the GPU (Q4_K, Q8_0, F16, ...) | `BlockQuant.MatMul`, `BlockQuant.Gather`, `BlockQuant.ExpertMatMul` for MoE | [BlockQuant](block-quant.md) |
+| uint8 model from `ModelQuantizer` with a large vocabulary | `QuantizedGather.Fuse` | [QuantizedGather](quantized-gather.md) |
+| Attention with a KV cache, fast decode | `Attention.ScaledDotProductAttention` (graph in code) or `UseScaledDotProductAttention` (loaded model); `Attention.UpdateCache` / `UseUpdateCache` | [Attention](attention.md) |
+| RoPE | `Attention.ApplyRotaryPosEmb` | [Rotary](rotary.md) |
+| Residual add + RMSNorm, SiLU MLP | `Fused.AddRMSNorm`, `Fused.SiluAndMul` | [Fused](fused.md) |
+| Gated DeltaNet layers (Qwen3.5, Qwen3-Next) | `LinearAttention.GatedDeltaRule` | [GatedDeltaRule](gated-delta-rule.md) |
+| KV cache memory | `ModelFile.UseHalfPrecision` on the cache inputs and outputs | [HalfPrecision](half-precision.md) |
+| No GPU-to-CPU sync for sequence lengths | `Readbacks.Avoid` (`ModelFile` applies it) | [Readbacks](readbacks.md) |
+| Keep the KV cache between runs without copies | `WorkerUtils.TakeOutput`, `TryGiveInput`, `TryReserveOutput` with `FittedModelStorage` | [FittedModelStorage](fitted-model-storage.md) |
+
+Decode runs hundreds of small layers per token, so the number of layers matters as much as the work in them: prefer the fused layers.
+
+### Diffusion transformers (DiT, MMDiT, FLUX, SeedVR2 NaDiT)
+
+| Need | Use | Page |
+|---|---|---|
+| adaLN-Zero residual and modulated norm | `Fused.GatedAddRMSNorm` | [Fused](fused.md) |
+| GELU tanh with a bias | `Fused.BiasGeluTanh` | [Fused](fused.md) |
+| Attention over many image or video tokens | `ModelFile.UseFlashAttention`, or `SliceAttention` when flash does not apply | [Attention](attention.md) |
+| Model larger than VRAM | `ModelFile.CreateStreamingWorker` (much slower: all weights upload on every run) | [StreamingWorker](streaming-worker.md) |
+| Quantized linear weights | `BlockQuant.MatMul` | [BlockQuant](block-quant.md) |
+
+### Convolutional models (VAE decoders and encoders, UNets, upscalers, depth and segmentation models)
+
+| Need | Use | Page |
+|---|---|---|
+| GroupNorm, GroupNorm + SiLU | `Fused.GroupNorm(input, scale, bias, groups, epsilon, silu)` | [Fused](fused.md) |
+| Nearest or bilinear upsample | `FunctionalResize.Interpolate` (graph in code), `FunctionalResize.UseFastResize` (loaded model) | [Dispatch audit](dispatch-audit.md) |
+| Pixel shuffle, DepthToSpace | `FunctionalReshape.PixelShuffle` (torch order), `FunctionalReshape.DepthToSpace` (ONNX DCR) | [Dispatch audit](dispatch-audit.md) |
+| Large images | Process in tiles that keep every op under the limits below | [Dispatch audit](dispatch-audit.md) |
+
+### Any model
+
+| Need | Use | Page |
+|---|---|---|
+| A run longer than a frame in a real-time app | `commandBuffer.ScheduleInParts` | [ScheduleInParts](schedule-in-parts.md) |
+| No GPU copy in Reshape, Flatten, Squeeze, Unsqueeze and Identity | `ModelFile.UseZeroCopyReshape` (loaded model, `ModelFile` worker), `ZeroCopyReshape.Apply` | [ZeroCopyReshape](zero-copy-reshape.md) |
+| Free activations of a worker kept for later | `WorkerUtils.TryReleaseActivations` | [FittedModelStorage](fitted-model-storage.md) |
+| Upload many weights in batch mode or one long step | `GpuUpload` (`ModelFile.CreateWorker` uses it) | [GpuUpload](gpu-upload.md) |
+
+## What to look out for
+
+- **Never save a changed model.** A model that uses sentis-utils layers, or that a `Use...` pass changed, must not go through `ModelWriter.Save`. Convert and save the plain model, then apply the passes after each load.
+- **Dispatch limits on the GPU.** Some Inference Engine ops skip their dispatch above 65535 thread groups on one axis. The output is then wrong, and the log shows only a warning, "Exceeded safe compute dispatch group count limit per dimension". Treat that warning as an error. Known limits: DepthToSpace above 524280 output pixels, ScaleBias and BatchNorm above 524280 pixels per channel, LayerNorm above 65535 rows (tokens), Conv above 4194240 output pixels (2048 x 2048). The full table is in [Dispatch audit](dispatch-audit.md).
+- **Reshape is a full copy on the GPU** in Inference Engine. `ModelFile.UseZeroCopyReshape` removes the copy only when the reshape is the last reader of its input and the worker uses `FittedModelStorage` (a `ModelFile` worker); a plain `Worker` still copies. Prefer the fused layers that take the layout the model needs directly (`mergeHeads` of `ScaledDotProductAttention`, the (batch, tokens, heads * size) states of `UpdateCache`).
+- **Readbacks.** `DownloadToArray` in a batch-mode loop without frames keeps every readback in RAM. Use a reused array with `ComputeBuffer.GetData`, or let a frame pass between runs. A CPU read of a GPU tensor waits for the GPU: keep shape math on the CPU (see [Readbacks](readbacks.md)).
+- **A new kernel or a fused layer needs an output check.** Compare with the unfused graph or the CPU backend in an EditMode test, at a small shape and at a shape above any dispatch limit.
+- **Measure before you claim a speedup.** Follow the `model-perf-run` skill: one Unity at a time, headless, repeated runs, warm and cold separated. To find slow kernels, compare an op's bytes per second with a plain elementwise copy, as [Dispatch audit](dispatch-audit.md) does.
+- **No machine figures in changelogs.** Timings and memory peaks go in a README performance table with the date, Unity version and hardware.

@@ -2,6 +2,8 @@
 
 Short pages, one per idea. Each one says what the feature does, which well-known approach it copies, and how it is built on top of Unity Inference Engine (formerly Sentis). These pages are for maintainers and are not part of the package.
 
+To pick the features for a model, start at [Choosing optimizations](choosing.md): the features by model type, and what to look out for.
+
 | Page | In one line | Similar to |
 |---|---|---|
 | [ModelFile](model-file.md) | Weights stay in the `.sentis` file until a worker needs them. | safetensors lazy loading, `low_cpu_mem_usage` |

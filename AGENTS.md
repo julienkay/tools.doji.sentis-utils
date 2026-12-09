@@ -13,7 +13,7 @@ From the companion project, the repository root is `../..`.
   - `Runtime/Resources/ComputeShaders/`: the compute shaders of the custom layers.
   - `Tests/Editor/`: EditMode tests.
 - `projects/SentisUtils/`: the companion project. It references the package with a local `file:` path. Open and test from here.
-- `internal-docs/`: maintainer notes, one page per feature: what it does, the industry approach it follows, and how it is built on Inference Engine. Start at `internal-docs/README.md`. Update a page when you change its feature.
+- `internal-docs/`: maintainer notes, one page per feature: what it does, the industry approach it follows, and how it is built on Inference Engine. Start at `internal-docs/README.md`. Update a page when you change its feature. `internal-docs/choosing.md` says which feature fits which model type: add a row there when you add a feature. Sessions in the model packages read it through the `sentis-model-support` skill.
 
 ## Working with Inference Engine
 
