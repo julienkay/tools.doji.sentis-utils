@@ -34,3 +34,4 @@ Follow the `doji-changelog` skill. No figures measured on one machine (tokens/s,
 
 - Preserve `.meta` files when you move or add Unity assets and scripts.
 - Run the EditMode tests in the companion project after a change to a custom layer or to `FittedModelStorage`.
+- After a change to a kernel, a graph edit or a default setting that can change outputs, also run the tests of the packages that depend on sentis-utils and use that code. A change can pass here and still break a dependent package's comparison with its reference.
