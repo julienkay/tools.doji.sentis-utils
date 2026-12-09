@@ -81,6 +81,40 @@ namespace Doji.AI.Editor.Tests {
             Assert.That(Run(model, backend, repeat), Is.EqualTo(expected).Within(1e-5f));
         }
 
+        /// <summary>
+        /// ZeroCopyReshape before the fusion: the fusion finds repeat_kv in the ZeroCopyView layers as it finds it in
+        /// the Reshape and Unsqueeze layers, so the order of the two edits does not matter.
+        /// </summary>
+        [Test]
+        public void UseScaledDotProductAttention_AfterZeroCopyReshape_ReplacesTheEagerAttention([ValueSource(nameof(Backends))] BackendType backend) {
+            float[] expected = Run(EagerAttention(true), backend, true);
+            var model = EagerAttention(true);
+            Assert.That(ZeroCopyReshape.Apply(model), Is.GreaterThan(0));
+            Assert.That(Attention.UseScaledDotProductAttention(model), Is.EqualTo(1));
+            var names = model.layers.Select(l => l.GetType().Name).ToArray();
+            Assert.That(names.Intersect(new[] { "Softmax", "Expand", "Transpose", "MatMul" }), Is.Empty, "repeat_kv went into the layer");
+            Assert.That(Run(model, backend, true), Is.EqualTo(expected).Within(1e-5f));
+        }
+
+        /// <summary>
+        /// ModelOptimizations applies UpdateCache before HalfPrecision. In the other order, the cast that
+        /// HalfPrecision puts after the cache input hides the Concat, and UpdateCache finds nothing.
+        /// </summary>
+        [Test]
+        public void ModelOptimizations_AppliesUpdateCacheBeforeHalfPrecision() {
+            var cache = new[] { "past_key_values.0.key" };
+            var model = ConcatCache();
+            var result = new ModelOptimizations {
+                CachePastInputs = cache, CachePositionInput = "cache_position", HalfInputs = cache,
+            }.Apply(model);
+            Assert.That(result.CacheUpdates, Is.EqualTo(1), result.ToString());
+            Assert.That(result.HalfPrecision, Is.EqualTo(1), result.ToString());
+
+            var reversed = ConcatCache();
+            Assert.That(HalfPrecision.Apply(reversed, cache, new string[0]), Is.EqualTo(1));
+            Assert.That(Attention.UseUpdateCache(reversed, cache, "cache_position"), Is.EqualTo(0), "the reason for the order");
+        }
+
         private static Model ConcatCache() {
             var graph = new FunctionalGraph();
             var past = graph.AddInput<float>(new DynamicTensorShape(1, KeyHeads, -1, Size), "past_key_values.0.key");

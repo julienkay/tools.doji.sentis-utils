@@ -44,7 +44,7 @@ With the edit, Mul and Reshape cost what the Mul alone costs: the Reshape runs n
 
 ## Limits
 
-- Apply it after the other graph edits: `Attention.UseScaledDotProductAttention` looks for `Layers.Reshape` and `Layers.Unsqueeze` (the `repeat_kv` pattern), and does not see them inside a `ZeroCopyView`.
+- The other graph edits see through `ZeroCopyView`: `GraphIndex` gives the layer it wraps (`ZeroCopyView.Unwrap`), so `Attention.UseScaledDotProductAttention` still finds `repeat_kv` (Unsqueeze, Expand, Reshape) after this pass. `ModelOptimizations` still applies it last.
 - A model with `ZeroCopyView` layers cannot be saved: `SerializeFields` throws.
 - A given input that a reshape moves loses its data. The caller already must not use a given input.
 - Slice is not a view here: it would need an offset into the buffer, and Inference Engine's kernels read every tensor from offset 0.

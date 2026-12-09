@@ -108,6 +108,13 @@ namespace Doji.AI {
     }
 
     /// <summary>The producer and the readers of each tensor of a model, for the graph edits of this package.</summary>
+    /// <remarks>
+    /// For a <see cref="Layers.ZeroCopyView"/>, it gives the layer that the view wraps (a Reshape, Squeeze, ...), which
+    /// shares its input and output arrays, so a pass finds the same patterns before and after
+    /// <see cref="ZeroCopyReshape.Apply"/>. Edit a layer's arrays in place, or replace the layer in
+    /// <see cref="Model.layers"/>; do not assign new arrays to a layer that <see cref="Producer"/> or
+    /// <see cref="Readers"/> gave.
+    /// </remarks>
     internal sealed class GraphIndex {
 
         private readonly Model _model;
@@ -119,7 +126,8 @@ namespace Doji.AI {
 
         public GraphIndex(Model model) {
             _model = model;
-            foreach (var layer in model.layers) {
+            foreach (var modelLayer in model.layers) {
+                var layer = Layers.ZeroCopyView.Unwrap(modelLayer);
                 foreach (int output in layer.outputs) {
                     _producer[output] = layer;
                 }

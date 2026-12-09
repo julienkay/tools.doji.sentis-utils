@@ -29,6 +29,18 @@ namespace Unity.InferenceEngine.Layers {
             this.original = original;
         }
 
+        /// <summary>
+        /// The layer that <paramref name="layer"/> wraps if it is a <see cref="ZeroCopyView"/>, otherwise the layer
+        /// itself. Graph edits match on this, so they find a Reshape whether or not it was replaced.
+        /// </summary>
+        internal static Layer Unwrap(Layer layer) {
+            if (layer is not ZeroCopyView view) {
+                return layer;
+            }
+            view.Sync();
+            return view.original;
+        }
+
         /// <summary>Whether <see cref="ZeroCopyView"/> can replace <paramref name="layer"/>.</summary>
         public static bool CanReplace(Layer layer) => layer is Reshape or Flatten or Squeeze or Unsqueeze or Identity;
 
@@ -108,8 +120,8 @@ namespace Doji.AI {
         /// layer whose output takes the GPU buffer of its input instead of a copy, when that is safe: in a worker of
         /// <see cref="ModelFile.CreateWorker"/> on <see cref="BackendType.GPUCompute"/>, when the layer is the last
         /// reader of its input and the input is not an input that the caller owns or a model output. In other
-        /// workers and cases, the layer copies as before. Apply it after the other graph edits, such as
-        /// <see cref="Attention.UseScaledDotProductAttention"/>, which look for these layers. A model with these
+        /// workers and cases, the layer copies as before. The graph edits of this package see through these
+        /// layers, so the order does not matter; <see cref="ModelOptimizations"/> applies it last. A model with these
         /// layers cannot be saved with <c>ModelWriter</c>.
         /// </summary>
         /// <returns>The number of replaced layers.</returns>

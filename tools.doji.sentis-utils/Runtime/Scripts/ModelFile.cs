@@ -158,12 +158,31 @@ namespace Doji.AI {
         /// <summary>
         /// Makes the Reshape, Flatten, Squeeze, Unsqueeze and Identity layers of the workers created after this take
         /// the GPU buffer of their input instead of a copy where that is safe, as <see cref="ZeroCopyReshape.Apply"/>
-        /// does. Call it after the other graph edits, which look for these layers.
+        /// does.
         /// </summary>
         /// <returns>The number of replaced layers.</returns>
         public int UseZeroCopyReshape() {
             ThrowIfDisposed();
             return ZeroCopyReshape.Apply(_model);
+        }
+
+        /// <summary>
+        /// Replaces the Resize layers of the workers created after this with the faster GPU kernel, as
+        /// <see cref="FunctionalResize.UseFastResize"/> does.
+        /// </summary>
+        /// <returns>The number of replaced layers.</returns>
+        public int UseFastResize() {
+            ThrowIfDisposed();
+            return FunctionalResize.UseFastResize(_model);
+        }
+
+        /// <summary>
+        /// Applies the chosen graph edits to the workers created after this, in the order that lets each one find
+        /// its pattern, as <see cref="ModelOptimizations.Apply"/> does.
+        /// </summary>
+        public ModelOptimizationResult Optimize(ModelOptimizations optimizations) {
+            ThrowIfDisposed();
+            return optimizations.Apply(_model);
         }
 
         /// <summary>

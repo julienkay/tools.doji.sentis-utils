@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 - `ZeroCopyReshape.Apply` and `ModelFile.UseZeroCopyReshape` let Reshape, Flatten, Squeeze, Unsqueeze and Identity layers run without a copy on `BackendType.GPUCompute`. When the layer is the last reader of its input, the output takes the GPU buffer of the input. This works in workers of `ModelFile.CreateWorker`. Other workers, and inputs that the caller owns, still get a copy. A model changed this way cannot be saved with `ModelWriter`.
 
+- `ModelOptimizations` and `ModelFile.Optimize` apply the chosen graph edits (attention, `UseUpdateCache`, `UseHalfPrecision`, `UseFastResize`, `UseZeroCopyReshape`) in the order that lets each one find its pattern. Called one by one in another order, an edit can find nothing: for example, `UseUpdateCache` after `UseHalfPrecision` replaces no Concat. `ModelFile.UseFastResize` applies `FunctionalResize.UseFastResize`. The graph edits see through the layers of `ZeroCopyReshape`, so `UseScaledDotProductAttention` also fuses attention after `UseZeroCopyReshape`.
+
 - `WorkerUtils.TryReleaseActivations` frees the memory of a worker's tensors and buffer pool, except its weights and the inputs the caller set. A worker of `ModelFile.CreateWorker` that is kept for later runs then holds only its weights, and the next run needs no weight upload.
 
 - `BlockQuant.IntegerDotProducts` turns the integer kernels of `BlockQuant.MatMul` on or off (see Changed).

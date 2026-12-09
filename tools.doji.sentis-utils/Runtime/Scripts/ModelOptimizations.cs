@@ -1,0 +1,97 @@
+using System.Collections.Generic;
+using Unity.InferenceEngine;
+
+namespace Doji.AI {
+
+    /// <summary>How <see cref="ModelOptimizations"/> runs the attention of a model.</summary>
+    public enum AttentionMode {
+        /// <summary>Keep the attention layers of the model.</summary>
+        Keep,
+        /// <summary><see cref="Attention.UseScaledDotProductAttention"/>: one layer per attention, fast with a KV cache.</summary>
+        ScaledDotProduct,
+        /// <summary><see cref="Attention.UseFlashAttention"/>: one flash attention kernel, for many queries.</summary>
+        Flash,
+        /// <summary><see cref="Attention.Slice"/>: a few queries at a time, at most <see cref="ModelOptimizations.SliceBytes"/> of scores.</summary>
+        Slice,
+    }
+
+    /// <summary>
+    /// The graph edits of sentis-utils to apply to a model, in the order that lets each one find its pattern. Set the
+    /// ones you want, then call <see cref="Apply"/> or <see cref="ModelFile.Optimize"/> before you create the workers.
+    /// </summary>
+    /// <remarks>
+    /// The order: attention, <see cref="Attention.UseUpdateCache"/>, <see cref="HalfPrecision.Apply"/>,
+    /// <see cref="FunctionalResize.UseFastResize"/>, <see cref="Doji.AI.ZeroCopyReshape.Apply"/>. UpdateCache looks
+    /// for a Concat that reads a cache input, and HalfPrecision puts a cast between the two, so UpdateCache goes first.
+    /// Do not save the model afterwards with <c>ModelWriter.Save</c>.
+    /// </remarks>
+    public sealed class ModelOptimizations {
+
+        /// <summary>How to run the attention. Default: <see cref="AttentionMode.Keep"/>.</summary>
+        public AttentionMode Attention { get; set; } = AttentionMode.Keep;
+
+        /// <summary>The bytes of scores per slice, for <see cref="AttentionMode.Slice"/>.</summary>
+        public long SliceBytes { get; set; } = Doji.AI.Attention.DefaultSliceBytes;
+
+        /// <summary>The cache inputs for <see cref="Doji.AI.Attention.UseUpdateCache"/>; null for none.</summary>
+        public ICollection<string> CachePastInputs { get; set; }
+
+        /// <summary>The name of the cache position input that <see cref="Doji.AI.Attention.UseUpdateCache"/> adds.</summary>
+        public string CachePositionInput { get; set; }
+
+        /// <summary>The inputs that <see cref="HalfPrecision.Apply"/> makes float16; null for none.</summary>
+        public ICollection<string> HalfInputs { get; set; }
+
+        /// <summary>The outputs that <see cref="HalfPrecision.Apply"/> makes float16; null for none.</summary>
+        public ICollection<string> HalfOutputs { get; set; }
+
+        /// <summary>Replace the Resize layers with the faster GPU kernel of <see cref="FunctionalResize"/>.</summary>
+        public bool FastResize { get; set; }
+
+        /// <summary>Let Reshape, Flatten, Squeeze, Unsqueeze and Identity skip their GPU copy (<see cref="Doji.AI.ZeroCopyReshape"/>).</summary>
+        public bool ZeroCopyReshape { get; set; }
+
+        /// <summary>Applies the chosen edits to <paramref name="model"/> in their order.</summary>
+        /// <returns>What each edit changed.</returns>
+        public ModelOptimizationResult Apply(Model model) {
+            var result = new ModelOptimizationResult {
+                Attentions = Attention switch {
+                    AttentionMode.ScaledDotProduct => Doji.AI.Attention.UseScaledDotProductAttention(model),
+                    AttentionMode.Flash => Doji.AI.Attention.UseFlashAttention(model),
+                    AttentionMode.Slice => Doji.AI.Attention.Slice(model, SliceBytes),
+                    _ => 0,
+                },
+            };
+            if (CachePastInputs != null && CachePastInputs.Count > 0) {
+                result.CacheUpdates = Doji.AI.Attention.UseUpdateCache(model, CachePastInputs, CachePositionInput);
+            }
+            if (HalfInputs != null || HalfOutputs != null) {
+                result.HalfPrecision = HalfPrecision.Apply(model, HalfInputs ?? new string[0], HalfOutputs ?? new string[0]);
+            }
+            if (FastResize) {
+                result.Resizes = FunctionalResize.UseFastResize(model);
+            }
+            if (ZeroCopyReshape) {
+                result.ZeroCopyViews = Doji.AI.ZeroCopyReshape.Apply(model);
+            }
+            return result;
+        }
+    }
+
+    /// <summary>What <see cref="ModelOptimizations.Apply"/> changed: the count that each edit returned.</summary>
+    public struct ModelOptimizationResult {
+        /// <summary>Replaced or sliced attentions.</summary>
+        public int Attentions;
+        /// <summary>Concats of a cache input replaced with UpdateCache.</summary>
+        public int CacheUpdates;
+        /// <summary>Inputs and outputs made float16.</summary>
+        public int HalfPrecision;
+        /// <summary>Resize layers replaced.</summary>
+        public int Resizes;
+        /// <summary>Reshape, Flatten, Squeeze, Unsqueeze and Identity layers replaced.</summary>
+        public int ZeroCopyViews;
+
+        public override string ToString() =>
+            $"attentions {Attentions}, cache updates {CacheUpdates}, half precision {HalfPrecision}, resizes {Resizes}, zero-copy views {ZeroCopyViews}";
+    }
+}

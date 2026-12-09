@@ -52,6 +52,20 @@ Decode runs hundreds of small layers per token, so the number of layers matters 
 | Free activations of a worker kept for later | `WorkerUtils.TryReleaseActivations` | [FittedModelStorage](fitted-model-storage.md) |
 | Upload many weights in batch mode or one long step | `GpuUpload` (`ModelFile.CreateWorker` uses it) | [GpuUpload](gpu-upload.md) |
 
+## Order of graph edits
+
+Several edits look for patterns of Inference Engine layers, and an earlier edit can change those layers. The result stays correct in any order, but an edit that runs too late finds nothing, and the model runs without it. `ModelOptimizations` (`ModelFile.Optimize`) applies the edits in this order; use it rather than calling them one by one.
+
+1. Attention: one of `UseScaledDotProductAttention`, `UseFlashAttention` or `SliceAttention`. They are alternatives: all three take the MatMul, Softmax, MatMul pattern, and the first one applied wins.
+2. `UseUpdateCache`. It looks for a Concat that reads a cache input.
+3. `UseHalfPrecision`. It puts a cast after each float16 input, which hides the Concat from `UseUpdateCache`: so after it.
+4. `UseFastResize`. No other edit looks for Resize.
+5. `UseZeroCopyReshape`, last by habit. The other edits see through its `ZeroCopyView` layers (`GraphIndex` gives the wrapped Reshape), so an attention fusion after it still finds `repeat_kv`.
+
+`QuantizedGather.Fuse` and `Readbacks.Avoid` run when `ModelFile` opens a file, before all of these.
+
+A new edit that matches layer types must use `GraphIndex` (or `ZeroCopyView.Unwrap`), so it sees through `ZeroCopyView`, and gets its place in `ModelOptimizations`.
+
 ## What to look out for
 
 - **Never save a changed model.** A model that uses sentis-utils layers, or that a `Use...` pass changed, must not go through `ModelWriter.Save`. Convert and save the plain model, then apply the passes after each load.
