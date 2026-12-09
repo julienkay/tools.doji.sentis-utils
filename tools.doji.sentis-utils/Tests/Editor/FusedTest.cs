@@ -66,6 +66,77 @@ namespace Doji.AI.Editor.Tests {
             Assert.That(norm, Is.EqualTo(expectedNorm).Within(1e-5f));
         }
 
+        /// <returns>The sum and the modulated norm.</returns>
+        private static (float[], float[]) RunGatedAddRMSNorm(TensorShape shape, bool fused, BackendType backend) {
+            int size = shape[-1];
+            var graph = new FunctionalGraph();
+            var x = graph.AddInput<float>(shape);
+            var residual = graph.AddInput<float>(shape);
+            var vector = new TensorShape(size);
+            var gate = graph.AddInput<float>(vector);
+            var bias = graph.AddInput<float>(vector);
+            var scale = graph.AddInput<float>(vector);
+            var shift = graph.AddInput<float>(vector);
+            FunctionalTensor sum, normed;
+            if (fused) {
+                (sum, normed) = Fused.GatedAddRMSNorm(x, residual, gate, bias, scale, shift, Epsilon);
+            } else {
+                sum = residual + gate * (x + bias);
+                normed = F.RMSNorm(sum, scale, Epsilon) + shift;
+            }
+            var model = graph.Compile(sum, normed);
+            using var worker = new Worker(model, backend);
+            using var tx = new Tensor<float>(shape, Values(shape.length, 1));
+            using var tr = new Tensor<float>(shape, Values(shape.length, 2));
+            using var tg = new Tensor<float>(vector, Values(size, 3));
+            using var tb = new Tensor<float>(vector, Values(size, 4));
+            using var ts = new Tensor<float>(vector, Values(size, 5));
+            using var th = new Tensor<float>(vector, Values(size, 6));
+            worker.Schedule(tx, tr, tg, tb, ts, th);
+            return (Download(worker, 0), Download(worker, 1));
+        }
+
+        [Test]
+        public void GatedAddRMSNorm_GivesTheGatedSumAndTheModulatedNorm([ValueSource(nameof(Backends))] BackendType backend,
+            [ValueSource(nameof(NormShapes))] TensorShape shape) {
+            var (expectedSum, expectedNorm) = RunGatedAddRMSNorm(shape, false, BackendType.CPU);
+            var (sum, norm) = RunGatedAddRMSNorm(shape, true, backend);
+            Assert.That(sum, Is.EqualTo(expectedSum).Within(1e-5f));
+            Assert.That(norm, Is.EqualTo(expectedNorm).Within(1e-4f));
+        }
+
+        private static float[] RunBiasGeluTanh(TensorShape shape, bool fused, BackendType backend) {
+            int size = shape[-1];
+            var graph = new FunctionalGraph();
+            var x = graph.AddInput<float>(shape);
+            var bias = graph.AddInput<float>(new TensorShape(size));
+            FunctionalTensor output;
+            if (fused) {
+                output = Fused.BiasGeluTanh(x, bias);
+            } else {
+                var v = x + bias;
+                output = 0.5f * v * (1f + F.Tanh(0.7978845608f * (v + 0.044715f * v * v * v)));
+            }
+            using var worker = new Worker(graph.Compile(output), backend);
+            // Values up to 20 in size: tanh must stay finite.
+            var values = Values(shape.length, 1);
+            for (int i = 0; i < values.Length; i++) {
+                values[i] *= 10;
+            }
+            using var tx = new Tensor<float>(shape, values);
+            using var tb = new Tensor<float>(new TensorShape(size), Values(size, 2));
+            worker.Schedule(tx, tb);
+            return Download(worker, 0);
+        }
+
+        [Test]
+        public void BiasGeluTanh_GivesTheTanhGeluOfTheSum([ValueSource(nameof(Backends))] BackendType backend,
+            [ValueSource(nameof(NormShapes))] TensorShape shape) {
+            var expected = RunBiasGeluTanh(shape, false, BackendType.CPU);
+            var actual = RunBiasGeluTanh(shape, true, backend);
+            Assert.That(actual, Is.EqualTo(expected).Within(1e-4f));
+        }
+
         [Test]
         public void AddRMSNorm_Save_KeepsTheLayer() {
             string path = Path.Combine(Path.GetTempPath(), "AddRMSNormTest.sentis");

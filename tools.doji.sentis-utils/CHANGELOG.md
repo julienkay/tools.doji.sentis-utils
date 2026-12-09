@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 - `Fused.SiluAndMul` returns `silu(gate) * up` in one layer, as the MLP of Llama computes it.
 
+- `Fused.GatedAddRMSNorm` adds the output of a sublayer to the residual stream with a gate and a bias, and applies an RMSNorm with a scale and a shift to the sum, in one layer, as the adaLN-Zero blocks of diffusion transformers (DiT) do. It returns the sum and the norm.
+
+- `Fused.BiasGeluTanh` adds a bias and applies the GELU with the tanh approximation (`gelu(approximate="tanh")` of PyTorch) in one layer. `Functional.Gelu` is the exact form.
+
 - `BlockQuant.IntegerDotProducts` turns the integer kernels of `BlockQuant.MatMul` on or off (see Changed).
 
 ### Changed

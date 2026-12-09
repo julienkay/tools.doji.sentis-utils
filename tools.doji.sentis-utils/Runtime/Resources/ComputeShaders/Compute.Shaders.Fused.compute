@@ -1,12 +1,17 @@
 #pragma kernel AddRMSNorm
 #pragma kernel SiluAndMul
+#pragma kernel GatedAddRMSNorm
+#pragma kernel BiasGeluTanh
 
-// Fused layers of sentis-utils: AddRMSNormalization and SiluAndMul.
+// Fused layers of sentis-utils: AddRMSNormalization, SiluAndMul, GatedAddRMSNormalization and BiasGeluTanh.
 
 StructuredBuffer<float> Xptr;
 StructuredBuffer<float> Rptr;
 StructuredBuffer<float> Sptr;
 StructuredBuffer<float> Uptr;
+StructuredBuffer<float> Gptr;
+StructuredBuffer<float> Bptr;
+StructuredBuffer<float> Hptr;
 RWStructuredBuffer<float> SumPtr;
 RWStructuredBuffer<float> Optr;
 uint Rows, D, GroupsX, Length;
@@ -60,4 +65,52 @@ void SiluAndMul(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         return;
     float x = Xptr[i];
     Optr[i] = x / (1.0f + exp(-x)) * Uptr[i];
+}
+
+// One thread group per row of D values: Sum = R + G * (X + B), and O = S * Sum / sqrt(mean(Sum^2) + Epsilon) + H.
+// G (gate), B (bias), S (scale) and H (shift) have D values. Row = group.y * GroupsX + group.x.
+[numthreads(NORM_THREADS, 1, 1)]
+void GatedAddRMSNorm(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+{
+    uint row = group.y * GroupsX + group.x;
+    if (row >= Rows)
+        return;
+    uint t = thread.x;
+    uint start = row * D;
+    float squares = 0;
+    for (uint d = t; d < D; d += NORM_THREADS)
+    {
+        float s = Rptr[start + d] + Gptr[d] * (Xptr[start + d] + Bptr[d]);
+        SumPtr[start + d] = s;
+        squares += s * s;
+    }
+    s_Partial[t] = squares;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint stride = NORM_THREADS / 2; stride > 0; stride >>= 1)
+    {
+        if (t < stride)
+            s_Partial[t] += s_Partial[t + stride];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    float inv = 1.0f / sqrt(s_Partial[0] / D + Epsilon);
+    for (uint e = t; e < D; e += NORM_THREADS)
+    {
+        float s = Rptr[start + e] + Gptr[e] * (Xptr[start + e] + Bptr[e]);
+        Optr[start + e] = Sptr[e] * (s * inv) + Hptr[e];
+    }
+}
+
+// O = gelu(X + B) with the tanh approximation, 0.5 v (1 + tanh(sqrt(2 / pi) (v + 0.044715 v^3))), as
+// gelu(approximate="tanh") of PyTorch. B has D values (the last axis). tanh(u) = 1 - 2 / (exp(2 u) + 1) stays finite
+// for large |u|. Index = (group.y * GroupsX + group.x) * 256 + thread.
+[numthreads(ELEMENT_THREADS, 1, 1)]
+void BiasGeluTanh(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+{
+    uint i = (group.y * GroupsX + group.x) * ELEMENT_THREADS + thread.x;
+    if (i >= Length)
+        return;
+    float v = Xptr[i] + Bptr[i % D];
+    float u = 0.7978845608f * (v + 0.044715f * v * v * v);
+    float th = 1.0f - 2.0f / (exp(2.0f * u) + 1.0f);
+    Optr[i] = 0.5f * v * (1.0f + th);
 }
