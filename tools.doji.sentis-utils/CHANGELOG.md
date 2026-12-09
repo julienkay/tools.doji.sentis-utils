@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 - `BlockQuant.MatMul` on the GPU has new kernels for 2 to 16 rows of input. They read each weight block once for all rows. A run of a few tokens (a speculative draft, a short chat turn) now costs about as much as one token, not several times as much. The tiled kernels now start at 17 rows.
 - `BlockQuant.MatMul` on the GPU with one row of input (decoding one token) splits each row of the weight over all threads of a group. Small weights, such as key and value projections, now keep the GPU busy, so decoding is faster for all formats.
 - `BlockQuant.MatMul` on the GPU with one row of input uses integer dot products (`dot4add_i8packed`) on Direct3D 12 and Vulkan for large weights of Q4_0, IQ4_NL, IQ4_XS, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K and IQ2_XXS, as llama.cpp does. It quantizes the input to int8 in blocks of 32 values first, so the result differs slightly from the float kernels. Decoding of these formats is much faster. Direct3D 11 keeps the float kernels. Set `BlockQuant.IntegerDotProducts` to false for the float kernels everywhere.
+- `BlockQuant.MatMul` on the GPU with 17 or more rows of Q4_K, Q5_K, Q6_K or Q8_0 input (a prompt, the tokens of an image) uses tiled kernels with integer dot products on Direct3D 12 and Vulkan, as the `mul_mat_q` kernels of llama.cpp do. Large inputs run much faster. The input is quantized to int8 in blocks of 32 values, so the result differs slightly from the float kernels, as with one row. Direct3D 11 keeps the float kernels.
 
 ### Fixed
 

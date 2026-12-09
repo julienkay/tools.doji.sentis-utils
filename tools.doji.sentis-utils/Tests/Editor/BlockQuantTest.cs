@@ -572,6 +572,22 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
+        /// <summary>
+        /// The tiled GPU kernels with integer dot products (Dp4aTiled*), for many rows of input, on Direct3D 12 and
+        /// Vulkan. M and N are not multiples of the tile of 64, and k holds more than one chunk of 64 values of each
+        /// super-block.
+        /// </summary>
+        [Test]
+        public void MatMul_WithIntegerDotProductsAndManyRows_GivesTheProductWithTheQuantizedInput(
+            [ValueSource(nameof(Formats))] BlockQuantFormat format, [Values(17, 70, 130)] int m, [Values(37, 1027)] int n,
+            [Values(512, 4352)] int k) {
+            var usesTiled = Kernels.GetMethod("UsesDp4aTiled", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            if (!(bool)usesTiled.Invoke(null, new object[] { format, m, k })) {
+                Assert.Ignore($"No tiled integer kernel for {format} on {SystemInfo.graphicsDeviceType}.");
+            }
+            AssertMatMul(BackendType.GPUCompute, format, m, k, n, quantizeInput: true);
+        }
+
         /// <summary>The input quantized as block_q8_1 of ggml (quantize_q8_1), and the largest scale of its blocks.</summary>
         private static float[] QuantizeQ8_1(float[] x, out float maxScale) {
             var q = new float[x.Length];
@@ -591,7 +607,18 @@ namespace Doji.AI.Editor.Tests {
             return q;
         }
 
+        // Without quantizeInput, the float kernels run: the integer kernels change the product by the rounding of the input.
         private static void AssertMatMul(BackendType backend, BlockQuantFormat format, int m, int k, int N = N, bool quantizeInput = false) {
+            bool saved = BlockQuant.IntegerDotProducts;
+            BlockQuant.IntegerDotProducts = quantizeInput;
+            try {
+                AssertMatMulWith(backend, format, m, k, N, quantizeInput);
+            } finally {
+                BlockQuant.IntegerDotProducts = saved;
+            }
+        }
+
+        private static void AssertMatMulWith(BackendType backend, BlockQuantFormat format, int m, int k, int N, bool quantizeInput) {
             byte[] blocks = Blocks(format, k, N, 1);
             float[] w = Dequantize(format, blocks, k * N);
             float[] x = Values(m * k, 2);

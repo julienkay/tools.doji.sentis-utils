@@ -275,8 +275,55 @@ namespace Unity.InferenceEngine.Layers {
             return true;
         }
 
+        /// <summary>
+        /// Whether many rows of input run the tiled kernels with integer dot products (Dp4aTiled*), where the format has
+        /// one and the GPU runs them. They quantize the input to int8 in blocks of 32 values, as the one-row integer
+        /// kernels and the mul_mat_q kernels of llama.cpp do.
+        /// </summary>
+        internal static bool UseDp4aTiled = true;
+
+        private static ComputeFunction s_QuantizeRows;
+        private static readonly ComputeFunction[] s_Dp4aTiled = new ComputeFunction[FormatCount];
+
+        internal static bool UsesDp4aTiled(BlockQuantFormat format, int m, int k) =>
+            UseDp4a && UseDp4aTiled && format is BlockQuantFormat.Q4_K or BlockQuantFormat.Q5_K or BlockQuantFormat.Q6_K or BlockQuantFormat.Q8_0 &&
+            m >= TiledMinRows && k % 64 == 0 && Dp4aSupported();
+
+        /// <summary>
+        /// Many rows of input with integer dot products: the rows are quantized to int8 in blocks of 32 values into a
+        /// temporary tensor (M x K / 4 words of values, then the scales and the scaled sums), then each group computes a
+        /// tile of 64 x 64 outputs. As mul_mat_q of llama.cpp.
+        /// </summary>
+        private static bool TryMatMulDp4aTiled(ExecutionContext ctx, GPUComputeBackend gpu, BlockQuantFormat format, Tensor<float> input,
+            Tensor<int> weight, Tensor<float> output, int m, int k, int n) {
+            if (!UsesDp4aTiled(format, m, k)) {
+                return false;
+            }
+            s_QuantizeRows ??= new ComputeFunction(s_Dp4aShader, "QuantizeRowsQ8_1");
+            var fn = s_Dp4aTiled[(int)format] ??= new ComputeFunction(s_Dp4aShader, $"Dp4aTiled{format}");
+            var qx = ctx.storage.AllocateTensor(new TensorShape(m * (k / 4 + 2 * (k / 32))), DataType.Int, BackendType.GPUCompute) as Tensor<int>;
+            var cb = gpu.GetCommandBuffer();
+            cb.SetComputeIntParam(s_QuantizeRows.shader, MID, m);
+            cb.SetComputeIntParam(s_QuantizeRows.shader, KID, k);
+            cb.SetTensorAsBuffer(s_QuantizeRows, XID, Pin(input));
+            cb.SetTensorAsBuffer(s_QuantizeRows, QXOutID, Pin(qx));
+            cb.DispatchCompute(s_QuantizeRows.shader, s_QuantizeRows.kernelIndex, (k / 32 + 63) / 64, m, 1);
+            cb.SetComputeIntParam(fn.shader, MID, m);
+            cb.SetComputeIntParam(fn.shader, KID, k);
+            cb.SetComputeIntParam(fn.shader, NID, n);
+            cb.SetTensorAsBuffer(fn, QXID, Pin(qx));
+            cb.SetTensorAsBuffer(fn, WID, Pin(weight));
+            cb.SetTensorAsBuffer(fn, OID, Pin(output));
+            cb.DispatchCompute(fn.shader, fn.kernelIndex, (n + 63) / 64, (m + 63) / 64, 1);
+            ctx.storage.Dispose(qx);
+            return true;
+        }
+
         public static void MatMul(ExecutionContext ctx, GPUComputeBackend gpu, BlockQuantFormat format, Tensor<float> input, Tensor<int> weight, Tensor<float> output, int m, int k, int n) {
             if (m == 1 && TryMatMulDp4a(ctx, gpu, format, input, weight, output, k, n)) {
+                return;
+            }
+            if (m > 1 && TryMatMulDp4aTiled(ctx, gpu, format, input, weight, output, m, k, n)) {
                 return;
             }
             if (m >= Math.Min(TiledMinRows, RowsMaxRows + 1)) {
@@ -526,9 +573,9 @@ namespace Doji.AI {
     public static unsafe class BlockQuant {
 
         /// <summary>
-        /// Whether <see cref="MatMul"/> with one row of input (decoding one token) may use integer dot products on the
-        /// GPU, as llama.cpp does. They run on Direct3D 12 and Vulkan, for large weights of Q4_0, IQ4_NL, IQ4_XS, Q2_K,
-        /// Q3_K, Q4_K, Q5_K, Q6_K and IQ2_XXS. They quantize the input to int8 in blocks of 32 values, so the result
+        /// Whether <see cref="MatMul"/> may use integer dot products on the GPU, as llama.cpp does. They run on
+        /// Direct3D 12 and Vulkan: with one row of input (decoding one token), for large weights of Q4_0, IQ4_NL, IQ4_XS,
+        /// Q2_K, Q3_K, Q4_K, Q5_K, Q6_K and IQ2_XXS; with 17 rows or more, for Q4_K, Q5_K, Q6_K and Q8_0. They quantize the input to int8 in blocks of 32 values, so the result
         /// differs slightly from the product of the dequantized weight with the float input. True by default. Set it
         /// to false for the float kernels; the change applies to the layers that run after it.
         /// </summary>

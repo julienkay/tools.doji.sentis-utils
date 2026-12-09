@@ -56,7 +56,7 @@ Both are in `Unity.InferenceEngine.Layers` with `[Operator]`, built like [GatedD
 - With FXC, the 8-value units (`VECMAT8`) gave wrong sums for Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL, IQ4_XS, MXFP4 and TQ1_0, although each `Value4` call was correct; `VECMAT4` and the explicit units are correct. The `MatMul_GivesTheProductWithTheDequantizedWeight` tests with one row catch this.
 - `Half` converts float16 without a branch: a normal half gets the float exponent bias, a subnormal half is its mantissa times 2^-24. Moving the bits of a subnormal half into a float and scaling it does not work: GPUs flush float32 denormals to zero.
 - `Rows4*`, `Rows8*` and `Rows16*` for 2 to 16 rows of input (the tokens of a speculative draft, a short turn): see [A few rows of input](#a-few-rows-of-input).
-- `Tiled*` for 17 rows of input or more (a prompt): each group of 8 x 8 threads computes a tile of 64 x 64 outputs. For each chunk of 16 values of k, the group writes 64 rows of the input and 64 dequantized rows of W to groupshared memory as float4s of 4 rows, and each thread adds 8 x 8 products per value from two float4 reads of each tile. Each thread dequantizes 4 values of 4 rows of W with `Value4*(row, c)`. So each value of W is dequantized once per 64 input rows. A tile row has one float4 of padding, so the threads that write neighbouring rows of k use different banks. These kernels are about twice as fast as the earlier ones with 16 x 16 threads, 4 x 4 outputs per thread and scalar groupshared reads. Each thread loads the next chunk of X and dequantizes the next values of W into registers before it computes with the current chunk, so the loads overlap the products. Tiles of 128 x 64 and 128 x 128 (too many registers for 256 threads), and chunks of 32 values of k, were slower.
+- `Tiled*` for 17 rows of input or more (a prompt): each group of 8 x 8 threads computes a tile of 64 x 64 outputs. For each chunk of 16 values of k, the group writes 64 rows of the input and 64 dequantized rows of W to groupshared memory as float4s of 4 rows, and each thread adds 8 x 8 products per value from two float4 reads of each tile. Each thread dequantizes 4 values of 4 rows of W with `Value4*(row, c)`. So each value of W is dequantized once per 64 input rows. A tile row has one float4 of padding, so the threads that write neighbouring rows of k use different banks. These kernels are about twice as fast as the earlier ones with 16 x 16 threads, 4 x 4 outputs per thread and scalar groupshared reads. Each thread loads the next chunk of X and dequantizes the next values of W into registers before it computes with the current chunk, so the loads overlap the products. Tiles of 128 x 64 and 128 x 128 (too many registers for 256 threads), and chunks of 32 values of k, were slower. On Direct3D 12 and Vulkan, Q4_K, Q5_K, Q6_K and Q8_0 run `Dp4aTiled*` instead: see [Many rows with integer dot products](#many-rows-with-integer-dot-products).
 - `Gather*`: one thread per output value.
 
 Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, MXFP4, TQ1_0, TQ2_0 and the IQ types share one set of kernels (the `KERNELS4` macro). Each format has `Value4*(row, c)`, which dequantizes 4 consecutive values from one word of quantized values; the 4 values share a scale in all these formats. The `Rows*` kernels take units of 4 values in turn, the tiled kernels write 4 values of W to groupshared memory at a time, and `Gather*` picks one of the 4. The kernels of the other formats were written first and read a word of 8 values (K-quants) per unit.
@@ -178,6 +178,47 @@ What did not work: quantizing X inside the matmul kernel (each thread quantizes 
 Not done yet: IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, IQ1_M, Q4_1, Q5_0, Q5_1, MXFP4 and the TQ types run the float kernels. A quantized X shared by the q, k and v projections (one dispatch for three matmuls) would cut the cost for small weights.
 
 FXC (the shader compiler of Direct3D 11) miscompiled the Q4_K scale unpacking when it used variable shifts (`word >> (8 * (j & 3))`): the products were wrong, with no error. `ByteAt` picks the byte from a vector of the four bytes instead. The tests run on Direct3D 11, Direct3D 12 and Vulkan.
+
+## Many rows with integer dot products
+
+**In plain words.** With many rows of input (a prompt, the 16384 tokens of an image in a diffusion transformer), a matmul is bound by arithmetic, not by the weight read. The float tiled kernels turn each value of W into a float and do one multiply-add per value pair. The integer kernels quantize X to int8 and add 4 products of int8 pairs per instruction. The values of W need no float conversion at all: the nibbles of a Q4_K word are already 4 small integers.
+
+**Origin.** `mul_mat_q` ("MMQ") in `ggml-cuda/mmq.cuh`, which llama.cpp runs for prompts on GPUs without int8 tensor cores (dp4a).
+
+**How.** `QuantizeRowsQ8_1` writes X as block_q8_1, row by row (M x K / 4 words of values, then the scales d, then d times the sums). `Dp4aTiled*` (the `DP4A_TILED` macro) computes a tile of 64 x 64 outputs with 8 x 8 threads, 8 x 8 outputs per thread, as the float tiled kernels. For each chunk of 64 values of k (two sub-blocks of 32), the group writes the int8 values of X and W to groupshared memory, 4 rows or 4 columns per uint4, and the scales of each row and column. A thread adds `dot4add_i8packed` of its 8 x 8 pairs of words into ints, then applies the scales once per group of values: d_x d_w sum(q_x q_w), and for the formats with mins (Q4_K, Q5_K) - (d_x sum(q_x)) (dmin_w m_w) once per 32 values. No register prefetch yet.
+
+Each format has two functions: `TileW*` turns word ww of a chunk into int8 words for both sub-blocks, `TileScales*` gives the scale of each 16 values and the min of each sub-block.
+
+- Q4_K: the low and the high nibbles of the same 8 words are the two sub-blocks.
+- Q5_K: as Q4_K, with the fifth bit (bit s of the qh word) in bit 4 of each byte.
+- Q6_K: a chunk is quarters 2p and 2p + 1 of a half; each 6-bit value q becomes the int8 q - 32 without a carry between bytes: (q & 31) | (0xE0 if bit 5 is clear). Its scales are per 16 values, so its kernel applies them twice per 32 values (`GROUP` 16); the 4 scales of a chunk are one word.
+- Q8_0: the int8 values as they are, one scale per 32.
+
+**When.** `BlockQuantKernels.UsesDp4aTiled`: `BlockQuant.IntegerDotProducts` (and the internal `UseDp4aTiled`), Q4_K, Q5_K, Q6_K or Q8_0, k a multiple of 64, 17 rows or more, and a GPU that runs the integer shader (not Direct3D 11).
+
+**Accuracy.** Against the float kernels, relative RMS 0.38 % on random data, as the one-row integer kernels. In the SeedVR2 7B transformer (Crisp), the output against the PyTorch reference went from 38.4 to 37.6 dB, and the scores of an upscaled texture against its ground truth did not change.
+
+Time of one MatMul, Q4_K, 4096 rows of input, RTX 3060, D3D12, Unity 6000.6.4f1, December 2026 (median of 5 runs; TFLOPS counts 2 m k n):
+
+| k -> n | Float tiled | Integer tiled |
+|---|---|---|
+| 3072 -> 9216 | 44.8 ms (5.2 TFLOPS) | 16.7 ms (13.9) |
+| 3072 -> 3072 | 15.0 ms (5.2) | 5.6 ms (13.8) |
+| 3072 -> 12288 | 60.0 ms (5.2) | 22.0 ms (14.0) |
+| 12288 -> 3072 | 67.8 ms (4.6) | 23.3 ms (13.3) |
+
+A second run with all four formats (the float times of this run were about 10 % slower than the first, so compare within a row):
+
+| k -> n | Q5_K float / int | Q6_K float / int | Q8_0 float / int |
+|---|---|---|---|
+| 3072 -> 9216 | 52.7 / 18.3 ms | 59.0 / 21.3 ms | 47.0 / 18.0 ms |
+| 3072 -> 3072 | 16.8 / 6.7 ms | 17.6 / 7.2 ms | 14.0 / 6.0 ms |
+| 3072 -> 12288 | 70.3 / 24.4 ms | 80.4 / 28.9 ms | 63.6 / 24.2 ms |
+| 12288 -> 3072 | 85.9 / 26.5 ms | 103.4 / 29.4 ms | 70.7 / 26.4 ms |
+
+The SeedVR2 7B transformer at 16384 tokens (2048 x 2048 output, all Q4_K) went from 42 to 25 s.
+
+Not done yet: the other formats (Q4_0, IQ4_NL, IQ4_XS, Q2_K, Q3_K, IQ2_XXS map the same way, as their one-row integer kernels show), and a register prefetch of the next chunk as in the float tiled kernels.
 
 ## CPU path
 

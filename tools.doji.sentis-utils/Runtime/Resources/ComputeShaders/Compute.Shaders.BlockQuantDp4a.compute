@@ -29,13 +29,18 @@
 #pragma kernel Dp4aVecMat8Q6_K
 #pragma kernel Dp4aVecMat4IQ2_XXS
 #pragma kernel Dp4aVecMat8IQ2_XXS
+#pragma kernel QuantizeRowsQ8_1
+#pragma kernel Dp4aTiledQ4_K
+#pragma kernel Dp4aTiledQ5_K
+#pragma kernel Dp4aTiledQ6_K
+#pragma kernel Dp4aTiledQ8_0
 
 StructuredBuffer<float> Xptr;
 StructuredBuffer<uint> Wptr;
 StructuredBuffer<uint> QXptr;
 RWStructuredBuffer<uint> QXout;
 RWStructuredBuffer<float> Optr;
-uint K, N, GroupsX;
+uint M, K, N, GroupsX;
 
 #include "BlockQuantShared.hlsl"
 
@@ -357,3 +362,257 @@ DP4A_KERNELS(Q2_K, NoTables)
 DP4A_KERNELS(Q3_K, NoTables)
 DP4A_KERNELS(Q6_K, NoTables)
 DP4A_KERNELS(IQ2_XXS, LoadTablesIQ2_XXS)
+
+// ---- Many rows of X (a prompt, an image): tiles of 64 x 64 outputs with integer dot products, as the MMQ kernels of
+// llama.cpp (mul_mat_q) do with dp4a ----
+
+// M rows of X as block_q8_1, laid out for the tiled kernels: M x K / 4 words of int8 values (row by row), then
+// M x K / 32 scales d, then M x K / 32 values d * sum. One thread per block of 32 values.
+[numthreads(64, 1, 1)]
+void QuantizeRowsQ8_1(uint3 id : SV_DispatchThreadID)
+{
+    uint b = id.x, row = id.y, i;
+    if (b >= K / 32 || row >= M) return;
+    uint x0 = row * K + 32 * b;
+    float4 v[8];
+    float amax = 0;
+    [unroll] for (i = 0; i < 8; i++)
+    {
+        uint c = x0 + 4 * i;
+        v[i] = float4(Xptr[c], Xptr[c + 1], Xptr[c + 2], Xptr[c + 3]);
+        float4 a = abs(v[i]);
+        amax = max(amax, max(max(a.x, a.y), max(a.z, a.w)));
+    }
+    float d = amax / 127.0;
+    float inv = amax == 0 ? 0 : 1.0 / d;
+    int sum = 0;
+    [unroll] for (i = 0; i < 8; i++)
+    {
+        float4 s = v[i] * inv;
+        int4 q = (int4)(sign(s) * floor(abs(s) + 0.5));
+        sum += q.x + q.y + q.z + q.w;
+        QXout[row * (K / 4) + 8 * b + i] = PackInt8(q);
+    }
+    uint scales = M * (K / 4) + row * (K / 32) + b;
+    QXout[scales] = asuint(d);
+    QXout[scales + M * (K / 32)] = asuint(d * sum);
+}
+
+// Each format gives, for column n and a chunk of 64 values of k from k0 (two sub-blocks of 32, A and B):
+// - TileW##FORMAT(n, k0, ww, lo, hi): word ww (values 4 ww .. 4 ww + 3) of A in lo and of B in hi, as int8;
+// - TileScales##FORMAT(n, k0, d, m): the scale of each 16 values (A first half, A second half, B, B) in d, and the
+//   min of A and B in m, as in w = d q - m (0 for the formats without mins).
+
+void TileWQ4_K(uint n, uint k0, uint ww, out uint lo, out uint hi)
+{
+    uint base = (n * (K / 256) + k0 / 256) * 36, sub = (k0 % 256) / 32;
+    uint word = Wptr[base + 4 + 4 * sub + ww];
+    lo = word & 0x0F0F0F0F;
+    hi = (word >> 4) & 0x0F0F0F0F;
+}
+
+void TileScalesQ4_K(uint n, uint k0, out float4 d, out float2 m)
+{
+    uint base = (n * (K / 256) + k0 / 256) * 36, sub = (k0 % 256) / 32;
+    uint head = Wptr[base];
+    float dd = Half(head), dmin = Half(head >> 16);
+    uint2 a = ScaleMin(base, sub), b = ScaleMin(base, sub + 1);
+    d = float4(dd * a.x, dd * a.x, dd * b.x, dd * b.x);
+    m = float2(dmin * a.y, dmin * b.y);
+}
+
+// As Q4_K, with bit s of byte l of the fifth bits on top of value l of sub-block s.
+void TileWQ5_K(uint n, uint k0, uint ww, out uint lo, out uint hi)
+{
+    uint base = (n * (K / 256) + k0 / 256) * 44, sub = (k0 % 256) / 32;
+    uint word = Wptr[base + 12 + 4 * sub + ww], qh = Wptr[base + 4 + ww];
+    lo = (word & 0x0F0F0F0F) | (((qh >> sub) & ONES) << 4);
+    hi = ((word >> 4) & 0x0F0F0F0F) | (((qh >> (sub + 1)) & ONES) << 4);
+}
+
+void TileScalesQ5_K(uint n, uint k0, out float4 d, out float2 m)
+{
+    uint base = (n * (K / 256) + k0 / 256) * 44, sub = (k0 % 256) / 32;
+    uint head = Wptr[base];
+    float dd = Half(head), dmin = Half(head >> 16);
+    uint2 a = ScaleMin(base, sub), b = ScaleMin(base, sub + 1);
+    d = float4(dd * a.x, dd * a.x, dd * b.x, dd * b.x);
+    m = float2(dmin * a.y, dmin * b.y);
+}
+
+// 6-bit values q (0 .. 63) of 4 bytes as the int8 values q - 32: q & 31 for q >= 32, (q & 31) - 32 = 0xE0 | q below.
+uint Q6Int8(uint q) { return (q & 0x1F1F1F1F) | ((((q >> 5) & ONES) ^ ONES) * 0xE0); }
+
+// A chunk is quarters 2 p and 2 p + 1 of half h (see Value4Q6_K): the low (p = 0) or high (p = 1) nibbles of words
+// ww and 8 + ww of the half's ql, and bits 4 p .. 4 p + 3 of word ww of its qh. Scales h * 8 + 4 p .. + 3 are one word.
+void TileWQ6_K(uint n, uint k0, uint ww, out uint lo, out uint hi)
+{
+    uint base = (n * (K / 256) + k0 / 256) * 53, h = (k0 % 256) / 128, pair = (k0 % 128) / 64;
+    uint shift = 4 * pair;
+    uint qa = Wptr[base + 16 * h + ww], qb = Wptr[base + 16 * h + 8 + ww], qh = Wptr[base + 32 + 8 * h + ww] >> shift;
+    lo = Q6Int8(((qa >> shift) & 0x0F0F0F0F) | ((qh & 0x03030303) << 4));
+    hi = Q6Int8(((qb >> shift) & 0x0F0F0F0F) | (((qh >> 2) & 0x03030303) << 4));
+}
+
+void TileScalesQ6_K(uint n, uint k0, out float4 d, out float2 m)
+{
+    uint base = (n * (K / 256) + k0 / 256) * 53, h = (k0 % 256) / 128, pair = (k0 % 128) / 64;
+    float dd = Half(Wptr[base + 52]);
+    uint sc = Wptr[base + 48 + 2 * h + pair];
+    d = dd * float4(Int8(sc, 0), Int8(sc, 1), Int8(sc, 2), Int8(sc, 3));
+    m = 0;
+}
+
+// Q8_0: all int8 values (row by row), then the float16 scales of all blocks.
+float Q8Scale(uint row, uint block)
+{
+    uint index = row * (K / 32) + block;
+    uint word = Wptr[N * K / 4 + index / 2];
+    return Half((index & 1) ? word >> 16 : word);
+}
+
+void TileWQ8_0(uint n, uint k0, uint ww, out uint lo, out uint hi)
+{
+    uint w = (n * K + k0) / 4 + ww;
+    lo = Wptr[w];
+    hi = Wptr[w + 8];
+}
+
+void TileScalesQ8_0(uint n, uint k0, out float4 d, out float2 m)
+{
+    float a = Q8Scale(n, k0 / 32), b = Q8Scale(n, k0 / 32 + 1);
+    d = float4(a, a, b, b);
+    m = 0;
+}
+
+// Group (x, y) computes outputs n0 .. n0 + 63 of rows m0 .. m0 + 63, with 8 x 8 threads. Thread (tx, ty) computes rows
+// 4 ty .. 4 ty + 3 and 32 + 4 ty .. + 3, and the same columns of tx, as the float tiled kernels. For each chunk of 64
+// values of k (two sub-blocks of 32), the group writes the int8 values of X and of W to groupshared memory, 4 rows or
+// 4 columns per uint4, with the scales of each row and column. A thread then adds 8 x 8 dot products of 4 int8 pairs
+// per word of k into ints, and applies the scales once per GROUP values (32, or 16 for the formats with a scale per
+// 16 values): d_x d_w sum(q_x q_w), and - (d_x sum(q_x)) m_w once per 32 values for the formats with mins.
+#define QTILE 64
+#define QROW (QTILE / 4 + 1)
+groupshared uint4 qTileX[16 * QROW];
+groupshared uint4 qTileW[16 * QROW];
+groupshared float qXd[2 * QTILE], qXs[2 * QTILE], qWd[4 * QTILE], qWm[2 * QTILE];
+
+#define DP4A_TILED(FORMAT, GROUP, MINS) \
+[numthreads(8, 8, 1)] \
+void Dp4aTiled##FORMAT(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID, uint tid : SV_GroupIndex) \
+{ \
+    uint n0 = groupID.x * QTILE, m0 = groupID.y * QTILE; \
+    uint i, j, h; \
+    float4 acc[8][2]; \
+    [unroll] for (i = 0; i < 8; i++) { acc[i][0] = 0; acc[i][1] = 0; } \
+    uint xw = tid % 16, xr4 = tid / 16; \
+    uint ww = tid % 8, wc4 = tid / 8; \
+    uint sx = M * (K / 4), ss = sx + M * (K / 32); \
+    for (uint k0 = 0; k0 < K; k0 += 64) \
+    { \
+        uint kb = k0 / 32; \
+        [unroll] for (h = 0; h < 4; h++) \
+        { \
+            uint4 q; \
+            [unroll] for (i = 0; i < 4; i++) \
+            { \
+                uint m = m0 + 4 * (xr4 + 4 * h) + i; \
+                q[i] = m < M ? QXptr[m * (K / 4) + k0 / 4 + xw] : 0; \
+            } \
+            qTileX[xw * QROW + xr4 + 4 * h] = q; \
+        } \
+        { \
+            uint m = m0 + tid; \
+            bool inside = m < M; \
+            qXd[tid] = inside ? asfloat(QXptr[sx + m * (K / 32) + kb]) : 0; \
+            qXd[QTILE + tid] = inside ? asfloat(QXptr[sx + m * (K / 32) + kb + 1]) : 0; \
+            qXs[tid] = inside ? asfloat(QXptr[ss + m * (K / 32) + kb]) : 0; \
+            qXs[QTILE + tid] = inside ? asfloat(QXptr[ss + m * (K / 32) + kb + 1]) : 0; \
+        } \
+        [unroll] for (h = 0; h < 2; h++) \
+        { \
+            uint4 lo, hi; \
+            [unroll] for (i = 0; i < 4; i++) \
+            { \
+                TileW##FORMAT(min(n0 + 4 * (wc4 + 8 * h) + i, N - 1), k0, ww, lo[i], hi[i]); \
+            } \
+            qTileW[ww * QROW + wc4 + 8 * h] = lo; \
+            qTileW[(8 + ww) * QROW + wc4 + 8 * h] = hi; \
+        } \
+        { \
+            float4 d; \
+            float2 mn; \
+            TileScales##FORMAT(min(n0 + tid, N - 1), k0, d, mn); \
+            [unroll] for (i = 0; i < 4; i++) qWd[i * QTILE + tid] = d[i]; \
+            qWm[tid] = mn.x; \
+            qWm[QTILE + tid] = mn.y; \
+        } \
+        GroupMemoryBarrierWithGroupSync(); \
+        [unroll] for (uint half = 0; half < 2; half++) \
+        { \
+            [unroll] for (uint g = 0; g < 32 / GROUP; g++) \
+            { \
+                int4 sumi[8][2]; \
+                [unroll] for (i = 0; i < 8; i++) { sumi[i][0] = 0; sumi[i][1] = 0; } \
+                [unroll] for (uint kw = 0; kw < GROUP / 4; kw++) \
+                { \
+                    uint r = (8 * half + (GROUP / 4) * g + kw) * QROW; \
+                    uint4 a0 = qTileX[r + threadID.y], a1 = qTileX[r + 8 + threadID.y]; \
+                    uint4 b0 = qTileW[r + threadID.x], b1 = qTileW[r + 8 + threadID.x]; \
+                    uint a[8] = { a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w }; \
+                    [unroll] for (i = 0; i < 8; i++) \
+                    { \
+                        sumi[i][0].x = dot4add_i8packed(a[i], b0.x, sumi[i][0].x); \
+                        sumi[i][0].y = dot4add_i8packed(a[i], b0.y, sumi[i][0].y); \
+                        sumi[i][0].z = dot4add_i8packed(a[i], b0.z, sumi[i][0].z); \
+                        sumi[i][0].w = dot4add_i8packed(a[i], b0.w, sumi[i][0].w); \
+                        sumi[i][1].x = dot4add_i8packed(a[i], b1.x, sumi[i][1].x); \
+                        sumi[i][1].y = dot4add_i8packed(a[i], b1.y, sumi[i][1].y); \
+                        sumi[i][1].z = dot4add_i8packed(a[i], b1.z, sumi[i][1].z); \
+                        sumi[i][1].w = dot4add_i8packed(a[i], b1.w, sumi[i][1].w); \
+                    } \
+                } \
+                uint o = QTILE * (2 * half + (GROUP == 16 ? g : 0)); \
+                uint c0 = o + 4 * threadID.x, c1 = c0 + QTILE / 2; \
+                float4 wd0 = float4(qWd[c0], qWd[c0 + 1], qWd[c0 + 2], qWd[c0 + 3]); \
+                float4 wd1 = float4(qWd[c1], qWd[c1 + 1], qWd[c1 + 2], qWd[c1 + 3]); \
+                [unroll] for (i = 0; i < 8; i++) \
+                { \
+                    float xd = qXd[QTILE * half + 4 * threadID.y + i % 4 + (i / 4) * (QTILE / 2)]; \
+                    acc[i][0] += (float4)sumi[i][0] * (xd * wd0); \
+                    acc[i][1] += (float4)sumi[i][1] * (xd * wd1); \
+                } \
+            } \
+            if (MINS) \
+            { \
+                uint c0 = QTILE * half + 4 * threadID.x, c1 = c0 + QTILE / 2; \
+                float4 wm0 = float4(qWm[c0], qWm[c0 + 1], qWm[c0 + 2], qWm[c0 + 3]); \
+                float4 wm1 = float4(qWm[c1], qWm[c1 + 1], qWm[c1 + 2], qWm[c1 + 3]); \
+                [unroll] for (i = 0; i < 8; i++) \
+                { \
+                    float xs = qXs[QTILE * half + 4 * threadID.y + i % 4 + (i / 4) * (QTILE / 2)]; \
+                    acc[i][0] -= xs * wm0; \
+                    acc[i][1] -= xs * wm1; \
+                } \
+            } \
+        } \
+        GroupMemoryBarrierWithGroupSync(); \
+    } \
+    [unroll] for (i = 0; i < 8; i++) \
+    { \
+        uint m = m0 + 4 * threadID.y + i % 4 + (i / 4) * (QTILE / 2); \
+        if (m < M) \
+        { \
+            [unroll] for (j = 0; j < 8; j++) \
+            { \
+                uint n = n0 + 4 * threadID.x + j % 4 + (j / 4) * (QTILE / 2); \
+                if (n < N) Optr[m * N + n] = acc[i][j / 4][j % 4]; \
+            } \
+        } \
+    } \
+}
+
+DP4A_TILED(Q4_K, 32, true)
+DP4A_TILED(Q5_K, 32, true)
+DP4A_TILED(Q6_K, 16, false)
+DP4A_TILED(Q8_0, 32, false)
