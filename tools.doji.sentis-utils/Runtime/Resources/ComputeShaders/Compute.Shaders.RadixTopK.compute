@@ -1,0 +1,300 @@
+// TopK on the GPU in parallel (see RadixTopK.cs).
+//
+// TopKSelect: one thread group per row. Each element has a 64-bit key: the high word orders the values, the low word
+// orders the indices (a lower index gives a larger key), so all keys of a row are different. A radix select over 8-bit
+// digits, from the highest, finds the block of keys that holds the k-th largest key: each pass counts the keys of the
+// current block per digit, and keeps the digit where the k-th key falls. It stops as soon as all keys of the chosen
+// block are needed. The k selected elements then go to groupshared memory (k <= 2048), where a bitonic sort orders
+// them, or to a scratch buffer that TopKBitonicStep sorts and TopKWrite writes out.
+
+#pragma kernel TopKSelect
+#pragma kernel TopKBitonicStep
+#pragma kernel TopKWrite
+
+#pragma multi_compile_local _ INT
+
+#if defined(INT)
+#define DTYPE int
+#else
+#define DTYPE float
+#endif
+
+#define THREADS 256
+#define SHARED_SORT 2048
+#define HIST_COPIES 8
+#define SENTINEL_INDEX 0xFFFFFFFFu
+
+StructuredBuffer<DTYPE> Xptr;
+RWStructuredBuffer<DTYPE> Valuesptr;
+RWStructuredBuffer<int> Indicesptr;
+// Global sort: per row, SortSize keys and then SortSize indices.
+RWStructuredBuffer<uint> Scratchptr;
+
+uint InnerLength;
+uint ReduceLength;
+uint K;
+uint Rows;
+uint Largest;
+uint LowDigits;
+uint SortSize;
+uint SharedSort;
+uint GroupsX;
+uint Threads;
+uint Size;
+uint Stride;
+
+// The high word of the key: larger values give larger keys (smaller values if Largest is 0). +0 and -0 are equal.
+uint ValueKey(DTYPE x)
+{
+#if defined(INT)
+    uint key = asuint(x) ^ 0x80000000u;
+#else
+    uint bits = x == 0 ? 0u : asuint(x);
+    uint key = (bits & 0x80000000u) != 0 ? ~bits : bits | 0x80000000u;
+#endif
+    return Largest != 0 ? key : ~key;
+}
+
+// Whether the element (keyA, indexA) comes before (keyB, indexB) in the output: larger key first, then lower index.
+bool Precedes(uint keyA, uint indexA, uint keyB, uint indexB)
+{
+    return keyA > keyB || (keyA == keyB && indexA < indexB);
+}
+
+groupshared uint sHist[HIST_COPIES * 256];
+groupshared uint sSum[256];
+groupshared uint sKeys[SHARED_SORT];
+groupshared uint sIndices[SHARED_SORT];
+groupshared uint sHighPrefix, sHighMask, sLowPrefix, sLowMask, sRemaining, sDone, sCount;
+
+[numthreads(THREADS, 1, 1)]
+void TopKSelect(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID)
+{
+    uint row = groupID.y * GroupsX + groupID.x;
+    if (row >= Rows)
+        return;
+    uint tid = threadID.x;
+    uint outer = row / InnerLength;
+    uint inner = row % InnerLength;
+    uint readOffset = outer * ReduceLength * InnerLength + inner;
+
+    if (tid == 0)
+    {
+        sHighPrefix = 0;
+        sHighMask = 0;
+        sLowPrefix = 0;
+        sLowMask = 0;
+        sRemaining = K;
+        sDone = 0;
+        sCount = 0;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Radix select. The pass count depends only on constants, so every thread reaches every barrier.
+    uint passes = 4 + LowDigits;
+    for (uint digitPass = 0; digitPass < passes; digitPass++)
+    {
+        bool done = sDone != 0;
+        uint highPrefix = sHighPrefix, highMask = sHighMask, lowPrefix = sLowPrefix, lowMask = sLowMask;
+        bool high = digitPass < 4;
+        uint shift = high ? 24 - 8 * digitPass : 8 * (LowDigits - 1 - (digitPass - 4));
+
+        for (uint c = tid; c < HIST_COPIES * 256; c += THREADS)
+            sHist[c] = 0;
+        GroupMemoryBarrierWithGroupSync();
+
+        if (!done)
+        {
+            uint copy = (tid % HIST_COPIES) * 256;
+            for (uint start = 0; start < ReduceLength; start += THREADS)
+            {
+                uint j = start + tid;
+                if (j < ReduceLength)
+                {
+                    uint key = ValueKey(Xptr[readOffset + j * InnerLength]);
+                    uint low = ReduceLength - 1 - j;
+                    if ((key & highMask) == highPrefix && (low & lowMask) == lowPrefix)
+                    {
+                        uint digit = ((high ? key : low) >> shift) & 0xFFu;
+                        InterlockedAdd(sHist[copy + digit], 1);
+                    }
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        uint sum = 0;
+        for (uint h = 0; h < HIST_COPIES; h++)
+            sum += sHist[h * 256 + tid];
+        sSum[tid] = sum;
+        GroupMemoryBarrierWithGroupSync();
+
+        if (tid == 0 && !done)
+        {
+            // The digit, from the highest, where the k-th largest key of the block falls.
+            uint remaining = sRemaining;
+            uint above = 0;
+            uint digit = 0;
+            uint count = 0;
+            for (int d = 255; d >= 0; d--)
+            {
+                count = sSum[d];
+                if (above + count >= remaining)
+                {
+                    digit = (uint)d;
+                    break;
+                }
+                above += count;
+            }
+            remaining -= above;
+            if (high)
+            {
+                sHighPrefix = highPrefix | (digit << shift);
+                sHighMask = highMask | (0xFFu << shift);
+            }
+            else
+            {
+                sLowPrefix = lowPrefix | (digit << shift);
+                sLowMask = lowMask | (0xFFu << shift);
+            }
+            sRemaining = remaining;
+            // All keys of the chosen digit are needed: the block is complete.
+            if (count == remaining)
+                sDone = 1;
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    // Selection: the keys above the block and the keys in it, exactly K.
+    uint highPrefix = sHighPrefix, highMask = sHighMask, lowPrefix = sLowPrefix, lowMask = sLowMask;
+    uint scratchOffset = row * SortSize * 2;
+    // Loops over the row with the same trip count in every thread, so the compiler sees uniform flow at the barriers.
+    for (uint start = 0; start < ReduceLength; start += THREADS)
+    {
+        uint j = start + tid;
+        if (j < ReduceLength)
+        {
+            uint key = ValueKey(Xptr[readOffset + j * InnerLength]);
+            uint low = ReduceLength - 1 - j;
+            uint maskedHigh = key & highMask;
+            bool selected = maskedHigh > highPrefix || (maskedHigh == highPrefix && (low & lowMask) >= lowPrefix);
+            if (selected)
+            {
+                uint slot;
+                InterlockedAdd(sCount, 1, slot);
+                if (slot < K)
+                {
+                    if (SharedSort != 0)
+                    {
+                        sKeys[slot] = key;
+                        sIndices[slot] = j;
+                    }
+                    else
+                    {
+                        Scratchptr[scratchOffset + slot] = key;
+                        Scratchptr[scratchOffset + SortSize + slot] = j;
+                    }
+                }
+            }
+        }
+    }
+
+    for (uint padStart = K; padStart < SortSize; padStart += THREADS)
+    {
+        uint p = padStart + tid;
+        if (p < SortSize)
+        {
+            if (SharedSort != 0)
+            {
+                sKeys[p] = 0;
+                sIndices[p] = SENTINEL_INDEX;
+            }
+            else
+            {
+                Scratchptr[scratchOffset + p] = 0;
+                Scratchptr[scratchOffset + SortSize + p] = SENTINEL_INDEX;
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (SharedSort == 0)
+        return;
+
+    // Bitonic sort of SortSize (a power of two, at most SHARED_SORT) keys in groupshared memory.
+    for (uint size = 2; size <= SortSize; size <<= 1)
+    {
+        for (uint stride = size >> 1; stride > 0; stride >>= 1)
+        {
+            for (uint pairStart = 0; pairStart < SortSize / 2; pairStart += THREADS)
+            {
+                uint t = pairStart + tid;
+                if (t >= SortSize / 2)
+                    continue;
+                uint a = 2 * stride * (t / stride) + t % stride;
+                uint b = a + stride;
+                uint keyA = sKeys[a], indexA = sIndices[a], keyB = sKeys[b], indexB = sIndices[b];
+                bool forward = (a & size) == 0;
+                bool swap = forward ? Precedes(keyB, indexB, keyA, indexA) : Precedes(keyA, indexA, keyB, indexB);
+                if (swap)
+                {
+                    sKeys[a] = keyB;
+                    sIndices[a] = indexB;
+                    sKeys[b] = keyA;
+                    sIndices[b] = indexA;
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+    }
+
+    uint writeOffset = outer * K * InnerLength + inner;
+    for (uint i = tid; i < K; i += THREADS)
+    {
+        uint index = sIndices[i];
+        Valuesptr[writeOffset + i * InnerLength] = Xptr[readOffset + index * InnerLength];
+        Indicesptr[writeOffset + i * InnerLength] = (int)index;
+    }
+}
+
+// One step of a bitonic sort of the scratch keys of all rows: Threads = Rows * SortSize / 2.
+[numthreads(THREADS, 1, 1)]
+void TopKBitonicStep(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID)
+{
+    uint g = (groupID.y * GroupsX + groupID.x) * THREADS + threadID.x;
+    if (g >= Threads)
+        return;
+    uint halfSize = SortSize / 2;
+    uint row = g / halfSize;
+    uint t = g % halfSize;
+    uint offset = row * SortSize * 2;
+    uint a = 2 * Stride * (t / Stride) + t % Stride;
+    uint b = a + Stride;
+    uint keyA = Scratchptr[offset + a], indexA = Scratchptr[offset + SortSize + a];
+    uint keyB = Scratchptr[offset + b], indexB = Scratchptr[offset + SortSize + b];
+    bool forward = (a & Size) == 0;
+    bool swap = forward ? Precedes(keyB, indexB, keyA, indexA) : Precedes(keyA, indexA, keyB, indexB);
+    if (swap)
+    {
+        Scratchptr[offset + a] = keyB;
+        Scratchptr[offset + SortSize + a] = indexB;
+        Scratchptr[offset + b] = keyA;
+        Scratchptr[offset + SortSize + b] = indexA;
+    }
+}
+
+// Writes the first K sorted elements of each row: Threads = Rows * K.
+[numthreads(THREADS, 1, 1)]
+void TopKWrite(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID)
+{
+    uint g = (groupID.y * GroupsX + groupID.x) * THREADS + threadID.x;
+    if (g >= Threads)
+        return;
+    uint row = g / K;
+    uint i = g % K;
+    uint outer = row / InnerLength;
+    uint inner = row % InnerLength;
+    uint index = Scratchptr[row * SortSize * 2 + SortSize + i];
+    uint writeOffset = outer * K * InnerLength + inner + i * InnerLength;
+    Valuesptr[writeOffset] = Xptr[outer * ReduceLength * InnerLength + inner + index * InnerLength];
+    Indicesptr[writeOffset] = (int)index;
+}

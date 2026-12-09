@@ -45,6 +45,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 - `FunctionalResize.Interpolate` resizes the spatial axes of a tensor as `Functional.Interpolate` does, with the same output. On the GPU, the resize of a 4D tensor (N, C, H, W) writes its output in order and is faster. `FunctionalResize.UseFastResize` replaces the Resize layers of a loaded model in the same way.
 
+- `RadixTopK.Apply` and `ModelFile.UseRadixTopK` run the TopK layers of a model with a parallel GPU kernel. The GPU TopK of Inference Engine runs one thread per row and keeps the top k values in a sorted list, so a TopK with a large k over a long row, such as the 2048 best keypoints of a score map, is very slow. The new kernel runs one thread group per row, finds the k-th value with a radix select and sorts the k values with a bitonic sort. The values and indices are the same as Inference Engine's TopK, also for equal values. Rows shorter than 256 values, and the CPU backend, keep Inference Engine's TopK. `ModelOptimizations.RadixTopK` applies it.
+
 ### Changed
 
 - Do not save a model that uses the layers of sentis-utils (`Attention.ApplyRotaryPosEmb`, `Fused`, `Attention.ScaledDotProductAttention`, `Attention.UpdateCache`, `LinearAttention.GatedDeltaRule`, `BlockQuant`, `FunctionalResize`, `LargeConv`, `NarrowConv`, `WinogradConv`) with `ModelWriter.Save`. Such a file loads only with the same version of sentis-utils. `.sentis` files saved with `ScaledDotProductAttention` before this version do not load.

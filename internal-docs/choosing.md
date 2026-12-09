@@ -53,6 +53,7 @@ Decode runs hundreds of small layers per token, so the number of layers matters 
 | A run longer than a frame in a real-time app | `commandBuffer.ScheduleInParts` | [ScheduleInParts](schedule-in-parts.md) |
 | No GPU copy in Reshape, Flatten, Squeeze, Unsqueeze and Identity | `ModelFile.UseZeroCopyReshape` (loaded model, `ModelFile` worker), `ZeroCopyReshape.Apply` | [ZeroCopyReshape](zero-copy-reshape.md) |
 | Free activations of a worker kept for later | `WorkerUtils.TryReleaseActivations` | [FittedModelStorage](fitted-model-storage.md) |
+| TopK over a long row with a large k (keypoint selection, top-k of a score map) | `RadixTopK.Apply`, `ModelFile.UseRadixTopK`: Inference Engine's GPU TopK runs one thread per row and can take seconds | [RadixTopK](radix-topk.md) |
 | Upload many weights in batch mode or one long step | `GpuUpload` (`ModelFile.CreateWorker` uses it) | [GpuUpload](gpu-upload.md) |
 
 ## Order of graph edits
@@ -66,7 +67,8 @@ Several edits look for patterns of Inference Engine layers, and an earlier edit 
 5. `UseWinogradConv`. Before `UseNarrowConv`, so a 3 x 3 Conv with 32 output channels runs as Winograd.
 6. `UseNarrowConv`. Both also replace the layers of `UseLargeConv`, but go first by habit.
 7. `UseLargeConv`. No other edit looks for Conv or ConvTranspose.
-8. `UseZeroCopyReshape`, last by habit. The other edits see through its `ZeroCopyView` layers (`GraphIndex` gives the wrapped Reshape), so an attention fusion after it still finds `repeat_kv`.
+8. `UseRadixTopK`. No other edit looks for TopK.
+9. `UseZeroCopyReshape`, last by habit. The other edits see through its `ZeroCopyView` layers (`GraphIndex` gives the wrapped Reshape), so an attention fusion after it still finds `repeat_kv`.
 
 `QuantizedGather.Fuse` and `Readbacks.Avoid` run when `ModelFile` opens a file, before all of these.
 

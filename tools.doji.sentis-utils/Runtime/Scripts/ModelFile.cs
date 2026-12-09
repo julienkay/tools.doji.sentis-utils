@@ -207,6 +207,16 @@ namespace Doji.AI {
         }
 
         /// <summary>
+        /// Runs the TopK layers of the workers created after this with a parallel GPU kernel, as
+        /// <see cref="RadixTopK.Apply"/> does.
+        /// </summary>
+        /// <returns>The number of replaced layers.</returns>
+        public int UseRadixTopK() {
+            ThrowIfDisposed();
+            return RadixTopK.Apply(_model);
+        }
+
+        /// <summary>
         /// Applies the chosen graph edits to the workers created after this, in the order that lets each one find
         /// its pattern, as <see cref="ModelOptimizations.Apply"/> does.
         /// </summary>
