@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 - `BlockQuant.IntegerDotProducts` turns the integer kernels of `BlockQuant.MatMul` on or off (see Changed).
 
+- `FunctionalReshape.DepthToSpace` rearranges (N, C r², H, W) to (N, C, H r, W r) in the order of `Functional.PixelShuffle` (ONNX DepthToSpace, mode DCR), for outputs of any size. On the GPU, `Functional.PixelShuffle` gives a wrong output when the output has more than 524280 pixels (for example 768 x 768): its dispatch has more than 65535 thread groups on one axis and does not run.
+
 ### Changed
 
 - Do not save a model that uses the layers of sentis-utils (`Attention.ApplyRotaryPosEmb`, `Fused`, `Attention.ScaledDotProductAttention`, `Attention.UpdateCache`, `LinearAttention.GatedDeltaRule`, `BlockQuant`) with `ModelWriter.Save`. Such a file loads only with the same version of sentis-utils. `.sentis` files saved with `ScaledDotProductAttention` before this version do not load.
@@ -42,6 +44,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 ### Fixed
 
 - `BlockQuant.MatMul` on the GPU gave wrong values for F16 weights with many rows of input when k was not a multiple of 16.
+- `FunctionalReshape.PixelShuffle` on the GPU gave a wrong output when the output had more than 524280 pixels (for example 768 x 768). It now uses the layer of `FunctionalReshape.DepthToSpace`.
 
 ## [0.2.0] - 2026-12-01
 

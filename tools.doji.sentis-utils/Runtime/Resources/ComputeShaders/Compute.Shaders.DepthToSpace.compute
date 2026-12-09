@@ -1,0 +1,32 @@
+#pragma kernel DepthToSpace
+
+// LargeDepthToSpace of sentis-utils: DepthToSpace of Inference Engine for any output size. One thread per output
+// value, Index = (group.y * GroupsX + group.x) * 256 + thread, so no axis of the dispatch exceeds 65535 groups.
+// The values are copied as 32-bit words, so any 32-bit data type works.
+
+StructuredBuffer<uint> Xptr;
+RWStructuredBuffer<uint> Optr;
+uint Length, GroupsX, Blocksize, ColumnRowDepth;
+uint OutChannels, OutHeight, OutWidth, InHeight, InWidth;
+
+#define THREADS 256
+
+[numthreads(THREADS, 1, 1)]
+void DepthToSpace(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+{
+    uint i = (group.y * GroupsX + group.x) * THREADS + thread.x;
+    if (i >= Length)
+        return;
+    uint ox = i % OutWidth;
+    uint t = i / OutWidth;
+    uint oy = t % OutHeight;
+    t /= OutHeight;
+    uint c = t % OutChannels;
+    uint n = t / OutChannels;
+    uint dy = oy % Blocksize, dx = ox % Blocksize;
+    uint block = dy * Blocksize + dx;
+    // ColumnRowDepth (CRD): channel c r^2 + dy r + dx. DepthColumnRow (DCR): channel (dy r + dx) C + c.
+    uint ic = ColumnRowDepth != 0 ? c * Blocksize * Blocksize + block : block * OutChannels + c;
+    uint inChannels = OutChannels * Blocksize * Blocksize;
+    Optr[i] = Xptr[((n * inChannels + ic) * InHeight + oy / Blocksize) * InWidth + ox / Blocksize];
+}
