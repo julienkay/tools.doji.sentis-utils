@@ -156,6 +156,17 @@ namespace Doji.AI {
             Attention.UseUpdateCache(_model, pastInputs, cachePositionInput);
 
         /// <summary>
+        /// Makes the Reshape, Flatten, Squeeze, Unsqueeze and Identity layers of the workers created after this take
+        /// the GPU buffer of their input instead of a copy where that is safe, as <see cref="ZeroCopyReshape.Apply"/>
+        /// does. Call it after the other graph edits, which look for these layers.
+        /// </summary>
+        /// <returns>The number of replaced layers.</returns>
+        public int UseZeroCopyReshape() {
+            ThrowIfDisposed();
+            return ZeroCopyReshape.Apply(_model);
+        }
+
+        /// <summary>
         /// Changes the model description of the workers created after this, for example to reconnect layers or add
         /// inputs. The weights stay in the file, so <paramref name="edit"/> must not add, remove or change
         /// constants.

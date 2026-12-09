@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 - `Fused.GroupNorm` applies `nn.GroupNorm`, and optionally SiLU after it, in one layer, as the norms of the resnet blocks of diffusion VAEs and UNets. Built from Inference Engine layers, the same work takes a Reshape, an InstanceNorm, a Reshape, a Mul, an Add and a Swish, each a full pass over the tensor.
 
+- `ZeroCopyReshape.Apply` and `ModelFile.UseZeroCopyReshape` let Reshape, Flatten, Squeeze, Unsqueeze and Identity layers run without a copy on `BackendType.GPUCompute`. When the layer is the last reader of its input, the output takes the GPU buffer of the input. This works in workers of `ModelFile.CreateWorker`. Other workers, and inputs that the caller owns, still get a copy. A model changed this way cannot be saved with `ModelWriter`.
+
 - `WorkerUtils.TryReleaseActivations` frees the memory of a worker's tensors and buffer pool, except its weights and the inputs the caller set. A worker of `ModelFile.CreateWorker` that is kept for later runs then holds only its weights, and the next run needs no weight upload.
 
 - `BlockQuant.IntegerDotProducts` turns the integer kernels of `BlockQuant.MatMul` on or off (see Changed).

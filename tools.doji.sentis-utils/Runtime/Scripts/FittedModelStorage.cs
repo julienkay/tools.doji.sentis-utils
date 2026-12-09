@@ -163,15 +163,43 @@ namespace Doji.AI {
         /// </summary>
         /// <returns>False if the tensor stays: the layer must write a new output.</returns>
         public bool TryMoveToOutput(int input, int output) {
-            bool given = _given.ContainsKey(input) && _inputsToFreeWhenLayerDone.TryGetValue(output, out var inputs) && inputs.Contains(input);
-            bool owned = _disposeWhenLayerDone.TryGetValue(output, out var list) && list.Contains(input);
-            if (!given && !owned || !_inUse.TryGetValue(input, out var tensor) || tensor == null) {
+            if (!CanMoveToOutput(input, output, out var tensor)) {
                 return false;
             }
             _given.Remove(input);
             _inUse[input] = null;
             _inUse[output] = tensor;
             return true;
+        }
+
+        /// <summary>
+        /// Stores, as the output <paramref name="output"/> of the layer that runs, a tensor of <paramref name="shape"/>
+        /// with the data of tensor <paramref name="input"/>, without a copy: a reshape. Only on the conditions of
+        /// <see cref="TryMoveToOutput"/>. The input tensor loses its data, so only the output frees the buffer.
+        /// </summary>
+        /// <returns>False if the tensor stays: the layer must write a new output.</returns>
+        public bool TryReshapeToOutput(int input, int output, TensorShape shape) {
+            if (output == -1 || !CanMoveToOutput(input, output, out var tensor) || tensor.dataOnBackend == null ||
+                shape.length != tensor.shape.length) {
+                return false;
+            }
+            var reshaped = NewTensor(shape, tensor.dataType);
+            reshaped.dataOnBackend = tensor.dataOnBackend;
+            tensor.dataOnBackend = null;
+            _given.Remove(input);
+            _inUse[input] = null;
+            _inUse[output] = reshaped;
+            return true;
+        }
+
+        /// <summary>
+        /// Whether the layer with output <paramref name="output"/> is the last reader of tensor
+        /// <paramref name="input"/>, and the storage owns that tensor.
+        /// </summary>
+        private bool CanMoveToOutput(int input, int output, out Tensor tensor) {
+            bool given = _given.ContainsKey(input) && _inputsToFreeWhenLayerDone.TryGetValue(output, out var inputs) && inputs.Contains(input);
+            bool owned = _disposeWhenLayerDone.TryGetValue(output, out var list) && list.Contains(input);
+            return (given || owned) & _inUse.TryGetValue(input, out tensor) && tensor != null;
         }
 
         public void Store(int index, Tensor result) {
