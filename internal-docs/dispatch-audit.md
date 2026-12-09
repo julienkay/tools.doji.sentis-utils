@@ -4,6 +4,8 @@ How the GPU kernels of Inference Engine map work to thread groups, where that br
 
 ## The two ways Inference Engine dispatches
 
+On a device with `SystemInfo.supportsMachineLearning` (Direct3D 12; not Direct3D 11 or Vulkan), the worker's GPU backend is `GfxDeviceBackend` (`Backends/GfxDevice/GfxDeviceBackend.cs`). It runs Conv, MatMul, Gemm (Dense) and the reductions with Unity's machine learning API (`MachineLearningContext`, `MachineLearningOperatorDispatcher`) instead of the compute shaders below. Conv falls back to the compute shaders with a fused activation (Conv followed by Relu) or a dilation other than 1 on the first spatial axis. See [Direct3D 12](#direct3d-12).
+
 - **Split.** `UnrolledDispatch` and `UnrolledDispatchFast` (`CommandBufferHelper.cs`) treat the work as one flat range of threads and spread the thread groups over X and Y, so no axis has more than 65535 groups. The elementwise ops of `Compute.Backend.gen.cs`, `Split`, `MemCopy` and `MemSet` split the same way by hand. These ops have no size limit.
 - **Plain.** `cb.Dispatch(fn, x, y, z)` divides each axis by the thread group size and dispatches. Above 65535 groups on an axis it logs only a warning ("Exceeded safe compute dispatch group count limit per dimension"). The dispatch then does not run, and the output keeps whatever the buffer held. The reductions of `Compute.Backend.gen.cs` check the limit and fall back to a split kernel; the ops below do not.
 
@@ -190,3 +192,42 @@ Precision: the transforms multiply values by up to 8 and add them, so the roundi
 - 2.2 to 3.6 times faster for the wide Convs of a VAE decoder and a UNet. The gain falls with the output size per channel: at 1024 x 1024 with 128 channels, the transforms move more memory per multiplication.
 - With 32 to 64 channels, 1.4 times: the transforms, bound by memory, take a large part.
 - The 36 products reach about 6 TFLOPS, as Inference Engine's Conv. A matrix kernel tuned for them (larger tiles, as in the lab) or transforms fused with the products (no V and M in memory) would gain more.
+
+### Direct3D 12
+
+Unity 6.6 picks Direct3D 12 on Windows when a project lists no graphics API. There, Inference Engine runs Conv with Unity's machine learning API (see [The two ways Inference Engine dispatches](#the-two-ways-inference-engine-dispatches)), about twice as fast as its compute shaders on Direct3D 11. The compute shaders themselves run at the same speed on both: our copies of `Conv2D_KxK`, unchanged, took 13.19 ms for the VAE 512 to 512 at 128 x 128 on Direct3D 12, as on Direct3D 11, where the machine learning API took 6.40 ms. That path also gives a wrong output (zeros) above the dispatch limit, so `LargeConv` is still needed.
+
+The custom Conv layers check `LargeConvKernels.UsesMachineLearningConv` (the backend is `GfxDeviceBackend`, no fused activation, dilation 1) and then leave the Conv to Inference Engine where it is faster, below the dispatch limit:
+
+- `WinogradConv`: only with at least 128 input and output channels and at least 32768 tiles times channels (640 channels at 32 x 32 runs Winograd; 320 at 32 x 32 does not).
+- `NarrowConv`: never the tiled kernel (5 to 32 output channels); the kernel per thread (1 to 4) only with at least 65536 output positions.
+- Running Winograd's 36 products with the machine learning API (`backend.MatMul` on the (36, Cout, Cin) and (36, Cin, tiles) tensors) was slower than the copied 1 x 1 Conv kernel: 22.96 ms against 18.92 ms for the VAE 512 to 512 at 256 x 256.
+
+Direct3D 12, same setup and date. "Inference Engine" is its Conv through the machine learning API; "with ReLU" is a Conv followed by Relu, which Inference Engine fuses and then runs with its compute shaders.
+
+| Conv | Output | Inference Engine | Custom layer, before the check | Custom layer now |
+|---|---|---|---|---|
+| VAE 512 to 512 (Winograd) | 128 x 128 | 6.40 ms | 3.77 ms | 3.92 ms |
+| VAE 512 to 512 (Winograd) | 256 x 256 | 25.13 ms | 18.81 ms | 18.87 ms |
+| VAE 256 to 256 (Winograd) | 512 x 512 | 25.46 ms | 18.95 ms | 18.55 ms |
+| VAE 128 to 128 (Winograd) | 1024 x 1024 | 27.11 ms | 25.37 ms | 25.32 ms |
+| UNet 320 to 320 (Winograd) | 64 x 64 | 0.71 ms | 0.50 ms | 0.50 ms |
+| UNet 1280 to 1280 (Winograd) | 32 x 32 | 3.38 ms | 2.29 ms | 2.35 ms |
+| UNet 640 to 640 (Winograd) | 32 x 32 | 0.84 ms | 0.68 ms | 0.64 ms |
+| UNet 320 to 320 (Winograd) | 32 x 32 | 0.22 ms | 0.24 ms | 0.23 ms (Inference Engine) |
+| UNet 320 to 320 (Winograd) | 16 x 16 | 0.13 ms | 0.20 ms | 0.15 ms (Inference Engine) |
+| ESRGAN 192 to 64 (Winograd) | 512 x 512 | 5.09 ms | 6.25 ms | 5.10 ms (Inference Engine) |
+| ESRGAN 64 to 64 (Winograd) | 1024 x 1024 | 7.96 ms | 10.19 ms | 7.63 ms (Inference Engine) |
+| 32 to 32 (Winograd) | 512 x 512 | 0.47 ms | 1.29 ms | 0.48 ms (Inference Engine) |
+| VAE 128 to 3 (`NarrowConv`) | 1024 x 1024 | 7.70 ms | 3.25 ms | 3.21 ms |
+| ESRGAN 64 to 3 (`NarrowConv`) | 1024 x 1024 | 3.92 ms | 1.62 ms | 1.58 ms |
+| VAE 512 to 4 (`NarrowConv`) | 128 x 128 | 0.46 ms | 0.67 ms | 0.45 ms (Inference Engine) |
+| ESRGAN 64 to 32 (`NarrowConv`, tiled) | 512 x 512 | 1.10 ms | 3.23 ms | 1.11 ms (Inference Engine) |
+| 160 to 32 (`NarrowConv`, tiled) | 512 x 512 | 2.61 ms | 7.44 ms | 2.46 ms (Inference Engine) |
+| VAE 512 to 512 with ReLU (Winograd) | 128 x 128 | 12.83 ms | 3.65 ms | 3.76 ms |
+| 64 to 32 with ReLU (`NarrowConv`, tiled) | 512 x 512 | 3.17 ms | 2.90 ms | 3.04 ms |
+| VAE 128 to 3 with ReLU (`NarrowConv`) | 1024 x 1024 | 24.62 ms | 3.13 ms | 3.32 ms |
+
+- Winograd stays 1.3 to 1.7 times faster for the wide Convs of a VAE decoder and a UNet, against 2.9 to 3.6 times on Direct3D 11.
+- A model whose Convs are followed by Relu does not get the machine learning path for them: there, the custom layers keep their Direct3D 11 gains.
+- A benchmark process that ran all cases in one process was killed by the RAM watchdog at 18.2 GB private bytes on Direct3D 12 (one worker per case). Run the cases in batches.

@@ -109,6 +109,8 @@ namespace Unity.InferenceEngine.Layers {
 
         /// <summary>Winograd needs at least one tile of 4 x 4 per 32 channels to be faster than Inference Engine's Conv.</summary>
         private const int TilesPerChannel = 32;
+        /// <summary>With Unity's machine learning API: the fewest input and output channels, and tiles times channels.</summary>
+        private const int MachineLearningMinChannels = 128, MachineLearningMinWork = 32768;
 
         private static ComputeFunction s_Weights, s_Input, s_Output;
         private static LocalKeyword s_UseBias;
@@ -175,6 +177,13 @@ namespace Unity.InferenceEngine.Layers {
             // The weight transform in each run costs as much as the products of a few tiles per channel: with few tiles,
             // such as 1280 channels at 16 x 16, Inference Engine's Conv is faster.
             bool enoughTiles = (long)totalTiles * TilesPerChannel >= Math.Max(inChannels, outChannels);
+            // Unity's machine learning API runs Inference Engine's Conv about twice as fast: Winograd is faster only with
+            // at least 128 channels and enough tiles, such as 640 channels at 32 x 32. Above the dispatch limit, its
+            // output is wrong.
+            if (LargeConvKernels.UsesMachineLearningConv(ctx.backend, fusedActivation, dilationsSpan) && !LargeConvKernels.ExceedsDispatchLimit(O.shape)) {
+                int channels = Math.Min(inChannels, outChannels);
+                enoughTiles = channels >= MachineLearningMinChannels && (long)totalTiles * channels >= MachineLearningMinWork;
+            }
             if (!enoughTiles || inChannels > MaxGroups || outChannels > MaxGroups || ComputeHelper.IDivC(chunk, Threads) > MaxGroups) {
                 ctx.backend.Conv(X, W, B, O, group, stridesSpan, padsSpan, dilationsSpan, fusedActivation);
                 return;

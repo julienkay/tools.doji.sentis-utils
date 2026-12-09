@@ -62,6 +62,21 @@ namespace Unity.InferenceEngine {
         }
 
         /// <summary>Whether the GPU dispatch of a Conv or ConvTranspose with this output has more than 65535 thread groups on one axis.</summary>
+        /// <summary>
+        /// Whether <paramref name="backend"/> runs a Conv with Unity's machine learning API (DirectML on Direct3D 12)
+        /// instead of Inference Engine's compute shaders. Inference Engine's <c>GfxDeviceBackend</c> does so on devices with
+        /// <see cref="SystemInfo.supportsMachineLearning"/>, for a Conv without fused activation and with dilation 1 on the
+        /// first spatial axis. That path is about twice as fast as the compute shaders, but gives a wrong output above the
+        /// dispatch limit, as the compute shaders do.
+        /// </summary>
+        internal static bool UsesMachineLearningConv(IBackend backend, Layers.FusableActivation fusedActivation, ReadOnlySpan<int> dilations) {
+#if UNITY_6000_1_OR_NEWER
+            return backend is GfxDeviceBackend && fusedActivation == Layers.FusableActivation.None && dilations[0] == 1;
+#else
+            return false;
+#endif
+        }
+
         internal static bool ExceedsDispatchLimit(TensorShape output) {
             return (long)output.Length(2) > (long)MaxGroups * PositionsPerGroup;
         }

@@ -41,8 +41,8 @@ Decode runs hundreds of small layers per token, so the number of layers matters 
 | GroupNorm, GroupNorm + SiLU | `Fused.GroupNorm(input, scale, bias, groups, epsilon, silu)` | [Fused](fused.md) |
 | Nearest or bilinear upsample | `FunctionalResize.Interpolate` (graph in code), `FunctionalResize.UseFastResize` (loaded model) | [Dispatch audit](dispatch-audit.md) |
 | Pixel shuffle, DepthToSpace | `FunctionalReshape.PixelShuffle` (torch order), `FunctionalReshape.DepthToSpace` (ONNX DCR) | [Dispatch audit](dispatch-audit.md) |
-| 3 x 3 Conv with stride 1 and at least 32 input and output channels (VAE decoder, UNet, ESRGAN) | `WinogradConv.Apply`, `ModelFile.UseWinogradConv`: 2 to 3.6 times faster on the GPU for wide Convs; error up to 1e-4 of the largest output value | [Dispatch audit](dispatch-audit.md) |
-| Conv with 1 to 32 output channels (conv_out of a VAE decoder, last Conv of an upscaler, dense blocks of ESRGAN) | `NarrowConv.Apply`, `ModelFile.UseNarrowConv`: 6 to 7 times faster on the GPU with 1 to 4 output channels, 1.4 times with 32 (3 x 3) | [Dispatch audit](dispatch-audit.md) |
+| 3 x 3 Conv with stride 1 and at least 32 input and output channels (VAE decoder, UNet, ESRGAN) | `WinogradConv.Apply`, `ModelFile.UseWinogradConv`: 2 to 3.6 times faster on the GPU for wide Convs on Direct3D 11 and Vulkan, 1.3 to 1.7 times on Direct3D 12; error up to 1e-4 of the largest output value | [Dispatch audit](dispatch-audit.md) |
+| Conv with 1 to 32 output channels (conv_out of a VAE decoder, last Conv of an upscaler, dense blocks of ESRGAN) | `NarrowConv.Apply`, `ModelFile.UseNarrowConv`: 6 to 7 times faster on the GPU with 1 to 4 output channels, 1.4 times with 32 (3 x 3); on Direct3D 12, 2.4 times with 1 to 4 and none with 5 to 32 | [Dispatch audit](dispatch-audit.md) |
 | Conv or ConvTranspose with more than 4194240 output positions (2048 x 2048) | `LargeConv.Apply`, `ModelFile.UseLargeConv` | [Dispatch audit](dispatch-audit.md) |
 | Large images | Process in tiles that keep every op under the limits below | [Dispatch audit](dispatch-audit.md) |
 

@@ -118,6 +118,8 @@ namespace Unity.InferenceEngine.Layers {
 
         /// <summary>The most output channels of the kernels with one thread per position.</summary>
         private const int MaxThreadChannels = 4;
+        /// <summary>With Unity's machine learning API: the fewest output positions for the kernel per thread.</summary>
+        private const int MachineLearningMinPositions = 65536;
 
         /// <summary>The tiled kernel: 32 x 4 threads, 128 output positions per thread group.</summary>
         private const int TiledThreadsX = 32, TiledThreadsY = 4, TiledPositions = 128, TiledGroupsX = 32768;
@@ -175,6 +177,13 @@ namespace Unity.InferenceEngine.Layers {
                 && Doji.AI.NarrowConv.Narrow(O.shape[1], W.shape.Length(2));
             // One thread per position for 1 to 4 output channels when the input tile fits; else the tiled kernel.
             bool perThread = O.shape[1] <= MaxThreadChannels && chunk >= 1;
+            // Unity's machine learning API runs Inference Engine's Conv about twice as fast: the tiled kernel is slower
+            // than it, and the kernel per thread is faster only on large outputs. Above the dispatch limit, its output
+            // is wrong.
+            if (LargeConvKernels.UsesMachineLearningConv(ctx.backend, fusedActivation, dilationsSpan) && !LargeConvKernels.ExceedsDispatchLimit(O.shape)
+                && (!perThread || (long)outHeight * outWidth < MachineLearningMinPositions)) {
+                fits = false;
+            }
             if (ctx.backend is not GPUComputeBackend gpu || !fits) {
                 if (ctx.backend is GPUComputeBackend largeGpu && LargeConvKernels.ExceedsDispatchLimit(O.shape)) {
                     LargeConvKernels.Conv(largeGpu, X, W, B, O, group, stridesSpan, padsSpan, dilationsSpan, fusedActivation);
