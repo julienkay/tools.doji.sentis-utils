@@ -166,6 +166,22 @@ namespace Doji.AI {
         }
 
         /// <summary>
+        /// Frees the GPU and CPU memory of the worker's tensors, except its weights and the inputs the caller set:
+        /// the outputs of the last run, the given inputs and the buffer pool. A worker that is kept for later runs
+        /// then holds only its weights, and the next run needs no weight upload. The outputs of the last run are
+        /// gone: read them first. Call it only when the GPU has finished the last run, for example after a readback.
+        /// Workers of <see cref="ModelFile.CreateWorker"/> support it.
+        /// </summary>
+        /// <returns>False if the worker does not support it; then nothing is freed.</returns>
+        public static bool TryReleaseActivations(this Worker worker) {
+            if (WorkerStorage.GetValue(worker) is not FittedModelStorage storage) {
+                return false;
+            }
+            storage.ReleaseActivations();
+            return true;
+        }
+
+        /// <summary>
         /// Removes the reservation of <see cref="TryReserveOutput"/> for output <paramref name="index"/>.
         /// </summary>
         public static void ClearOutputReservation(this Worker worker, int index) {

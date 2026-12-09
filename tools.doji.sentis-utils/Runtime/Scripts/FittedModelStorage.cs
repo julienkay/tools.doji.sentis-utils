@@ -27,6 +27,8 @@ namespace Doji.AI {
         private HashSet<int> _notOwned = new HashSet<int>();
         private readonly Dictionary<int, List<int>> _disposeWhenLayerDone = new Dictionary<int, List<int>>();
         private HashSet<int> _unconnected = new HashSet<int>();
+        /// <summary>The tensors of the model's constants (weights), which stay until the storage is disposed.</summary>
+        private HashSet<int> _constants = new HashSet<int>();
         /// <summary>The inputs to free after each layer, if they were given with <see cref="GiveInput"/>.</summary>
         private readonly Dictionary<int, List<int>> _inputsToFreeWhenLayerDone = new Dictionary<int, List<int>>();
         /// <summary>The given inputs that are not freed yet, with the run they were given for.</summary>
@@ -210,7 +212,7 @@ namespace Doji.AI {
             _notOwned = new HashSet<int>(model.inputs.Select(i => i.index));
             _reserved.Clear();
 
-            var constants = new HashSet<int>();
+            var constants = _constants = new HashSet<int>();
             foreach (var constant in model.constants) {
                 var array = constant.shape.length == 0 ? null : new NativeTensorArrayFromManagedArray(constant.array, constant.shape.length);
                 _inUse[constant.index] = AllocatorUtils.AllocTensor(constant.dataType, constant.shape, new CPUTensorData(array));
@@ -323,6 +325,40 @@ namespace Doji.AI {
             return tensor;
         }
 
+        /// <summary>
+        /// Frees every tensor and buffer that is not a constant of the model or an input the caller set: the
+        /// outputs of the last run, the inputs given with <see cref="GiveInput"/>, and the free buffers of the pool.
+        /// The weights stay, so the next run needs no upload, only new buffers for its other tensors. Call it only
+        /// when the GPU has finished the last run, for example after a readback of its output.
+        /// </summary>
+        public void ReleaseActivations() {
+            foreach (var index in _given.Keys.ToArray()) {
+                FreeGiven(index);
+            }
+            foreach (var index in _inUse.Keys.ToArray()) {
+                if (_constants.Contains(index) || _notOwned.Contains(index)) {
+                    continue;
+                }
+                Dispose(_inUse[index]);
+                _inUse[index] = null;
+            }
+            foreach (var stack in _gpuPool.Values) {
+                foreach (var data in stack) {
+                    data.Dispose();
+                }
+            }
+            _gpuPool.Clear();
+            _gpuCapacities.Clear();
+            _idle.Clear();
+            _fromInputs.Clear();
+            foreach (var stack in _cpuPool.Values) {
+                foreach (var data in stack) {
+                    data.Dispose();
+                }
+            }
+            _cpuPool.Clear();
+        }
+
         public void Dispose() {
             foreach (var stack in _gpuPool.Values) {
                 foreach (var data in stack) {
@@ -350,6 +386,7 @@ namespace Doji.AI {
             }
             _inUse.Clear();
             _unconnected.Clear();
+            _constants.Clear();
             _notOwned.Clear();
             _disposeWhenLayerDone.Clear();
         }

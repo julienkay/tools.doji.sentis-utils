@@ -25,6 +25,8 @@ Inference Engine's pool gives a tensor the smallest free buffer that is big enou
 
 Give and take together let a KV cache go in and out of the worker while existing only once in GPU memory.
 
+- **Release the activations** (`WorkerUtils.TryReleaseActivations`). Frees every tensor except the model's constants and the inputs the caller set: the outputs of the last run, given inputs and all free buffers of the pool. A worker kept between runs then holds only its weights, and the next run needs no weight upload. Crisp keeps the three SeedVR2 workers this way: the 7B transformer's 4.5 GB of weights took 4-5 s to upload from the GGUF file on each run. Call it after the readback of the outputs: the GPU must have finished the run.
+
 - **Write in place** (`TryMoveToOutput`, for layers). A layer that is the last reader of a tensor that the storage owns (a given input, or a tensor of the model) can make that tensor its output and write into it. `CacheUpdate` does this for a cache of fixed length: the given cache comes back as the output, with the new tokens written into it.
 
 - **Packed types.** It allocates `Short` (float16) and `Byte` tensors with their packed size: two float16 or four uint8 values in each 32-bit element. Inference Engine's own storage can't allocate them.
@@ -32,5 +34,5 @@ Give and take together let a KV cache go in and out of the worker while existing
 ## Limits
 
 - Only workers from `ModelFile.CreateWorker` use it. `StreamingWorker` and `WorkerUtils` workers still use Inference Engine's storage.
-- On D3D12, Unity places every buffer under 32 MiB in 64 MiB heaps and does not give those heaps back. Tensors that get bigger every run leave holes in them. The pool can't fix that; see the KV cache page in tools.doji.transformers.
+- On D3D12, Unity places every buffer under 32 MiB in 64 MiB heaps. It gives an empty heap back a few frames after its last buffer is released (`G:/Unity/BugRepros/D3D12BufferHeapRelease/FINDINGS.txt`). A loop without frames, such as a batch-mode test or a long editor loop, keeps those heaps: in the SeedVR2 runs at 2048 x 2048, about 2.3 GB stayed in GPU memory after `TryReleaseActivations` freed the buffers. Tensors that get bigger every run also leave holes in the heaps; see the KV cache page in tools.doji.transformers.
 - A buffer that a run frees stays in GPU memory until the GPU has run the work that uses it. If many runs are scheduled without waiting, the buffers they free add up. A caller that runs a model many times with tensors that grow, as chunked prefill does, waits for the GPU between runs.

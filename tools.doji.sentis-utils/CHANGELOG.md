@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 - `Fused.BiasGeluTanh` adds a bias and applies the GELU with the tanh approximation (`gelu(approximate="tanh")` of PyTorch) in one layer. `Functional.Gelu` is the exact form.
 
+- `WorkerUtils.TryReleaseActivations` frees the memory of a worker's tensors and buffer pool, except its weights and the inputs the caller set. A worker of `ModelFile.CreateWorker` that is kept for later runs then holds only its weights, and the next run needs no weight upload.
+
 - `BlockQuant.IntegerDotProducts` turns the integer kernels of `BlockQuant.MatMul` on or off (see Changed).
 
 ### Changed
