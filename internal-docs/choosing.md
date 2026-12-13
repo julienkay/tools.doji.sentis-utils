@@ -16,6 +16,7 @@ When you add a feature to sentis-utils, add its row here.
 | uint8 model from `ModelQuantizer` with a large vocabulary | `QuantizedGather.Fuse` | [QuantizedGather](quantized-gather.md) |
 | Attention with a KV cache, fast decode | `Attention.ScaledDotProductAttention` (graph in code) or `UseScaledDotProductAttention` (loaded model); `Attention.UpdateCache` / `UseUpdateCache` | [Attention](attention.md) |
 | RoPE | `Attention.ApplyRotaryPosEmb` | [Rotary](rotary.md) |
+| Assemble an output from tiles or blocks on the GPU, outside a graph | `Ops.WriteSlice` (a write along one axis is already in place with `IBackend.SliceSet(X, O, axis, start, step)`) | [WriteSlice](write-slice.md) |
 | Residual add + RMSNorm, SiLU MLP | `Fused.AddRMSNorm`, `Fused.SiluAndMul` | [Fused](fused.md) |
 | Gated DeltaNet layers (Qwen3.5, Qwen3-Next) | `LinearAttention.GatedDeltaRule` | [GatedDeltaRule](gated-delta-rule.md) |
 | KV cache memory | `ModelFile.UseHalfPrecision` on the cache inputs and outputs | [HalfPrecision](half-precision.md) |

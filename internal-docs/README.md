@@ -22,6 +22,7 @@ To pick the features for a model, start at [Choosing optimizations](choosing.md)
 | [Fused](fused.md) | The residual add and the next RMSNorm in one layer, and the SiLU of the gate times the up projection in one layer. | vLLM `fused_add_rms_norm` and `silu_and_mul` |
 | [Dispatch audit](dispatch-audit.md) | Which GPU kernels of Inference Engine fail above a size or write slowly, measured; `LargeDepthToSpace`, `Resize2D` and `LargeConv` fix three. Conv throughput, `NarrowConv` for Convs with few output channels, `WinogradConv` for 3 x 3 Convs. | Coalesced memory access, grid-stride indexing in CUDA kernels |
 | [RadixTopK](radix-topk.md) | TopK in parallel on the GPU: a radix select per row, then a bitonic sort of the k results. | PyTorch `torch.topk` on CUDA (radix select) |
+| [WriteSlice](write-slice.md) | Writes a tensor into a region of another tensor in place, on any axes, without the copy of the whole target that Inference Engine's multi-axis `SliceSet` makes. | PyTorch `copy_` into a view |
 | [BlockQuant](block-quant.md) | Linear and embedding weights stay in Q8_0, Q4_K, Q5_K or Q6_K blocks on the device. | llama.cpp `mul_mat` and `get_rows` on quantized tensors |
 
 For the KV cache and chunked prefill of language models, see `internal-docs/` in tools.doji.transformers.
