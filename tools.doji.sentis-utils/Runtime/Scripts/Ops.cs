@@ -556,17 +556,35 @@ namespace Doji.AI {
         public void WriteSlice(Tensor values, Tensor target, ReadOnlySpan<int> starts, ReadOnlySpan<int> axes) {
             ThrowIfDisposed(values);
             ThrowIfDisposed(target);
+            int rank = target.shape.rank;
+            if (values.shape.rank != rank || values.dataType != target.dataType) {
+                throw new ArgumentException($"WriteSlice: the values {values.shape} ({values.dataType}) do not fit the target {target.shape} ({target.dataType}).");
+            }
+            // Both kernels copy 32-bit elements.
+            if (target.dataType != DataType.Float && target.dataType != DataType.Int) {
+                throw new NotSupportedException($"WriteSlice supports float and int tensors, not {target.dataType}.");
+            }
             if (values.shape.HasZeroDims()) {
                 return;
             }
-            Span<int> steps = stackalloc int[axes.Length];
+            Span<int> positiveAxes = stackalloc int[axes.Length];
+            for (int i = 0; i < axes.Length; i++) {
+                int axis = axes[i] < 0 ? axes[i] + rank : axes[i];
+                positiveAxes[i] = axis;
+                int end = starts[i] + values.shape[axis];
+                if (starts[i] < 0 || end > target.shape[axis]) {
+                    throw new ArgumentOutOfRangeException(nameof(starts), $"WriteSlice: {starts[i]} to {end} on axis {axis} lies outside the target {target.shape}.");
+                }
+            }
+
+            Span<int> steps = stackalloc int[positiveAxes.Length];
             steps.Fill(1);
             switch (_backend) {
                 case CPUBackend cpu:
-                    cpu.SliceSetInPlace(values, target, starts, axes, steps);
+                    cpu.SliceSetInPlace(values, target, starts, positiveAxes, steps);
                     break;
                 case GPUComputeBackend gpu:
-                    gpu.SliceSetInPlace(values, target, starts, axes, steps);
+                    gpu.SliceSetInPlace(values, target, starts, positiveAxes, steps);
                     break;
                 default:
                     throw new NotSupportedException($"WriteSlice does not support the {BackendType} backend.");
