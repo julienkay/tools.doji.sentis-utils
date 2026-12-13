@@ -544,6 +544,35 @@ namespace Doji.AI {
             return O;
         }
 
+        /// <summary>
+        /// Writes <paramref name="values"/> into <paramref name="target"/> in place, starting at
+        /// <paramref name="starts"/> along <paramref name="axes"/>. The rest of <paramref name="target"/> keeps its
+        /// values, and nothing is allocated, so a large tensor can be filled piece by piece.
+        /// </summary>
+        /// <remarks>
+        /// On <see cref="BackendType.GPUCompute"/>, the work is recorded in the command buffer: call
+        /// <see cref="ExecuteCommandBufferAndClear"/> before the target is read elsewhere.
+        /// </remarks>
+        public void WriteSlice(Tensor values, Tensor target, ReadOnlySpan<int> starts, ReadOnlySpan<int> axes) {
+            ThrowIfDisposed(values);
+            ThrowIfDisposed(target);
+            if (values.shape.HasZeroDims()) {
+                return;
+            }
+            Span<int> steps = stackalloc int[axes.Length];
+            steps.Fill(1);
+            switch (_backend) {
+                case CPUBackend cpu:
+                    cpu.SliceSetInPlace(values, target, starts, axes, steps);
+                    break;
+                case GPUComputeBackend gpu:
+                    gpu.SliceSetInPlace(values, target, starts, axes, steps);
+                    break;
+                default:
+                    throw new NotSupportedException($"WriteSlice does not support the {BackendType} backend.");
+            }
+        }
+
         public T Split<T>(T X, int axis, int start = 0, int end = int.MaxValue) where T : Tensor {
             var O = AllocNoData(X.shape.Split(axis, start, end), X.dataType) as T;
             if (O.shape.HasZeroDims())

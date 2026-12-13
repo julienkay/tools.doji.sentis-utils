@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 - `ModelFile.CreateWorkerAsync` loads weights across Unity updates and disposes a partial worker if the load is canceled.
 
+- `Ops.WriteSlice` writes a tensor into a region of another tensor in place, on CPU and GPUCompute. The rest of the target keeps its values, and nothing is allocated, so a large tensor can be filled piece by piece.
+
 - `WorkerUtils.GetGpuWeightBufferBytes` reports the allocated GPU buffer bytes for a worker’s model weights.
 
 - `BlockQuant.ExpertMatMul` applies selected expert matrices per token on CPU and GPUCompute. It reads the weights from packed blocks.
