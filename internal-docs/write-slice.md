@@ -26,7 +26,7 @@ Searched sentis-utils, transformers, diffusers and crisp for Concat built in ste
 | Candidate | Where | What WriteSlice changes | Gain | Effort |
 |---|---|---|---|---|
 | Tiled VAE decode | diffusers `VaeDecoder.TiledDecodeAsync` | Tiles stay on the GPU: blend there, write each into the output. No readback per tile, no upload of the image. | Large for big images (measured below) | Done: diffusers branch `gpu-tiled-vae-decode` |
-| Tiled VAE encode and decode | crisp `SeedVR2Upscaler.Encode` / `Decode` | It blends by weighted accumulation (sum and count), not by overwrite. WriteSlice covers only the parts of a tile without overlap; the overlaps need an add into a region. | Same kind as above | Needs an `AddSlice`; Crisp is changed by its own session |
+| Tiled VAE encode and decode | crisp `SeedVR2Upscaler.Encode` / `Decode` | It blends by weighted accumulation (sum and count), not by overwrite. WriteSlice covers only the parts of a tile without overlap; the overlaps need an add into a region. | Small: each tile is read back into one reused array and added into one result array, so no tiles pile up in RAM, and the output is a CPU array anyway. Only the CPU blend and the per-tile wait would go. | Not worth an `AddSlice` op |
 | Image tiles of the upscalers | crisp `TextureUpscale` / `TileWorker` | Tiles are assembled in CPU image buffers by design (the output is a CPU image). | Small | Not worth it |
 | `Ops.Concat` (all overloads) | sentis-utils `Ops.cs` | Already in place (one-axis `SliceSet`). | None | - |
 | Chunked attention output | sentis-utils `AttentionLayer.Execute` | Already in place (one-axis `SliceSet`). | None | - |
