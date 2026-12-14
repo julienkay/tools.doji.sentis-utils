@@ -72,6 +72,7 @@ namespace Doji.AI.Editor.Tests {
             FusionKernels.Register("e1|5|-,-,0.0,0.1,-|ScalarMad 0 3f000000 00000000;Exp 5;ScalarMad 6 3f800000 bf800000;Mul 7 1;ScalarMad 2 3f000000 00000000;Exp 9;ScalarMad 10 3f800000 bf800000;Neg 11;ScalarMad 3 3f000000 00000000;Exp 13;ScalarMad 14 3f800000 bf800000;Concat2 12 15;Mul 16 4;Add 8 17|-|18|-|FBBBB/F", Shader, "K_a852c17233a97314", Schedule_a852c17233a97314);
             FusionKernels.Register("e1|6|1.0,1.0,0.0&1.0,0.1&1.0,1.0,1.1|Mul 0 1;Neg 2;Concat2 7 3;Mul 8 4;Add 6 9;Concat2 10 5|-|11|-|FBBBBF/F", Shader, "K_57df181ed0581e22", Schedule_57df181ed0581e22);
             FusionKernels.Register("e1|7|1.0&2.0,1.0&2.0,0.0&1.0&2.0,0.1&1.0&2.0,1.0&2.0,1.1&2.0,2.1|Mul 0 1;Neg 2;Concat2 8 3;Mul 9 4;Add 7 10;Concat2 11 5;Concat2 12 6|-|13|-|BBBBBBB/F", Shader, "K_e485ee269dd5e73a", Schedule_e485ee269dd5e73a);
+            FusionKernels.Register("e1|8|-,-,-,-,-,-,-,-|Sub 0 1;ScalarMad 8 3e800000 00000000;Sub 2 3;ScalarMad 10 3f000000 00000000;Add 9 11;Sub 4 5;ScalarMad 13 3e800000 00000000;Add 12 14;Sub 6 7|-|16,15|3:0.0,1.0,2.1,3.1,4.2,5.2|BBBBBBFF/FF", Shader, "K_90246f792a616e55", Schedule_90246f792a616e55);
         }
 
         private static float FusedErf(float v) {
@@ -4911,6 +4912,119 @@ namespace Doji.AI.Editor.Tests {
                         rb24 += a.RunStep(24, stepped);
                         rb25 += a.RunStep(25, stepped);
                         rb26 += a.RunStep(26, stepped);
+                    }
+                }
+            }
+        }
+
+        // e1|8|-,-,-,-,-,-,-,-|Sub 0 1;ScalarMad 8 3e800000 00000000;Sub 2 3;ScalarMad 10 3f000000 00000000;Add 9 11;Sub 4 5;ScalarMad 13 3e800000 00000000;Add 12 14;Sub 6 7|-|16,15|3:0.0,1.0,2.1,3.1,4.2,5.2|BBBBBBFF/FF
+        private static JobHandle Schedule_90246f792a616e55(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_90246f792a616e55 { a = args };
+            return job.Schedule(args.Blocks, 1, dependency);
+        }
+
+        [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
+        private struct Job_90246f792a616e55 : IJobParallelFor {
+            public FusedArgs a;
+
+            public void Execute(int block) {
+                int start = block * FusedArgs.Block;
+                int end = min(start + FusedArgs.Block, a.Length);
+                float* x0 = (float*)a.Ptr[0];
+                float* x1 = (float*)a.Ptr[1];
+                float* x2 = (float*)a.Ptr[2];
+                float* x3 = (float*)a.Ptr[3];
+                float* x4 = (float*)a.Ptr[4];
+                float* x5 = (float*)a.Ptr[5];
+                float* x6 = (float*)a.Ptr[6];
+                float* x7 = (float*)a.Ptr[7];
+                float* y0 = (float*)a.Ptr[FusedArgs.MaxInputs + 0];
+                float* y1 = (float*)a.Ptr[FusedArgs.MaxInputs + 1];
+                int inner = a.Rank > 0 ? a.Dims[a.Rank - 1] : 1;
+                int t0 = a.Rank > 0 ? a.Strides[0 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                int t1 = a.Rank > 0 ? a.Strides[1 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                int t2 = a.Rank > 0 ? a.Strides[2 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                int t3 = a.Rank > 0 ? a.Strides[3 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                int t4 = a.Rank > 0 ? a.Strides[4 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                int t5 = a.Rank > 0 ? a.Strides[5 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                int tg0 = a.Rank > 0 ? a.Strides[32 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                int* T0 = (int*)a.Tables[0];
+                int D0 = a.TableDim[0];
+                int tg1 = a.Rank > 0 ? a.Strides[33 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                int* T1 = (int*)a.Tables[1];
+                int D1 = a.TableDim[1];
+                int tg2 = a.Rank > 0 ? a.Strides[34 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                int* T2 = (int*)a.Tables[2];
+                int D2 = a.TableDim[2];
+                int ts0 = a.TermStride[0];
+                int ts1 = a.TermStride[1];
+                int ts2 = a.TermStride[2];
+                int ts3 = a.TermStride[3];
+                int ts4 = a.TermStride[4];
+                int ts5 = a.TermStride[5];
+                var runs = new FusedRuns();
+                runs.Start(in a, start / inner);
+                int rb0 = a.Offset(0, start - start % inner);
+                int rb1 = a.Offset(1, start - start % inner);
+                int rb2 = a.Offset(2, start - start % inner);
+                int rb3 = a.Offset(3, start - start % inner);
+                int rb4 = a.Offset(4, start - start % inner);
+                int rb5 = a.Offset(5, start - start % inner);
+                int rb32 = a.Offset(32, start - start % inner);
+                int rb33 = a.Offset(33, start - start % inner);
+                int rb34 = a.Offset(34, start - start % inner);
+                for (int span = start; span < end;) {
+                    int spanEnd = min(end, span + inner - span % inner);
+                    int sx = span % inner;
+                    float* p0 = x0 + rb0 + sx * t0;
+                    float* p1 = x1 + rb1 + sx * t1;
+                    float* p2 = x2 + rb2 + sx * t2;
+                    float* p3 = x3 + rb3 + sx * t3;
+                    float* p4 = x4 + rb4 + sx * t4;
+                    float* p5 = x5 + rb5 + sx * t5;
+                    int gs0 = rb32 + sx * tg0;
+                    int gs1 = rb33 + sx * tg1;
+                    int gs2 = rb34 + sx * tg2;
+                    for (int i = span; i < spanEnd; i++) {
+                        int t = i - span;
+                        int v0 = T0[gs0 + t * tg0];
+                        v0 += v0 < 0 ? D0 : 0;
+                        int v1 = T1[gs1 + t * tg1];
+                        v1 += v1 < 0 ? D1 : 0;
+                        int v2 = T2[gs2 + t * tg2];
+                        v2 += v2 < 0 ? D2 : 0;
+                        float r0 = p0[t * t0 + ts0 * v0];
+                        float r1 = p1[t * t1 + ts1 * v0];
+                        float r2 = p2[t * t2 + ts2 * v1];
+                        float r3 = p3[t * t3 + ts3 * v1];
+                        float r4 = p4[t * t4 + ts4 * v2];
+                        float r5 = p5[t * t5 + ts5 * v2];
+                        float r6 = x6[i];
+                        float r7 = x7[i];
+                        float r8 = r0 - r1;
+                        float r9 = asfloat(0x3e800000u) * r8 + asfloat(0x00000000u);
+                        float r10 = r2 - r3;
+                        float r11 = asfloat(0x3f000000u) * r10 + asfloat(0x00000000u);
+                        float r12 = r9 + r11;
+                        float r13 = r4 - r5;
+                        float r14 = asfloat(0x3e800000u) * r13 + asfloat(0x00000000u);
+                        float r15 = r12 + r14;
+                        float r16 = r6 - r7;
+                        y0[i] = r16;
+                        y1[i] = r15;
+                    }
+                    span = spanEnd;
+                    if (span < end) {
+                        int stepped = runs.Next(in a);
+                        rb0 += a.RunStep(0, stepped);
+                        rb1 += a.RunStep(1, stepped);
+                        rb2 += a.RunStep(2, stepped);
+                        rb3 += a.RunStep(3, stepped);
+                        rb4 += a.RunStep(4, stepped);
+                        rb5 += a.RunStep(5, stepped);
+                        rb32 += a.RunStep(32, stepped);
+                        rb33 += a.RunStep(33, stepped);
+                        rb34 += a.RunStep(34, stepped);
                     }
                 }
             }

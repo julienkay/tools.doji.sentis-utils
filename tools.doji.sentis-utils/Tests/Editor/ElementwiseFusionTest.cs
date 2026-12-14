@@ -654,6 +654,25 @@ namespace Doji.AI.Editor.Tests {
                 },
             },
             new() {
+                // A blur's taps read a difference that the graph also outputs: the group reaches the difference first
+                // at gathered positions and computes it once more at its own positions to write it.
+                Name = "GatheredOutput",
+                Shapes = new[] { new TensorShape(6, 8, 4), new TensorShape(6, 8, 4) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(6, 8, 4), "x");
+                    var y = graph.AddInput<float>(new TensorShape(6, 8, 4), "y");
+                    var difference = x - y;
+                    FunctionalTensor blur = null;
+                    for (int k = -1; k <= 1; k++) {
+                        int kk = k;
+                        var tap = difference.IndexSelect(1, Ints(8, i => Math.Clamp(i + kk, 0, 7))) * (k == 0 ? 0.5f : 0.25f);
+                        blur = blur == null ? tap : blur + tap;
+                    }
+                    return graph.Compile(blur, difference);
+                },
+            },
+            new() {
                 // A Softmax over the gathered columns of a scaled input.
                 Name = "GatheredSoftmax",
                 Shapes = new[] { new TensorShape(5, 8) },

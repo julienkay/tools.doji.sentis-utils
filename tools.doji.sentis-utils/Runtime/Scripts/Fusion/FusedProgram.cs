@@ -143,10 +143,10 @@ namespace Doji.AI.Fusion {
         public const int MaxConcats = 8;
 
         /// <summary>The most lookups (Gathers on the paths of the reads) of one program.</summary>
-        public const int MaxLookups = 4;
+        public const int MaxLookups = 16;
 
         /// <summary>The most lookup terms (a read and a lookup on its path) of one program.</summary>
-        public const int MaxTerms = 8;
+        public const int MaxTerms = 32;
 
         /// <summary>The number of reads: registers 0 to InputCount - 1.</summary>
         public int InputCount { get; }

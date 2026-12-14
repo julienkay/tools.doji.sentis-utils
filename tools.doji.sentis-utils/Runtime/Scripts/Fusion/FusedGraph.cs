@@ -171,6 +171,18 @@ namespace Doji.AI.Fusion {
                 if (sinks.Count == 0) {
                     throw new NotSupportedException("The group has no sink.");
                 }
+                // An output that the group reached first at gathered positions (a value that a Gather of the group
+                // reads, such as the input of a blur's taps) is written at its own positions: compute it once more
+                // there, as one more sink.
+                foreach (int t in outputs) {
+                    if (t != reductionOutput && _first.TryGetValue(t, out var first) && first.guard == 0 && Gathered(first.node) &&
+                        !_memo.ContainsKey(t + "@")) {
+                        int node = _nodes.Count;
+                        sinks.Add(node);
+                        int register = Visit(t, -1, null, 0, "", 0);
+                        _first[t] = (register, node, 0);
+                    }
+                }
                 var outputNodes = new List<int>();
                 var outputRegisters = new List<int>();
                 foreach (int t in outputs) {
@@ -237,6 +249,16 @@ namespace Doji.AI.Fusion {
                     throw new NotSupportedException($"More than {FusedProgram.MaxTerms} lookup terms in one group.");
                 }
                 return new FusedProgram(_readNodes.Count, _guards.Select(Renumber).ToArray(), instructions, outputRegisters, row, _lookupTables.Count, terms);
+            }
+
+            /// <summary>Whether a Gather is on the path from a sink to <paramref name="node"/>.</summary>
+            private bool Gathered(int node) {
+                for (int n = node; n >= 0; n = _nodes[n].Parent) {
+                    if (_nodes[n].Lookup >= 0) {
+                        return true;
+                    }
+                }
+                return false;
             }
 
             /// <summary>Reads are registers 0 to R - 1; instructions follow.</summary>
