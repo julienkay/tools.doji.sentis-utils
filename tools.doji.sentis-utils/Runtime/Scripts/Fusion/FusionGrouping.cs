@@ -94,6 +94,9 @@ namespace Doji.AI.Fusion {
         /// <summary>The number of tensors whose shape inference gave no concrete shape. Their bytes count as 0.</summary>
         public int UnknownShapes { get; internal set; }
 
+        /// <summary>The shapes that shape inference found, for the rewrite.</summary>
+        internal TensorSizes Sizes { get; set; }
+
         /// <summary>The group that holds <paramref name="layer"/>, or null.</summary>
         public FusionGroup GroupOf(Layer layer) {
             layer = Unity.InferenceEngine.Layers.ZeroCopyView.Unwrap(layer);
@@ -592,6 +595,7 @@ namespace Doji.AI.Fusion {
                     Groups = groups,
                     LayerBytes = layerBytes,
                     UnknownShapes = tensors.Count(t => _sizes.Elements(t) < 0),
+                    Sizes = _sizes,
                 };
             }
         }

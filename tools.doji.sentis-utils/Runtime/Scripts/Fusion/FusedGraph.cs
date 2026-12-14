@@ -68,9 +68,9 @@ namespace Doji.AI.Fusion {
         /// <param name="scalarConstant">The value of a scalar float constant, or null.</param>
         /// <param name="reduction">The closing reduction of the group, or null. Its input is the first sink; its scale
         /// and bias are read at the position of each value along the row.</param>
-        /// <exception cref="NotSupportedException">The group needs what the kernels cannot do: a Concat inside a
-        /// Concat, more than <see cref="FusedProgram.MaxConcats"/> Concats, an output inside a Concat input, a reduction
-        /// the kernels do not have, or a layer after the reduction.</exception>
+        /// <exception cref="NotSupportedException">The group needs what the kernels cannot do: more than
+        /// <see cref="FusedProgram.MaxConcats"/> Concats, an output inside a Concat input, a reduction the kernels do not
+        /// have, or a layer after the reduction.</exception>
         public static FusedProgram Build(IReadOnlyList<Layer> layers, IReadOnlyList<int> outputs, Func<int, float?> scalarConstant, out FusedGraph graph,
             Layer reduction = null) {
             var b = new Builder(layers, scalarConstant, reduction);
@@ -92,6 +92,7 @@ namespace Doji.AI.Fusion {
             private readonly List<FusedInstruction> _instructions = new();
             private readonly Dictionary<int, int> _concatNodes = new();
             private readonly Dictionary<int, L.Concat> _concatLayers = new();
+            private readonly Dictionary<int, int> _concatInstructions = new();
             private readonly Dictionary<string, int> _memo = new();
             private readonly Dictionary<int, int> _constants = new();
             private readonly Dictionary<int, (int register, int node, int guard)> _first = new();
@@ -131,20 +132,20 @@ namespace Doji.AI.Fusion {
                     }
                     int root = _nodes.Count;
                     sinks.Add(root);
-                    int input = Visit(_reduction.inputs[0], -1, null, 0, "", -1);
+                    int input = Visit(_reduction.inputs[0], -1, null, 0, "", 0);
                     int scale = -1, bias = -1;
                     if (kind is FusedReduction.RMSNorm or FusedReduction.LayerNorm) {
-                        scale = Visit(_reduction.inputs[1], root, _reduction, 1, "", -1);
+                        scale = Visit(_reduction.inputs[1], root, _reduction, 1, "", 0);
                     }
                     if (kind == FusedReduction.LayerNorm) {
-                        bias = Visit(_reduction.inputs[2], root, _reduction, 2, "", -1);
+                        bias = Visit(_reduction.inputs[2], root, _reduction, 2, "", 0);
                     }
                     row = new FusedRow(kind, input, scale, bias, epsilon);
                 }
                 foreach (int t in outputs) {
                     if (!_readInGroup.Contains(t) && t != reductionOutput) {
                         sinks.Add(_nodes.Count);
-                        Visit(t, -1, null, 0, "", -1);
+                        Visit(t, -1, null, 0, "", 0);
                     }
                 }
                 if (sinks.Count == 0) {
@@ -159,13 +160,30 @@ namespace Doji.AI.Fusion {
                         continue;
                     }
                     var (register, node, guard) = _first[t];
-                    if (guard >= 0) {
+                    if (guard != 0) {
                         throw new NotSupportedException("An output of the group is inside a Concat input.");
                     }
                     outputNodes.Add(node);
                     outputRegisters.Add(Final(register));
                 }
                 var instructions = _instructions.Select(i => i.WithOperands(Final(i.A), Final(i.B), Final(i.C))).ToList();
+                // Concats are numbered as they are reached, outer first, but a kernel numbers them in the order of their
+                // instructions, where an inner Concat comes first: number the guards and nodes as the kernel does.
+                var byInstruction = Enumerable.Range(0, _concats).OrderBy(q => _concatInstructions[q]).ToArray();
+                var renumber = new int[_concats];
+                for (int n = 0; n < _concats; n++) {
+                    renumber[byInstruction[n]] = n;
+                }
+                int Renumber(int guard) {
+                    int result = 0;
+                    for (int q = 0; q < _concats; q++) {
+                        int b = FusedProgram.GuardBranch(guard, q);
+                        if (b >= 0) {
+                            result = FusedProgram.WithGuard(result, renumber[q], b);
+                        }
+                    }
+                    return result;
+                }
                 int reductionRegister = _readNodes.Count + instructions.Count;
                 for (int j = 0; j < outputRegisters.Count; j++) {
                     if (outputRegisters[j] == int.MaxValue) {
@@ -179,12 +197,12 @@ namespace Doji.AI.Fusion {
                     Nodes = _nodes.ToArray(),
                     ReadNodes = _readNodes.ToArray(),
                     OutputNodes = outputNodes.ToArray(),
-                    ConcatNodes = Enumerable.Range(0, _concats).Select(q => _concatNodes[q]).ToArray(),
-                    ConcatLayers = Enumerable.Range(0, _concats).Select(q => _concatLayers[q]).ToArray(),
+                    ConcatNodes = byInstruction.Select(q => _concatNodes[q]).ToArray(),
+                    ConcatLayers = byInstruction.Select(q => _concatLayers[q]).ToArray(),
                     Sinks = sinks.ToArray(),
                     Reduction = _reduction,
                 };
-                return new FusedProgram(_readNodes.Count, _guards.ToArray(), instructions, outputRegisters, row);
+                return new FusedProgram(_readNodes.Count, _guards.Select(Renumber).ToArray(), instructions, outputRegisters, row);
             }
 
             /// <summary>Reads are registers 0 to R - 1; instructions follow.</summary>
@@ -199,7 +217,7 @@ namespace Doji.AI.Fusion {
 
             /// <summary>The register of <paramref name="tensor"/> as reached by <paramref name="path"/>.</summary>
             /// <param name="path">The layout layers between the sink and the tensor, by the tensors they write.</param>
-            /// <param name="guard">4 * q + b inside input b of Concat q, or -1.</param>
+            /// <param name="guard">The Concat inputs the tensor is in (<see cref="FusedProgram.Guards"/>), or 0.</param>
             private int Visit(int tensor, int parent, Layer step, int slot, string path, int guard) {
                 string key = tensor + "@" + path;
                 if (_memo.TryGetValue(key, out int known)) {
@@ -231,9 +249,6 @@ namespace Doji.AI.Fusion {
                 } else if (layer == _reduction) {
                     throw new NotSupportedException("A layer of the group reads the reduction.");
                 } else if (layer is L.Concat) {
-                    if (guard >= 0) {
-                        throw new NotSupportedException("A Concat inside a Concat input.");
-                    }
                     if (_concats == FusedProgram.MaxConcats) {
                         throw new NotSupportedException($"More than {FusedProgram.MaxConcats} Concats in one group.");
                     }
@@ -242,15 +257,16 @@ namespace Doji.AI.Fusion {
                     _concatLayers[q] = (L.Concat)layer;
                     var branches = new int[3] { -1, -1, -1 };
                     for (int i = 0; i < layer.inputs.Length; i++) {
-                        branches[i] = Visit(layer.inputs[i], node, layer, i, $"{path}/{tensor}:{i}", 4 * q + i);
+                        branches[i] = Visit(layer.inputs[i], node, layer, i, $"{path}/{tensor}:{i}", FusedProgram.WithGuard(guard, q, i));
                     }
                     var concatOp = layer.inputs.Length == 2 ? FusedOp.Concat2 : FusedOp.Concat3;
                     register = Emit(new FusedInstruction(concatOp, branches[0], branches[1], branches[2]));
+                    _concatInstructions[q] = _instructions.Count - 1;
                 } else {
                     register = Visit(layer.inputs[0], node, layer, 0, $"{path}/{tensor}", guard);
                 }
                 _memo[key] = register;
-                if (!_first.TryGetValue(tensor, out var first) || first.guard >= 0 && guard < 0) {
+                if (!_first.TryGetValue(tensor, out var first) || first.guard != 0 && guard == 0) {
                     _first[tensor] = (register, node, guard);
                 }
                 return register;

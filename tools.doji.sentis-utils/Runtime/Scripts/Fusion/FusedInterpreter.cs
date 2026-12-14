@@ -29,7 +29,7 @@ namespace Doji.AI.Fusion {
         public fixed int Concat[MaxInstructions];
         /// <summary>The number of inputs of each Concat.</summary>
         public fixed int ConcatArity[FusedProgram.MaxConcats];
-        /// <summary>The guard of each read: -1, or 4 * q + b.</summary>
+        /// <summary>The guard of each read: <see cref="FusedProgram.Guards"/>.</summary>
         public fixed int Guard[FusedArgs.MaxInputs];
         /// <summary>The mode of each read: <see cref="Full"/>, <see cref="Scalar"/> or <see cref="Strided"/>.</summary>
         public fixed byte ReadMode[FusedArgs.MaxInputs];
@@ -183,9 +183,8 @@ namespace Doji.AI.Fusion {
             }
         }
 
-        /// <summary>The Concat positions where the guard <paramref name="g"/> (4 * q + b) holds: from lo to hi - 1.</summary>
-        private void Range(int g, out int lo, out int hi) {
-            int c = g / 4, b = g % 4;
+        /// <summary>The positions of Concat <paramref name="c"/> where its input <paramref name="b"/> is: from lo to hi - 1.</summary>
+        private void Range(int c, int b, out int lo, out int hi) {
             int split1 = a.Splits[2 * c], split2 = a.Splits[2 * c + 1];
             lo = b == 0 ? int.MinValue : b == 1 ? split1 : split2;
             hi = b == 0 ? split1 : b == 1 && code.ConcatArity[c] == 3 ? split2 : int.MaxValue;
@@ -193,6 +192,7 @@ namespace Doji.AI.Fusion {
 
         /// <summary>Computes every register at positions s to s + n - 1.</summary>
         private void Evaluate(int s, int n, float* regs, int* q, int* off, bool neededOnly = false) {
+            bool* inside = stackalloc bool[Width];
             for (int c = 0; c < code.ConcatCount; c++) {
                 Offsets(FusedIndexing.ConcatSlot + c, s, n, q + c * Width);
             }
@@ -207,7 +207,7 @@ namespace Doji.AI.Fusion {
                 if (mode == FusedCode.Strided) {
                     Offsets(m, s, n, off);
                 }
-                if (g < 0) {
+                if (g == 0) {
                     if (mode == FusedCode.Full) {
                         UnsafeUtility.MemCpy(d, x + s, n * sizeof(float));
                     } else if (mode == FusedCode.Scalar) {
@@ -221,10 +221,22 @@ namespace Doji.AI.Fusion {
                         }
                     }
                 } else {
-                    int* qc = q + g / 4 * Width;
-                    Range(g, out int lo, out int hi);
                     for (int j = 0; j < n; j++) {
-                        if (qc[j] < lo || qc[j] >= hi) {
+                        inside[j] = true;
+                    }
+                    for (int c = 0; c < code.ConcatCount; c++) {
+                        int b = FusedProgram.GuardBranch(g, c);
+                        if (b < 0) {
+                            continue;
+                        }
+                        int* qc = q + c * Width;
+                        Range(c, b, out int lo, out int hi);
+                        for (int j = 0; j < n; j++) {
+                            inside[j] &= qc[j] >= lo && qc[j] < hi;
+                        }
+                    }
+                    for (int j = 0; j < n; j++) {
+                        if (!inside[j]) {
                             d[j] = 0;
                         } else {
                             d[j] = mode switch { FusedCode.Full => x[s + j], FusedCode.Scalar => x[a.Base[m]], _ => x[off[j]] };

@@ -81,6 +81,7 @@ namespace Doji.AI.Fusion {
         private int[] _lastSignature;
         private FusedIndexing.Launch _lastLaunch;
         private bool _lastOk;
+        private string _lastFailure;
 
         /// <param name="sublayers">The layers of the group, in order.</param>
         /// <param name="program">The program of the group.</param>
@@ -179,8 +180,8 @@ namespace Doji.AI.Fusion {
         }
 
         internal override void Execute(ExecutionContext ctx) {
-            if (!TryRunKernel(ctx)) {
-                FusionKernels.CountFallback();
+            if (!TryRunKernel(ctx, out string reason)) {
+                FusionKernels.CountFallback($"{reason}: {string.Join(", ", sublayers.Select(l => l.GetType().Name).Distinct())}");
                 RunSublayers(ctx);
             }
         }
@@ -220,15 +221,18 @@ namespace Doji.AI.Fusion {
             return signature.ToArray();
         }
 
-        private bool TryRunKernel(ExecutionContext ctx) {
+        private bool TryRunKernel(ExecutionContext ctx, out string reason) {
             bool gpu = ctx.backend is GPUComputeBackend;
             bool cpu = ctx.backend is CPUBackend;
+            reason = null;
             if (!gpu && !cpu) {
+                reason = $"backend {ctx.backend.backendType}";
                 return false;
             }
             var reads = new Tensor<float>[program.InputCount];
             for (int k = 0; k < reads.Length; k++) {
                 if (ctx.storage.GetTensor(graph.Nodes[graph.ReadNodes[k]].Tensor) is not Tensor<float> t) {
+                    reason = "an input is not a float tensor";
                     return false;
                 }
                 reads[k] = t;
@@ -236,9 +240,11 @@ namespace Doji.AI.Fusion {
             var signature = Signature(ctx);
             if (_lastSignature == null || !signature.AsSpan().SequenceEqual(_lastSignature)) {
                 _lastOk = FusedIndexing.TryPlan(program, graph, sublayers, t => ctx.storage.GetTensorShape(t), t => ctx.storage.GetInts(t).ToArray(), out _lastLaunch);
+                _lastFailure = FusedIndexing.Failure;
                 _lastSignature = signature;
             }
             if (!_lastOk) {
+                reason = _lastFailure;
                 return false;
             }
             var launch = _lastLaunch;
@@ -249,16 +255,19 @@ namespace Doji.AI.Fusion {
             bool interpret = false;
             if (launch.Length > 0 && cpu && (kernel.entry?.Cpu == null || FusionKernels.PreferInterpreter)) {
                 if (_code == null) {
+                    reason = "the program is too large for the interpreter";
                     return false;
                 }
                 interpret = true;
             } else if (launch.Length > 0) {
                 if (kernel.entry == null || cpu && kernel.entry.Cpu == null || gpu && kernel.entry.ShaderPath == null) {
+                    reason = "no kernel";
                     return false;
                 }
                 if (gpu && kernel.fn == null) {
                     var shader = Resources.Load<ComputeShader>(kernel.entry.ShaderPath);
                     if (shader == null || !shader.HasKernel(kernel.entry.KernelName)) {
+                        reason = "the compute shader or kernel is missing";
                         return false;
                     }
                     kernel.fn = new ComputeFunction(shader, kernel.entry.KernelName);

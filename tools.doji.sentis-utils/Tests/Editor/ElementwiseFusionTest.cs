@@ -161,6 +161,89 @@ namespace Doji.AI.Editor.Tests {
                 },
             },
             new() {
+                // Partial rotary embedding: the rotate_half Concat inside the first input of the Concat that appends the
+                // channels left as they are.
+                Name = "NestedConcat",
+                Shapes = new[] { new TensorShape(2, 5, 24), new TensorShape(5, 16), new TensorShape(5, 16) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(2, 5, 24), "x");
+                    var cos = graph.AddInput<float>(new TensorShape(5, 16), "cos");
+                    var sin = graph.AddInput<float>(new TensorShape(5, 16), "sin");
+                    var r = x.Narrow(2, 0, 16);
+                    var rotated = F.Concat(new[] { -r.Narrow(2, 8, 8), r.Narrow(2, 0, 8) }, 2);
+                    return graph.Compile(F.Concat(new[] { r * cos + rotated * sin, x.Narrow(2, 16, 8) }, 2));
+                },
+            },
+            new() {
+                // RoPE with neighbor pairs on the first 8 channels of (g, heads, n, 16), then the text tokens appended:
+                // three Concats, one inside another's input, and Reshapes inside a Concat input.
+                Name = "InterleavedRope",
+                Shapes = new[] { new TensorShape(2, 3, 5, 16), new TensorShape(5, 8), new TensorShape(5, 8), new TensorShape(2, 3, 4, 16) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(2, 3, 5, 16), "x");
+                    var cos = graph.AddInput<float>(new TensorShape(5, 8), "cos");
+                    var sin = graph.AddInput<float>(new TensorShape(5, 8), "sin");
+                    var text = graph.AddInput<float>(new TensorShape(2, 3, 4, 16), "text");
+                    var rot = x.Narrow(3, 0, 8);
+                    var pairs = rot.Reshape(new[] { -1, 3, 5, 4, 2 });
+                    var turned = F.Concat(new[] { -pairs.Narrow(4, 1, 1), pairs.Narrow(4, 0, 1) }, 4).Reshape(new[] { -1, 3, 5, 8 });
+                    var rotated = F.Concat(new[] { rot * cos + turned * sin, x.Narrow(3, 8, 8) }, 3);
+                    return graph.Compile(F.Concat(new[] { rotated, text }, 2));
+                },
+            },
+            new() {
+                // The same on windows of tokens: (g, n, heads, 16) to (g, heads, n, 16), and the text tokens broadcast
+                // to every window, as the window attention of SeedVR2 builds its queries and keys.
+                Name = "WindowRope",
+                Shapes = new[] { new TensorShape(2, 5, 3, 16), new TensorShape(5, 8), new TensorShape(5, 8), new TensorShape(3, 4, 16) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(2, 5, 3, 16), "x");
+                    var cos = graph.AddInput<float>(new TensorShape(5, 8), "cos");
+                    var sin = graph.AddInput<float>(new TensorShape(5, 8), "sin");
+                    var text = graph.AddInput<float>(new TensorShape(3, 4, 16), "text");
+                    FunctionalTensor Rope(FunctionalTensor w) {
+                        var rot = w.Narrow(3, 0, 8);
+                        var pairs = rot.Reshape(new[] { -1, 3, 5, 4, 2 });
+                        var turned = F.Concat(new[] { -pairs.Narrow(4, 1, 1), pairs.Narrow(4, 0, 1) }, 4).Reshape(new[] { -1, 3, 5, 8 });
+                        var rotated = F.Concat(new[] { rot * cos + turned * sin, w.Narrow(3, 8, 8) }, 3);
+                        return F.Concat(new[] { rotated, text.Unsqueeze(0).BroadcastTo(new[] { 2, 1, 1, 1 }) }, 2);
+                    }
+                    // Queries and keys from one tensor: one group with two outputs, six Concats.
+                    var w = x.Transpose(1, 2);
+                    return graph.Compile(Rope(w), Rope(w * 2f));
+                },
+            },
+            new() {
+                // One broadcast text part appended to windows of two lengths: two outputs of different shapes, so the
+                // rewrite splits the group in two, each with its own Expand.
+                Name = "SharedExpandTwoConcats",
+                Shapes = new[] { new TensorShape(1, 3, 8), new TensorShape(4, 5, 8), new TensorShape(4, 7, 8) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var t = graph.AddInput<float>(new TensorShape(1, 3, 8), "t");
+                    var a = graph.AddInput<float>(new TensorShape(4, 5, 8), "a");
+                    var b = graph.AddInput<float>(new TensorShape(4, 7, 8), "b");
+                    var e = t.BroadcastTo(new[] { 4, 3, 8 });
+                    return graph.Compile(F.Concat(new[] { a, e }, 1), F.Concat(new[] { b, e }, 1));
+                },
+                FusedLayers = 2,
+            },
+            new() {
+                // An output read again by the group through Narrows that cover only part of it: the part that reads it
+                // becomes a group of its own, and the Mul stays a layer.
+                Name = "PartialOutput",
+                Shapes = new[] { new TensorShape(6, 8) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(6, 8), "x");
+                    var h = x * 2f;
+                    return graph.Compile(h, F.Sigmoid(h.Narrow(0, 1, 4) + h.Narrow(0, 0, 4)));
+                },
+            },
+            new() {
                 // An output that the group also reads through a Transpose: written at strided offsets.
                 Name = "TransposedOutput",
                 Shapes = new[] { new TensorShape(12, 20), new TensorShape(12, 20), new TensorShape(1, 12) },
@@ -414,9 +497,9 @@ namespace Doji.AI.Editor.Tests {
         }
 
         [Test]
-        public void LayoutWithoutIndexMathRunsTheLayers([ValueSource(nameof(Backends))] BackendType backend) {
+        public void LayoutWithoutIndexMathStaysUnfused([ValueSource(nameof(Backends))] BackendType backend) {
             // (6, 4) transposed to (4, 6) and read as (3, 8): an output row of 8 crosses the rows of 6, and 8 is not a
-            // multiple of 6, so no strides read it. The fused layer runs its layers.
+            // multiple of 6, so no strides read it. With the shapes known, the rewrite leaves the group as layers.
             Model Build() {
                 var graph = new FunctionalGraph();
                 var x = graph.AddInput<float>(new TensorShape(6, 4), "x");
@@ -424,12 +507,12 @@ namespace Doji.AI.Editor.Tests {
             }
             var shapes = new[] { new TensorShape(6, 4) };
             var model = Build();
-            Assert.That(ElementwiseFusion.Apply(model, ShapesByName(model, shapes)), Is.EqualTo(1));
+            Assert.That(ElementwiseFusion.Apply(model, ShapesByName(model, shapes)), Is.EqualTo(0));
+            Assert.That(ElementwiseFusion.LastSkipped.Keys, Has.Some.StartsWith("no index math"));
             Assert.That(FusionCodegen.Keys(Build(), ShapesByName(model, shapes)), Is.Empty);
             FusionKernels.ResetCounters();
             AssertClose(Run(model, backend, shapes), Run(Build(), backend, shapes));
-            Assert.That(FusionKernels.Fallbacks, Is.GreaterThan(0));
-            Assert.That(FusionKernels.MissingKeys, Is.Empty);
+            Assert.That(FusionKernels.Fallbacks, Is.EqualTo(0));
         }
 
         [Test]

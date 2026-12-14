@@ -73,6 +73,7 @@ namespace Doji.AI.Fusion {
         public static bool TryPlan(FusedProgram program, FusedGraph graph, IReadOnlyList<Layer> sublayers,
             Func<int, TensorShape?> shapeOf, Func<int, int[]> intsOf, out Launch launch) {
             launch = new Launch();
+            Failure = null;
             var shapes = launch.Shapes;
             try {
                 foreach (var layer in sublayers) {
@@ -82,19 +83,28 @@ namespace Doji.AI.Fusion {
                             continue;
                         }
                         if (shapeOf(t) is not { } s) {
-                            return false;
+                            return Fail("an input shape is not known");
                         }
                         shapes[t] = s;
                     }
                     if (!TryForward(layer, shapes, intsOf)) {
-                        return false;
+                        return Fail($"no shapes for {layer.GetType().Name}");
                     }
                 }
                 return TryMap(program, graph, intsOf, launch);
-            } catch (Exception) {
+            } catch (Exception e) {
                 // An invalid shape or index throws in TensorShape and ShapeInference: the layers will report it.
-                return false;
+                return Fail($"{e.GetType().Name} in the shapes");
             }
+        }
+
+        /// <summary>Why the last <see cref="TryPlan"/> returned false, or null. Set on the thread that plans.</summary>
+        [ThreadStatic]
+        public static string Failure;
+
+        private static bool Fail(string reason) {
+            Failure = reason;
+            return false;
         }
 
         private static int[] Ints(Func<int, int[]> intsOf, Layer layer, int slot, bool optional) {
@@ -231,9 +241,72 @@ namespace Doji.AI.Fusion {
             public readonly List<int> Order = new();
             private readonly List<Map> _maps = new();
 
+            /// <summary>
+            /// The branch axes: an axis that stands for positions lo to lo + size - 1 of another axis, inside one input of
+            /// a Concat. Maps inside the input use it, so the index math sees the input's own length; the forms count it
+            /// as the other axis minus lo. Never in <see cref="Order"/>.
+            /// </summary>
+            public readonly Dictionary<int, (int of, long lo)> Alias = new();
+
             public int AddAxis(int size) {
                 Size.Add(size);
                 return Size.Count - 1;
+            }
+
+            public int AddAlias(int of, long lo, int size) {
+                int id = AddAxis(size);
+                Alias[id] = (of, lo);
+                return id;
+            }
+
+            /// <summary>The axis of <see cref="Order"/> that a branch axis stands for, or the axis itself.</summary>
+            private int Root(int id) => Alias.TryGetValue(id, out var a) ? Root(a.of) : id;
+
+            /// <summary>The branch axes that stand for part of <paramref name="id"/>.</summary>
+            private List<int> Branches(int id) => Alias.Where(kv => kv.Value.of == id).Select(kv => kv.Key).ToList();
+
+            /// <summary>
+            /// Whether axis <paramref name="id"/> can be split with an inner axis of <paramref name="inner"/>: the axis it
+            /// stands for, and each branch axis of that axis, must split at whole steps of <paramref name="inner"/>, or
+            /// be a single position.
+            /// </summary>
+            public bool CanSplit(int id, int inner) {
+                int root = Root(id);
+                if (Size[root] % inner != 0) {
+                    return false;
+                }
+                var work = new Stack<int>(Branches(root));
+                while (work.Count > 0) {
+                    int b = work.Pop();
+                    if (Size[b] == 1) {
+                        continue;
+                    }
+                    if (Size[b] % inner != 0 || Alias[b].lo % inner != 0) {
+                        return false;
+                    }
+                    foreach (int c in Branches(b)) {
+                        work.Push(c);
+                    }
+                }
+                return true;
+            }
+
+            public (long @base, Dictionary<int, long> coef) Resolve((long b, Dictionary<int, long> coef) form) => Resolve(form.b, form.coef);
+
+            /// <summary>Writes a form over branch axes as a form over the axes of <see cref="Order"/>.</summary>
+            public (long @base, Dictionary<int, long> coef) Resolve(long b, Dictionary<int, long> coef) {
+                var result = new Dictionary<int, long>();
+                var work = new Stack<(int id, long c)>(coef.Select(kv => (kv.Key, kv.Value)));
+                while (work.Count > 0) {
+                    var (id, c) = work.Pop();
+                    if (Alias.TryGetValue(id, out var a)) {
+                        b -= c * a.lo;
+                        work.Push((a.of, c));
+                    } else {
+                        result[id] = result.TryGetValue(id, out long old) ? old + c : c;
+                    }
+                }
+                return (b, result);
             }
 
             public Map NewMap(int rank) {
@@ -242,20 +315,58 @@ namespace Doji.AI.Fusion {
                 return map;
             }
 
-            /// <summary>Splits axis <paramref name="id"/> into an outer and an inner axis of size <paramref name="inner"/>, in every map.</summary>
+            /// <summary>
+            /// Splits axis <paramref name="id"/> into an outer and an inner axis of size <paramref name="inner"/>, in every
+            /// map. A branch axis splits the axis it stands for. Every branch axis of a split axis splits with it, into a
+            /// branch axis of the outer part and the inner axis; a branch axis of a single position drops out of the
+            /// maps, where its coordinate is 0. Call <see cref="CanSplit"/> first.
+            /// </summary>
             public void Split(int id, int inner, out int outerId, out int innerId) {
-                outerId = AddAxis(Size[id] / inner);
-                innerId = AddAxis(inner);
-                int position = Order.IndexOf(id);
-                Order[position] = outerId;
-                Order.Insert(position + 1, innerId);
+                int root = Root(id);
+                var parts = new Dictionary<int, int>(); // a split axis: its outer part
+                int o = AddAxis(Size[root] / inner);
+                int i = AddAxis(inner);
+                int position = Order.IndexOf(root);
+                Order[position] = o;
+                Order.Insert(position + 1, i);
+                Rewrite(root, o, i, inner);
+                parts[root] = o;
+                var work = new Queue<int>(Branches(root));
+                while (work.Count > 0) {
+                    int b = work.Dequeue();
+                    var (of, lo) = Alias[b];
+                    var children = Branches(b);
+                    Alias.Remove(b);
+                    if (Size[b] == 1) {
+                        Rewrite(b, -1, -1, inner);
+                        foreach (int c in children) {
+                            Alias[c] = (b, 0);
+                            work.Enqueue(c);
+                        }
+                        continue;
+                    }
+                    int bo = AddAlias(parts[of], lo / inner, Size[b] / inner);
+                    Rewrite(b, bo, i, inner);
+                    parts[b] = bo;
+                    foreach (int c in children) {
+                        work.Enqueue(c);
+                    }
+                }
+                outerId = parts[id];
+                innerId = i;
+            }
+
+            /// <summary>Puts outer * inner + the inner axis in place of axis <paramref name="id"/> in every map, or drops it for -1.</summary>
+            private void Rewrite(int id, int outerId, int innerId, int inner) {
                 Size[id] = 1;
                 foreach (var map in _maps) {
                     foreach (var row in map.Rows) {
                         if (row.TryGetValue(id, out long c)) {
                             row.Remove(id);
-                            row[outerId] = c * inner;
-                            row[innerId] = c;
+                            if (outerId >= 0) {
+                                row[outerId] = (row.TryGetValue(outerId, out long a) ? a : 0) + c * inner;
+                                row[innerId] = (row.TryGetValue(innerId, out long b) ? b : 0) + c;
+                            }
                         }
                     }
                 }
@@ -299,14 +410,14 @@ namespace Doji.AI.Fusion {
             launch.Length = domain.length;
             if (graph.Reduction != null) {
                 if (domain.rank == 0) {
-                    return false;
+                    return Fail("a reduction of a scalar");
                 }
                 launch.RowLength = domain[-1];
                 if (launch.RowLength == 0) {
-                    return false; // empty rows: the layers write what a reduction of nothing gives
+                    return Fail("empty rows"); // the layers write what a reduction of nothing gives
                 }
                 if (program.Row.PerRow && shapes[graph.Reduction.outputs[0]].length != launch.Rows) {
-                    return false; // the Reduce does not reduce the last axis alone
+                    return Fail("the reduction does not reduce the last axis alone");
                 }
             }
             var space = new Space();
@@ -322,7 +433,7 @@ namespace Doji.AI.Fusion {
             foreach (int n in graph.Sinks) {
                 var shape = shapes[graph.Nodes[n].Tensor];
                 if (shape.length != domain.length || !SameUpToLeadingOnes(shape, domain)) {
-                    return false;
+                    return Fail($"two outputs of different shapes ({shape} and {domain})");
                 }
                 maps[n] = Restrict(space, root, domain, shape);
             }
@@ -333,7 +444,7 @@ namespace Doji.AI.Fusion {
                 }
                 maps[n] = Step(space, maps[node.Parent], graph.Nodes[node.Parent].Tensor, node, shapes, ints);
                 if (maps[n] == null) {
-                    return false;
+                    return Fail($"no index math through {node.Step?.GetType().Name} ({shapes[graph.Nodes[node.Parent].Tensor]} from {shapes[node.Tensor]})");
                 }
             }
             if (launch.Length == 0) {
@@ -345,7 +456,7 @@ namespace Doji.AI.Fusion {
             var forms = new List<(int slot, long @base, Dictionary<int, long> coef)>();
             for (int k = 0; k < program.InputCount; k++) {
                 int node = graph.ReadNodes[k];
-                var (b, coef) = Linear(maps[node], shapes[graph.Nodes[node].Tensor]);
+                var (b, coef) = space.Resolve(Linear(maps[node], shapes[graph.Nodes[node].Tensor]));
                 forms.Add((k, b, coef));
             }
             for (int j = 0; j < program.Outputs.Count; j++) {
@@ -354,9 +465,9 @@ namespace Doji.AI.Fusion {
                     continue; // the reduction's result: by row, or at the position of its input value
                 }
                 var shape = shapes[graph.Nodes[node].Tensor];
-                var (b, coef) = Linear(maps[node], shape);
+                var (b, coef) = space.Resolve(Linear(maps[node], shape));
                 if (!IsBijection(space, b, coef, shape.length)) {
-                    return false; // the output would be written in part, or twice
+                    return Fail("an output would be written in part or twice");
                 }
                 forms.Add((OutputSlot + j, b, coef));
             }
@@ -365,7 +476,8 @@ namespace Doji.AI.Fusion {
                 var concat = graph.ConcatLayers[q];
                 var shape = shapes[graph.Nodes[node].Tensor];
                 int axis = shape.Axis(concat.axis);
-                forms.Add((ConcatSlot + q, maps[node].Base[axis], maps[node].Rows[axis]));
+                var (qb, qcoef) = space.Resolve(maps[node].Base[axis], maps[node].Rows[axis]);
+                forms.Add((ConcatSlot + q, qb, qcoef));
                 int offset = 0;
                 for (int i = 0; i < concat.inputs.Length - 1; i++) {
                     offset += shapes[concat.inputs[i]][axis];
@@ -450,10 +562,49 @@ namespace Doji.AI.Fusion {
                     }
                     var u = Copy(space, v);
                     Scale(u, axis, -offset, 1);
+                    Branch(space, u, axis, us[axis]);
                     return u;
                 }
             }
             return null;
+        }
+
+        /// <summary>
+        /// Inside one input of a Concat: puts a branch axis in place of the space axis that walks the input along
+        /// <paramref name="axis"/>, so a Reshape or a Narrow further in sees only the input's positions. The coordinate
+        /// must count the positions in order: one space axis of step 1, or a split axis, outer part last; the input
+        /// must start and end on whole steps of the outer part.
+        /// </summary>
+        private static void Branch(Space space, Map u, int axis, int length) {
+            var entries = u.Rows[axis].Where(kv => space.Size[kv.Key] > 1).OrderBy(kv => kv.Value).ToList();
+            if (entries.Count == 0) {
+                return;
+            }
+            long expected = 1;
+            foreach (var (id, c) in entries) {
+                if (c != expected) {
+                    return;
+                }
+                expected *= space.Size[id];
+            }
+            var (outer, step) = entries[entries.Count - 1];
+            long lo = -u.Base[axis];
+            if (lo < 0 || lo % step != 0 || length % step != 0) {
+                return;
+            }
+            lo /= step;
+            int size = (int)(length / step);
+            if (lo + size > space.Size[outer] || size == space.Size[outer]) {
+                return;
+            }
+            int alias = space.AddAlias(outer, lo, size);
+            for (int a = 0; a < u.Rows.Length; a++) {
+                if (u.Rows[a].TryGetValue(outer, out long k)) {
+                    u.Rows[a].Remove(outer);
+                    u.Rows[a][alias] = k;
+                    u.Base[a] += k * lo;
+                }
+            }
         }
 
         private static Map Copy(Space space, Map v) {
@@ -551,7 +702,7 @@ namespace Doji.AI.Fusion {
                     return null;
                 }
                 int m = (int)(us[axis] / k);
-                if (n % m != 0) {
+                if (!space.CanSplit(id, m)) {
                     return null;
                 }
                 space.Split(id, m, out int outer, out int inner);
@@ -634,7 +785,7 @@ namespace Doji.AI.Fusion {
             }
             int rank = axes.Count;
             if (rank > FusedArgs.MaxRank) {
-                return false;
+                return Fail($"{rank} axes after collapsing, more than {FusedArgs.MaxRank}");
             }
             launch.Rank = rank;
             for (int a = 0; a < rank; a++) {
@@ -657,14 +808,14 @@ namespace Doji.AI.Fusion {
                 for (int a = 0; a < rank; a++) {
                     long value = axes[rank - 1 - a].stride[f];
                     if (value < int.MinValue || value > int.MaxValue) {
-                        return false;
+                        return Fail("a stride out of the int range");
                     }
                     s[a] = (int)value;
                     full &= value == contiguous[a];
                     zero &= value == 0;
                 }
                 if (b < int.MinValue || b > int.MaxValue) {
-                    return false;
+                    return Fail("an offset out of the int range");
                 }
                 launch.Base[slot] = (int)b;
                 launch.Strides[slot] = s;

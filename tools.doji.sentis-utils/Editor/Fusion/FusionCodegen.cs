@@ -205,16 +205,24 @@ namespace Doji.AI.Fusion {
         /// <summary>The condition under which read <paramref name="m"/> is in its Concat input, or null for a read outside Concats.</summary>
         private static string Guard(FusedProgram program, int m) {
             int g = program.Guards[m];
-            if (g < 0) {
+            if (g == 0) {
                 return null;
             }
-            int q = g / 4, b = g % 4, n = ConcatArities(program)[q];
-            return b switch {
-                0 => $"q{q} < CL{q}",
-                1 when n == 2 => $"q{q} >= CL{q}",
-                1 => $"q{q} >= CL{q} && q{q} < CM{q}",
-                _ => $"q{q} >= CM{q}",
-            };
+            var arities = ConcatArities(program);
+            var terms = new List<string>();
+            for (int q = 0; q < FusedProgram.MaxConcats; q++) {
+                int b = FusedProgram.GuardBranch(g, q);
+                if (b < 0) {
+                    continue;
+                }
+                terms.Add(b switch {
+                    0 => $"q{q} < CL{q}",
+                    1 when arities[q] == 2 => $"q{q} >= CL{q}",
+                    1 => $"q{q} >= CL{q} && q{q} < CM{q}",
+                    _ => $"q{q} >= CM{q}",
+                });
+            }
+            return terms.Count == 1 ? terms[0] : string.Join(" && ", terms.Select(t => $"({t})"));
         }
 
         private static string EmitCSharp(List<(string key, string hash, FusedProgram program, string modes)> kernels, string name, string ns) {
@@ -257,7 +265,7 @@ namespace Doji.AI.Fusion {
                     sb.Append($"                float* y{j} = (float*)a.Ptr[FusedArgs.MaxInputs + {j}];\n");
                 }
                 for (int m = 0; m < program.InputCount; m++) {
-                    if (ReadMode(k, m) == 'S' && program.Guards[m] < 0) {
+                    if (ReadMode(k, m) == 'S' && program.Guards[m] == 0) {
                         sb.Append($"                float s{m} = x{m}[a.Base[{m}]];\n");
                     }
                 }

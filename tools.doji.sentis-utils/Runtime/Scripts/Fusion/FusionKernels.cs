@@ -26,7 +26,7 @@ namespace Doji.AI.Fusion {
         public const int MaxRank = 8;
 
         /// <summary>The number of forms: reads, outputs and Concat positions.</summary>
-        public const int Forms = MaxInputs + MaxOutputs + 4;
+        public const int Forms = MaxInputs + MaxOutputs + FusedProgram.MaxConcats;
 
         /// <summary>The values that one job iteration computes.</summary>
         public const int Block = 4096;
@@ -50,7 +50,7 @@ namespace Doji.AI.Fusion {
         public fixed int Base[Forms];
 
         /// <summary>Where inputs 1 and 2 of each Concat start along its axis.</summary>
-        public fixed int Splits[8];
+        public fixed int Splits[2 * FusedProgram.MaxConcats];
 
         /// <summary>The side of a tile of a tiled kernel, in values.</summary>
         public const int Tile = 32;
@@ -134,6 +134,20 @@ namespace Doji.AI.Fusion {
         /// </summary>
         public static int Fallbacks { get; private set; }
 
+        /// <summary>
+        /// Why fused layers ran their original layers, with the number of times: the reason, then the layer types of
+        /// the group. For finding the groups a model loses.
+        /// </summary>
+        public static IReadOnlyDictionary<string, int> FallbackReasons {
+            get {
+                lock (s_Entries) {
+                    return new Dictionary<string, int>(s_Reasons);
+                }
+            }
+        }
+
+        private static readonly Dictionary<string, int> s_Reasons = new();
+
         /// <summary>The number of times a fused layer ran its program in the CPU interpreter.</summary>
         public static int Interpreted { get; private set; }
 
@@ -157,6 +171,7 @@ namespace Doji.AI.Fusion {
             lock (s_Entries) {
                 Fallbacks = 0;
                 Interpreted = 0;
+                s_Reasons.Clear();
                 s_Missing.Clear();
             }
         }
@@ -177,9 +192,11 @@ namespace Doji.AI.Fusion {
             }
         }
 
-        internal static void CountFallback() {
+        internal static void CountFallback(string reason) {
             lock (s_Entries) {
                 Fallbacks++;
+                s_Reasons.TryGetValue(reason, out int n);
+                s_Reasons[reason] = n + 1;
             }
         }
     }

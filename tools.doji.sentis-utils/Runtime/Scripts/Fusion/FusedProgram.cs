@@ -118,19 +118,27 @@ namespace Doji.AI.Fusion {
     internal sealed class FusedProgram {
 
         /// <summary>The version of the text format. Change it when the meaning of an instruction changes.</summary>
-        public const string Version = "e3";
+        public const string Version = "e4";
 
         /// <summary>The most Concat instructions of one program.</summary>
-        public const int MaxConcats = 4;
+        public const int MaxConcats = 8;
 
         /// <summary>The number of reads: registers 0 to InputCount - 1.</summary>
         public int InputCount { get; }
 
         /// <summary>
-        /// The guard of each read: -1 for none, or 4 * q + b when the read is in input b of the Concat instruction q
-        /// (the q-th Concat instruction of the program).
+        /// The guard of each read: 0 for none, or the Concat inputs the read is in, one per Concat at most (a Concat
+        /// inside an input of another Concat adds its own): bits 2q and 2q + 1 hold b + 1 when the read is in input b
+        /// of the Concat instruction q (the q-th Concat instruction of the program). The value is read only where every
+        /// one holds.
         /// </summary>
         public IReadOnlyList<int> Guards { get; }
+
+        /// <summary>The input of Concat <paramref name="q"/> that <paramref name="guard"/> requires, or -1.</summary>
+        public static int GuardBranch(int guard, int q) => ((guard >> (2 * q)) & 3) - 1;
+
+        /// <summary>The guard of input <paramref name="b"/> of Concat <paramref name="q"/>, added to <paramref name="guard"/>.</summary>
+        public static int WithGuard(int guard, int q, int b) => guard | (b + 1) << (2 * q);
 
         /// <summary>The instructions. Instruction k writes register InputCount + k.</summary>
         public IReadOnlyList<FusedInstruction> Instructions { get; }
@@ -175,7 +183,7 @@ namespace Doji.AI.Fusion {
                 if (k > 0) {
                     sb.Append(',');
                 }
-                sb.Append(Guards[k] < 0 ? "-" : $"{Guards[k] / 4}.{Guards[k] % 4}");
+                sb.Append(GuardText(Guards[k]));
             }
             sb.Append('|');
             for (int k = 0; k < Instructions.Count; k++) {
@@ -206,6 +214,21 @@ namespace Doji.AI.Fusion {
                 sb.Append(Outputs[k]);
             }
             return sb.ToString();
+        }
+
+        /// <summary>A guard as text: "-", or "q.b" for each Concat, joined by "&amp;".</summary>
+        public static string GuardText(int guard) {
+            if (guard == 0) {
+                return "-";
+            }
+            var parts = new List<string>();
+            for (int q = 0; q < MaxConcats; q++) {
+                int b = GuardBranch(guard, q);
+                if (b >= 0) {
+                    parts.Add($"{q}.{b}");
+                }
+            }
+            return string.Join("&", parts);
         }
 
         /// <summary>Whether <paramref name="op"/> uses <see cref="FusedInstruction.P0"/> and <see cref="FusedInstruction.P1"/>.</summary>
@@ -329,12 +352,14 @@ namespace Doji.AI.Fusion {
             var guards = new List<int>();
             if (parts[2].Length > 0) {
                 foreach (var g in parts[2].Split(',')) {
-                    if (g == "-") {
-                        guards.Add(-1);
-                    } else {
-                        var qb = g.Split('.');
-                        guards.Add(4 * int.Parse(qb[0], CultureInfo.InvariantCulture) + int.Parse(qb[1], CultureInfo.InvariantCulture));
+                    int guard = 0;
+                    if (g != "-") {
+                        foreach (var term in g.Split('&')) {
+                            var qb = term.Split('.');
+                            guard = WithGuard(guard, int.Parse(qb[0], CultureInfo.InvariantCulture), int.Parse(qb[1], CultureInfo.InvariantCulture));
+                        }
                     }
+                    guards.Add(guard);
                 }
             }
             var instructions = new List<FusedInstruction>();
