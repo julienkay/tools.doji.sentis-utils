@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Added
 
+- `Doji.AI.Fusion` (Editor only): `FusionGrouping.Plan` finds the groups of elementwise and layout layers in a model that one kernel could run, and `FusionCensus` reports them with an estimate of the bytes fusion would save. It changes no model.
+
 - `ModelFile.CreateWorkerAsync` loads weights across Unity updates and disposes a partial worker if the load is canceled.
 
 - `Ops.WriteSlice` writes a tensor into a region of another tensor in place, on CPU and GPUCompute. The rest of the target keeps its values, and nothing is allocated, so a large tensor can be filled piece by piece.

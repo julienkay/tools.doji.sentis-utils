@@ -112,6 +112,12 @@ namespace Doji.AI.Fusion {
             L.ReduceL1 or L.ReduceL2 or L.ReduceLogSum or L.ReduceLogSumExp or L.ReduceMax or L.ReduceMean or L.ReduceMin or
             L.ReduceProd or L.ReduceSum or L.ReduceSumSquare or L.ReduceVariance;
 
+        /// <summary>
+        /// Whether <paramref name="layer"/> reads only part of its first input, as much as it writes: Slice, Narrow,
+        /// Split, Select, Gather.
+        /// </summary>
+        internal static bool ReadsPart(Layer layer) => layer is L.Slice or L.Narrow or L.Split or L.Select or L.Gather;
+
         /// <summary>Whether <paramref name="layer"/> replicates its input: each input value goes to many outputs.</summary>
         internal static bool Replicates(Layer layer) => layer is L.Expand or L.Tile;
     }

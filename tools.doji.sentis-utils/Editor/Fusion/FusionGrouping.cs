@@ -352,10 +352,12 @@ namespace Doji.AI.Fusion {
                 if (inputs.Count > _options.MaxInputs) {
                     return;
                 }
-                long fused = Bytes(inputs, outputs);
-                var (pIn, pOut) = Boundary(new HashSet<int>(_members[gp]));
-                var (cIn, cOut) = Boundary(new HashSet<int>(_members[gc]));
-                if (fused > Bytes(pIn, pOut) + Bytes(cIn, cOut)) {
+                long fused = Bytes(mergedSet, inputs, outputs);
+                var pSet = new HashSet<int>(_members[gp]);
+                var cSet = new HashSet<int>(_members[gc]);
+                var (pIn, pOut) = Boundary(pSet);
+                var (cIn, cOut) = Boundary(cSet);
+                if (fused > Bytes(pSet, pIn, pOut) + Bytes(cSet, cIn, cOut)) {
                     return;
                 }
                 int reduction = Math.Max(_reduction[gp], _reduction[gc]);
@@ -443,10 +445,27 @@ namespace Doji.AI.Fusion {
             /// </summary>
             private bool ReadOnCpuOnly(int output) => !_readers.ContainsKey(output) && _graph.Readers(output).Count > 0;
 
-            private long Bytes(List<int> inputs, List<int> outputs) {
+            /// <summary>
+            /// The bytes a set of layers reads and writes: each output once, and of each input what its readers in the
+            /// set need. A Slice, Narrow, Split, Select or Gather reads only its output's worth of the input; other
+            /// layers read all of it.
+            /// </summary>
+            private long Bytes(HashSet<int> members, List<int> inputs, List<int> outputs) {
                 long sum = 0;
                 foreach (int t in inputs) {
-                    sum += _sizes.Bytes(t);
+                    long whole = _sizes.Bytes(t), needed = 0;
+                    foreach (var (reader, _) in _readers[t]) {
+                        if (!members.Contains(reader)) {
+                            continue;
+                        }
+                        needed += OpClasses.ReadsPart(_layers[reader])
+                            ? _layers[reader].outputs.Where(o => o >= 0).Sum(o => _sizes.Elements(o) < 0 ? 0 : _sizes.Elements(o) * _sizes.ElementBytes(t))
+                            : whole;
+                        if (needed >= whole) {
+                            break;
+                        }
+                    }
+                    sum += Math.Min(whole, needed);
                 }
                 foreach (int t in outputs) {
                     sum += _sizes.Bytes(t);
@@ -518,8 +537,9 @@ namespace Doji.AI.Fusion {
             private FusionPlan BuildPlan() {
                 var layerBytes = new long[_layers.Length];
                 for (int i = 0; i < _layers.Length; i++) {
-                    var (inputs, outputs) = Boundary(new HashSet<int> { i });
-                    layerBytes[i] = Bytes(inputs, outputs);
+                    var single = new HashSet<int> { i };
+                    var (inputs, outputs) = Boundary(single);
+                    layerBytes[i] = Bytes(single, inputs, outputs);
                 }
                 var groups = new List<FusionGroup>();
                 foreach (var (root, members) in _members.OrderBy(kv => kv.Value[0])) {
@@ -535,7 +555,7 @@ namespace Doji.AI.Fusion {
                         Inputs = inputs,
                         Outputs = outputs,
                         BytesUnfused = members.Sum(i => layerBytes[i]),
-                        BytesFused = Bytes(inputs, outputs),
+                        BytesFused = Bytes(set, inputs, outputs),
                         Signature = Signature(layers),
                     });
                 }

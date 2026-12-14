@@ -87,6 +87,20 @@ namespace Doji.AI.Editor.Tests {
         }
 
         [Test]
+        public void SliceReadsOnlyItsPart() {
+            var graph = new FunctionalGraph();
+            var x = graph.AddInput<float>(new TensorShape(8, 8), "x");
+            graph.AddOutput(F.Relu(x[0..2]), "out");
+            var model = graph.Compile();
+
+            var plan = FusionGrouping.Plan(model);
+            Assert.That(plan.Groups, Has.Count.EqualTo(1));
+            // Two rows of 8 floats: 64 bytes. Alone, the slice reads and writes them, and so does the Relu.
+            Assert.That(plan.Groups[0].BytesUnfused, Is.EqualTo(4 * 64));
+            Assert.That(plan.Groups[0].BytesFused, Is.EqualTo(2 * 64));
+        }
+
+        [Test]
         public void TensorReadOutsideIsAnExtraOutput() {
             var graph = new FunctionalGraph();
             var x = graph.AddInput<float>(Shape, "x");
