@@ -56,6 +56,7 @@ Decode runs hundreds of small layers per token, so the number of layers matters 
 | Free activations of a worker kept for later | `WorkerUtils.TryReleaseActivations` | [FittedModelStorage](fitted-model-storage.md) |
 | TopK over a long row with a large k (keypoint selection, top-k of a score map) | `RadixTopK.Apply`, `ModelFile.UseRadixTopK`: Inference Engine's GPU TopK runs one thread per row and can take seconds | [RadixTopK](radix-topk.md) |
 | Upload many weights in batch mode or one long step | `GpuUpload` (`ModelFile.CreateWorker` uses it) | [GpuUpload](gpu-upload.md) |
+| Many elementwise layers in a row (prototype, not in `ModelOptimizations`) | `ElementwiseFusion.Apply` after all other edits, kernels from `FusionCodegen` in the package that ships the model | [Elementwise fusion](elementwise-fusion.md) |
 
 ## Order of graph edits
 

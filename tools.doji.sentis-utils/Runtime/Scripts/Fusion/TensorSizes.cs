@@ -79,6 +79,38 @@ namespace Doji.AI.Fusion {
             return partial.shape.rank;
         }
 
+        /// <summary>The data type of <paramref name="tensor"/>, or null if shape inference did not reach it.</summary>
+        public DataType? DataTypeOf(int tensor) {
+            if (tensor < 0 || !_ctx.m_PartialTensors.TryGetValue(tensor, out var partial)) {
+                return null;
+            }
+            return partial.dataType;
+        }
+
+        /// <summary>
+        /// Whether two tensors have the same shape for any input shapes: the same rank, and each axis the same fixed
+        /// size or the same named dynamic size. An unknown axis matches nothing.
+        /// </summary>
+        public bool SameShape(int a, int b) {
+            if (a < 0 || b < 0 || !_ctx.m_PartialTensors.TryGetValue(a, out var pa) || !_ctx.m_PartialTensors.TryGetValue(b, out var pb)) {
+                return false;
+            }
+            var sa = pa.shape;
+            var sb = pb.shape;
+            if (sa.isRankDynamic || sb.isRankDynamic || sa.rank != sb.rank) {
+                return false;
+            }
+            for (int i = 0; i < sa.rank; i++) {
+                var da = sa[i];
+                var db = sb[i];
+                bool same = da.isValue ? db.isValue && da.value == db.value : da.isParam && db.isParam && da.param == db.param;
+                if (!same) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         /// <summary>The bytes of one value of <paramref name="tensor"/>: 4 for float and int, 2 for short, 1 for byte.</summary>
         public int ElementBytes(int tensor) {
             if (tensor < 0 || !_ctx.m_PartialTensors.TryGetValue(tensor, out var partial)) {

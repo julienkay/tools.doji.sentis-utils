@@ -27,6 +27,18 @@ namespace Doji.AI.Fusion {
         /// The plan's base rule (false) ends a group at its reduction.
         /// </summary>
         public bool NormEpilogue { get; set; }
+
+        /// <summary>
+        /// The most distinct tensors one group may write. A kernel binds each as a writable buffer, and Direct3D 11
+        /// allows 8 of them.
+        /// </summary>
+        public int MaxOutputs { get; set; } = int.MaxValue;
+
+        /// <summary>
+        /// Which elementwise, layout and reduction layers may join a group; the others count as opaque. Null accepts
+        /// all. A graph rewrite sets it to the layers its kernels can run.
+        /// </summary>
+        internal Func<Layer, TensorSizes, bool> Accept { get; set; }
     }
 
     /// <summary>
@@ -198,6 +210,10 @@ namespace Doji.AI.Fusion {
                 for (int i = _layers.Length - 1; i >= 0; i--) {
                     var layer = _layers[i];
                     _class[i] = OpClasses.Classify(layer);
+                    if (_class[i] is OpClass.Elementwise or OpClass.Layout or OpClass.Reduction && _options.Accept != null &&
+                        !_options.Accept(layer, _sizes)) {
+                        _class[i] = OpClass.Opaque;
+                    }
                     bool allShape = layer.outputs.Length > 0;
                     foreach (int output in layer.outputs) {
                         allShape &= output >= 0 && IsShapeTensor(output, shapeTensor);
@@ -308,19 +324,22 @@ namespace Doji.AI.Fusion {
                     return;
                 }
                 long n = _sizes.Elements(tensor), nOut = OutputElements(c);
-                if (n < 0 || nOut < 0) {
+                var consumer = _layers[c];
+                bool known = n >= 0 && nOut >= 0;
+                // With dynamic shapes, an elementwise layer still joins when its input has the same shape as its
+                // output for any input shapes: no broadcast.
+                if (!known && !(_class[c] == OpClass.Elementwise && consumer.outputs.Length == 1 && _sizes.SameShape(tensor, consumer.outputs[0]))) {
                     return;
                 }
 
                 // The consumer's side of the edge.
-                var consumer = _layers[c];
                 if (_class[c] == OpClass.Reduction) {
                     // A closing reduction joins the group of its data input 0 only; the scale and bias stay inputs.
                     if (consumer.inputs[0] != tensor || _reduction[gp] >= 0 || _reduction[gc] >= 0 && _reduction[gc] != c) {
                         return;
                     }
                 } else if (_class[c] == OpClass.Elementwise) {
-                    if (n != nOut) {
+                    if (known && n != nOut) {
                         return; // broadcast: the producer would run once per output value
                     }
                 } else if (OpClasses.Replicates(consumer) && n < nOut) {
@@ -331,7 +350,7 @@ namespace Doji.AI.Fusion {
                 bool epilogue = (_reduction[gp] >= 0 && (_reduction[gp] == p || _epilogue.Contains(p)));
                 if (epilogue) {
                     int r = _reduction[gp];
-                    if (!_options.NormEpilogue || !OpClasses.IsRowNormalization(_layers[r]) || _class[c] != OpClass.Elementwise ||
+                    if (!known || !_options.NormEpilogue || !OpClasses.IsRowNormalization(_layers[r]) || _class[c] != OpClass.Elementwise ||
                         n != nOut || nOut != OutputElements(r)) {
                         return;
                     }
@@ -349,7 +368,7 @@ namespace Doji.AI.Fusion {
                     return;
                 }
                 var (inputs, outputs) = Boundary(mergedSet);
-                if (inputs.Count > _options.MaxInputs) {
+                if (inputs.Count > _options.MaxInputs || outputs.Count > _options.MaxOutputs) {
                     return;
                 }
                 long fused = Bytes(mergedSet, inputs, outputs);
