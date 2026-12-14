@@ -38,7 +38,15 @@ namespace Doji.AI.Fusion {
         public fixed byte OutputMode[FusedArgs.MaxOutputs];
         /// <summary>The closing reduction (<see cref="FusedReduction"/>) and its registers.</summary>
         public int RowKind, RowInput, RowScale, RowBias;
-        /// <summary>1 for the registers that the scale and bias of a norm depend on: the last pass computes only those.</summary>
+        /// <summary>
+        /// The instructions before the epilogue (<see cref="FusedProgram.PrologueCount"/>), and the register of the
+        /// normalized values (<see cref="FusedProgram.ReductionRegister"/>).
+        /// </summary>
+        public int PrologueCount, RowValue;
+        /// <summary>
+        /// 1 for the registers that the last pass of a row reads before the epilogue: what the scale and bias of a norm
+        /// and the epilogue depend on. With the row kept in memory, the last pass computes only those.
+        /// </summary>
         public fixed byte Need[MaxRegisters];
 
         public const byte Full = 0, Scalar = 1, Strided = 2, Row = 3;
@@ -78,15 +86,21 @@ namespace Doji.AI.Fusion {
             code.RowInput = program.Row.Input;
             code.RowScale = program.Row.Scale;
             code.RowBias = program.Row.Bias;
-            // The registers the scale and bias read, through the instructions: a register's operands come before it.
+            code.PrologueCount = program.PrologueCount;
+            code.RowValue = program.ReductionRegister;
+            // The registers the scale, the bias and the epilogue read, through the instructions: a register's operands
+            // come before it.
             if (program.Row.Scale >= 0) {
                 code.Need[program.Row.Scale] = 1;
             }
             if (program.Row.Bias >= 0) {
                 code.Need[program.Row.Bias] = 1;
             }
+            for (int r = program.ReductionRegister + 1; r < program.RegisterCount; r++) {
+                code.Need[r] = 1;
+            }
             for (int r = program.RegisterCount - 1; r >= program.InputCount; r--) {
-                if (code.Need[r] == 0) {
+                if (code.Need[r] == 0 || r == program.ReductionRegister) {
                     continue;
                 }
                 var ins = program.Instructions[r - program.InputCount];
@@ -151,8 +165,8 @@ namespace Doji.AI.Fusion {
                 int end = min(start + FusedArgs.Block, a.Length);
                 for (int s = start; s < end; s += Width) {
                     int n = min(Width, end - s);
-                    Evaluate(s, n, regs, q, off);
-                    Write(s, n, regs, off);
+                    Evaluate(s, n, regs, q, off, 0, code.InstructionCount);
+                    Write(s, n, regs, off, false);
                 }
             } else {
                 Row(index, regs, q, off);
@@ -190,8 +204,8 @@ namespace Doji.AI.Fusion {
             hi = b == 0 ? split1 : b == 1 && code.ConcatArity[c] == 3 ? split2 : int.MaxValue;
         }
 
-        /// <summary>Computes every register at positions s to s + n - 1.</summary>
-        private void Evaluate(int s, int n, float* regs, int* q, int* off, bool neededOnly = false) {
+        /// <summary>Computes the reads and instructions <paramref name="from"/> to <paramref name="to"/> - 1 at positions s to s + n - 1.</summary>
+        private void Evaluate(int s, int n, float* regs, int* q, int* off, int from, int to, bool neededOnly = false) {
             bool* inside = stackalloc bool[Width];
             for (int c = 0; c < code.ConcatCount; c++) {
                 Offsets(FusedIndexing.ConcatSlot + c, s, n, q + c * Width);
@@ -244,18 +258,25 @@ namespace Doji.AI.Fusion {
                     }
                 }
             }
-            for (int k = 0; k < code.InstructionCount; k++) {
+            RunInstructions(from, to, regs, q, n, neededOnly);
+        }
+
+        private void RunInstructions(int from, int to, float* regs, int* q, int n, bool neededOnly) {
+            for (int k = from; k < to; k++) {
                 if (!neededOnly || code.Need[code.InputCount + k] != 0) {
                     Run(k, regs, q, n);
                 }
             }
         }
 
-        /// <summary>Writes the outputs other than a row reduction's result at positions s to s + n - 1.</summary>
-        private void Write(int s, int n, float* regs, int* off) {
+        /// <summary>
+        /// Writes the outputs other than a row reduction's result at positions s to s + n - 1: those before the
+        /// normalized values, or with <paramref name="epilogue"/> those from them on.
+        /// </summary>
+        private void Write(int s, int n, float* regs, int* off, bool epilogue) {
             for (int j = 0; j < code.OutputCount; j++) {
                 byte mode = code.OutputMode[j];
-                if (mode == FusedCode.Row) {
+                if (mode == FusedCode.Row || code.Output[j] >= code.RowValue != epilogue) {
                     continue;
                 }
                 float* v = regs + code.Output[j] * Width;
@@ -286,17 +307,23 @@ namespace Doji.AI.Fusion {
             int start = row * len;
             float n = len;
             var kind = (FusedReduction)code.RowKind;
-            float* y = (float*)a.Ptr[FusedArgs.MaxInputs + RowOutput()];
+            int jr = RowOutput(); // none when an epilogue reads the normalized values
+            float* y = jr >= 0 ? (float*)a.Ptr[FusedArgs.MaxInputs + jr] : null;
             float* xv = regs + code.RowInput * Width;
             bool cached = len <= RowCache;
             float* cache = stackalloc float[RowCache];
 
             // The first pass: the values, the other outputs, the cache, the statistics.
-            float acc = kind == FusedReduction.Softmax ? float.NegativeInfinity : 0f, acc2 = 0f;
+            float acc = kind switch {
+                FusedReduction.Softmax or FusedReduction.LogSoftmax or FusedReduction.Max => float.NegativeInfinity,
+                FusedReduction.Min => float.PositiveInfinity,
+                _ => 0f,
+            };
+            float acc2 = 0f;
             for (int c0 = 0; c0 < len; c0 += Width) {
                 int w = min(Width, len - c0);
-                Evaluate(start + c0, w, regs, q, off);
-                Write(start + c0, w, regs, off);
+                Evaluate(start + c0, w, regs, q, off, 0, code.PrologueCount);
+                Write(start + c0, w, regs, off, false);
                 if (cached) {
                     UnsafeUtility.MemCpy(cache + c0, xv, w * sizeof(float));
                 } else {
@@ -309,74 +336,114 @@ namespace Doji.AI.Fusion {
 
             switch (kind) {
                 case FusedReduction.Sum:
+                case FusedReduction.Max:
+                case FusedReduction.Min:
                     y[row] = acc;
-                    break;
+                    return;
                 case FusedReduction.Mean:
                     y[row] = acc / n;
-                    break;
+                    return;
+            }
+
+            // The statistics of the row.
+            float mean = 0f, den = 1f, m = acc, sum = 0f, l = 0f;
+            switch (kind) {
                 case FusedReduction.RMSNorm:
-                case FusedReduction.LayerNorm: {
-                    bool layer = kind == FusedReduction.LayerNorm;
-                    float mean = layer ? acc / n : 0f;
-                    float variance = acc2 / n - mean * mean;
-                    float den = layer ? sqrt(variance + a.Epsilon) : sqrt(acc / n + a.Epsilon);
-                    float* scale = regs + code.RowScale * Width;
-                    float* bias = layer ? regs + code.RowBias * Width : null;
-                    for (int c0 = 0; c0 < len; c0 += Width) {
-                        int w = min(Width, len - c0);
-                        Evaluate(start + c0, w, regs, q, off, neededOnly: cached);
-                        float* v = cached ? cache + c0 : xv;
-                        for (int j = 0; j < w; j++) {
-                            y[start + c0 + j] = layer ? scale[j] * ((v[j] - mean) / den) + bias[j] : scale[j] * (v[j] / den);
-                        }
-                    }
+                    den = sqrt(acc / n + a.Epsilon);
                     break;
-                }
-                case FusedReduction.Softmax: {
-                    float m = acc;
-                    float sum = 0f;
+                case FusedReduction.LayerNorm:
+                    mean = acc / n;
+                    den = sqrt(acc2 / n - mean * mean + a.Epsilon);
+                    break;
+                case FusedReduction.Softmax:
+                case FusedReduction.LogSoftmax:
                     if (cached) {
-                        sum = ExpSum(cache, len, m);
-                        for (int j = 0; j < len; j++) {
-                            y[start + j] = cache[j] / sum;
+                        if (kind == FusedReduction.Softmax) {
+                            sum = ExpSum(cache, len, m); // the cache now holds exp(x - max)
+                        } else {
+                            for (int j = 0; j < len; j++) {
+                                sum += exp(cache[j] - m);
+                            }
                         }
                     } else {
                         for (int c0 = 0; c0 < len; c0 += Width) {
                             int w = min(Width, len - c0);
-                            Evaluate(start + c0, w, regs, q, off);
-                            sum += ExpSum(xv, w, m);
-                        }
-                        for (int c0 = 0; c0 < len; c0 += Width) {
-                            int w = min(Width, len - c0);
-                            Evaluate(start + c0, w, regs, q, off);
+                            Evaluate(start + c0, w, regs, q, off, 0, code.PrologueCount);
                             for (int j = 0; j < w; j++) {
-                                y[start + c0 + j] = exp(xv[j] - m) / sum;
+                                sum += exp(xv[j] - m);
                             }
                         }
                     }
+                    l = m + log(sum);
                     break;
+            }
+
+            // The last pass: the normalized values, then the epilogue.
+            bool epilogue = code.PrologueCount < code.InstructionCount;
+            float* scale = code.RowScale >= 0 ? regs + code.RowScale * Width : null;
+            float* bias = code.RowBias >= 0 ? regs + code.RowBias * Width : null;
+            float* d = epilogue ? regs + code.RowValue * Width : null;
+            for (int c0 = 0; c0 < len; c0 += Width) {
+                int w = min(Width, len - c0);
+                Evaluate(start + c0, w, regs, q, off, 0, code.PrologueCount, neededOnly: cached);
+                float* v = cached ? cache + c0 : xv;
+                float* o = epilogue ? d : y + start + c0;
+                switch (kind) {
+                    case FusedReduction.RMSNorm:
+                        for (int j = 0; j < w; j++) {
+                            o[j] = scale[j] * (v[j] / den);
+                        }
+                        break;
+                    case FusedReduction.LayerNorm:
+                        for (int j = 0; j < w; j++) {
+                            o[j] = scale[j] * ((v[j] - mean) / den) + bias[j];
+                        }
+                        break;
+                    case FusedReduction.Softmax:
+                        if (cached) {
+                            for (int j = 0; j < w; j++) {
+                                o[j] = v[j] / sum;
+                            }
+                        } else {
+                            for (int j = 0; j < w; j++) {
+                                o[j] = exp(v[j] - m) / sum;
+                            }
+                        }
+                        break;
+                    case FusedReduction.LogSoftmax:
+                        for (int j = 0; j < w; j++) {
+                            o[j] = v[j] - l;
+                        }
+                        break;
+                }
+                if (epilogue) {
+                    RunInstructions(code.PrologueCount + 1, code.InstructionCount, regs, q, w, false);
+                    Write(start + c0, w, regs, off, true);
                 }
             }
         }
 
         /// <summary>Adds the statistics of <paramref name="n"/> values to the reduction's state, four values at a time.</summary>
         private static void Stats(FusedReduction kind, float* p, int n, ref float acc, ref float acc2) {
-            float4 s1 = 0, s2 = 0, mx = float.NegativeInfinity;
+            float4 s1 = 0, s2 = 0, mx = float.NegativeInfinity, mn = float.PositiveInfinity;
             int j = 0;
             for (; j + 4 <= n; j += 4) {
                 float4 v = *(float4*)(p + j);
                 s1 += v;
                 s2 += v * v;
                 mx = max(mx, v);
+                mn = min(mn, v);
             }
-            float t1 = s1.x + s1.y + s1.z + s1.w, t2 = s2.x + s2.y + s2.z + s2.w, tm = cmax(mx);
+            float t1 = s1.x + s1.y + s1.z + s1.w, t2 = s2.x + s2.y + s2.z + s2.w, tm = cmax(mx), tn = cmin(mn);
             for (; j < n; j++) {
                 t1 += p[j];
                 t2 += p[j] * p[j];
                 tm = max(tm, p[j]);
+                tn = min(tn, p[j]);
             }
             switch (kind) {
-                case FusedReduction.Softmax: acc = max(acc, tm); break;
+                case FusedReduction.Softmax or FusedReduction.LogSoftmax or FusedReduction.Max: acc = max(acc, tm); break;
+                case FusedReduction.Min: acc = min(acc, tn); break;
                 case FusedReduction.RMSNorm: acc += t2; break;
                 case FusedReduction.LayerNorm: acc += t1; acc2 += t2; break;
                 default: acc += t1; break;
@@ -412,6 +479,7 @@ namespace Doji.AI.Fusion {
             int j;
             switch (op) {
                 case FusedOp.Const: for (j = 0; j < n; j++) d[j] = p0; break;
+                case FusedOp.RowValue: break; // the last pass of the row writes it
                 case FusedOp.Add: for (j = 0; j < n; j++) d[j] = x[j] + y[j]; break;
                 case FusedOp.Sub: for (j = 0; j < n; j++) d[j] = x[j] - y[j]; break;
                 case FusedOp.Mul: for (j = 0; j < n; j++) d[j] = x[j] * y[j]; break;

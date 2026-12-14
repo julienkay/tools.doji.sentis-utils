@@ -58,6 +58,12 @@ namespace Doji.AI.Fusion {
         public Layer Reduction;
 
         /// <summary>
+        /// The nodes where the epilogue reads the result of the closing normalization. Its value there is the value at
+        /// the same position of the row, so their maps must be the identity of the index space.
+        /// </summary>
+        public int[] RowValueNodes = Array.Empty<int>();
+
+        /// <summary>
         /// Builds the program of a group and its graph. The program starts from the sinks and follows each data
         /// input: an elementwise layer becomes an instruction, a layout layer becomes a step of the path to its input,
         /// and a tensor the group does not compute becomes a read, or a <see cref="FusedOp.Const"/> for a scalar
@@ -97,6 +103,8 @@ namespace Doji.AI.Fusion {
             private readonly Dictionary<int, int> _constants = new();
             private readonly Dictionary<int, (int register, int node, int guard)> _first = new();
             private readonly Layer _reduction;
+            private readonly List<int> _rowValueNodes = new();
+            private int _rowValue = -1;
             private int _concats;
 
             public FusedGraph Graph { get; private set; }
@@ -127,7 +135,7 @@ namespace Doji.AI.Fusion {
                         throw new NotSupportedException($"No fused kernel for the reduction {_reduction.GetType().Name}.");
                     }
                     reductionOutput = _reduction.outputs[0];
-                    if (_readInGroup.Contains(reductionOutput)) {
+                    if (_readInGroup.Contains(reductionOutput) && !OpClasses.IsRowNormalization(_reduction)) {
                         throw new NotSupportedException("A layer of the group reads the reduction.");
                     }
                     int root = _nodes.Count;
@@ -141,6 +149,11 @@ namespace Doji.AI.Fusion {
                         bias = Visit(_reduction.inputs[2], root, _reduction, 2, "", 0);
                     }
                     row = new FusedRow(kind, input, scale, bias, epsilon);
+                    // An epilogue: the layers that read the normalized values run in the last pass, after this
+                    // instruction.
+                    if (_readInGroup.Contains(reductionOutput)) {
+                        _rowValue = Emit(new FusedInstruction(FusedOp.RowValue));
+                    }
                 }
                 foreach (int t in outputs) {
                     if (!_readInGroup.Contains(t) && t != reductionOutput) {
@@ -154,7 +167,7 @@ namespace Doji.AI.Fusion {
                 var outputNodes = new List<int>();
                 var outputRegisters = new List<int>();
                 foreach (int t in outputs) {
-                    if (t == reductionOutput) {
+                    if (t == reductionOutput && _rowValue < 0) {
                         outputNodes.Add(-1);
                         outputRegisters.Add(int.MaxValue);
                         continue;
@@ -201,6 +214,7 @@ namespace Doji.AI.Fusion {
                     ConcatLayers = byInstruction.Select(q => _concatLayers[q]).ToArray(),
                     Sinks = sinks.ToArray(),
                     Reduction = _reduction,
+                    RowValueNodes = _rowValueNodes.ToArray(),
                 };
                 return new FusedProgram(_readNodes.Count, _guards.Select(Renumber).ToArray(), instructions, outputRegisters, row);
             }
@@ -247,7 +261,11 @@ namespace Doji.AI.Fusion {
                     }
                     register = Emit(new FusedInstruction(op, a, b, c, p0, p1));
                 } else if (layer == _reduction) {
-                    throw new NotSupportedException("A layer of the group reads the reduction.");
+                    if (_rowValue < 0 || guard != 0) {
+                        throw new NotSupportedException("A layer of the group reads the reduction.");
+                    }
+                    register = _rowValue;
+                    _rowValueNodes.Add(node);
                 } else if (layer is L.Concat) {
                     if (_concats == FusedProgram.MaxConcats) {
                         throw new NotSupportedException($"More than {FusedProgram.MaxConcats} Concats in one group.");

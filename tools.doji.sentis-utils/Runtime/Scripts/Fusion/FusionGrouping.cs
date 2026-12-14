@@ -281,6 +281,9 @@ namespace Doji.AI.Fusion {
             /// <summary>Whether the reduction at <paramref name="node"/> reduces over the last axis only.</summary>
             private bool IsClosingReduction(int node) {
                 var layer = _layers[node];
+                if (!FusedProgram.TryGetReduction(layer, out _, out _)) {
+                    return false;
+                }
                 switch (layer) {
                     case L.RMSNormalization or L.LayerNormalization:
                         return true;

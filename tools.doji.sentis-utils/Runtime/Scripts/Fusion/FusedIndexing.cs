@@ -129,12 +129,17 @@ namespace Doji.AI.Fusion {
             }
             var x = s[layer.inputs[0]];
             switch (layer) {
-                case L.ReduceSum or L.ReduceMean: {
-                    bool keepdims = layer is L.ReduceSum sum ? sum.keepdims : ((L.ReduceMean)layer).keepdims;
+                case L.ReduceSum or L.ReduceMean or L.ReduceMax or L.ReduceMin: {
+                    bool keepdims = layer switch {
+                        L.ReduceSum r => r.keepdims,
+                        L.ReduceMean r => r.keepdims,
+                        L.ReduceMax r => r.keepdims,
+                        _ => ((L.ReduceMin)layer).keepdims,
+                    };
                     s[layer.outputs[0]] = x.Reduce(Ints(ints, layer, 1, false), keepdims);
                     return true;
                 }
-                case L.Softmax or L.RMSNormalization or L.LayerNormalization:
+                case L.Softmax or L.LogSoftmax or L.RMSNormalization or L.LayerNormalization:
                     s[layer.outputs[0]] = x;
                     return true;
                 case L.Reshape r:
@@ -451,6 +456,15 @@ namespace Doji.AI.Fusion {
                 launch.Modes = "";
                 return true;
             }
+            if (graph.RowValueNodes.Length > 0) {
+                var (rb, rcoef) = space.Resolve(Linear(maps[graph.Sinks[0]], domain));
+                foreach (int node in graph.RowValueNodes) {
+                    var (vb, vcoef) = space.Resolve(Linear(maps[node], shapes[graph.Nodes[node].Tensor]));
+                    if (vb != rb || !SameForm(vcoef, rcoef)) {
+                        return Fail("the epilogue reads the normalized values at other positions");
+                    }
+                }
+            }
 
             // The forms over the space axes.
             var forms = new List<(int slot, long @base, Dictionary<int, long> coef)>();
@@ -485,6 +499,20 @@ namespace Doji.AI.Fusion {
                 }
             }
             return Collapse(space, forms, program, launch);
+        }
+
+        private static bool SameForm(Dictionary<int, long> a, Dictionary<int, long> b) {
+            foreach (var (id, c) in a) {
+                if (c != (b.TryGetValue(id, out long d) ? d : 0)) {
+                    return false;
+                }
+            }
+            foreach (var (id, c) in b) {
+                if (c != (a.TryGetValue(id, out long d) ? d : 0)) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         private static bool SameUpToLeadingOnes(TensorShape a, TensorShape b) {

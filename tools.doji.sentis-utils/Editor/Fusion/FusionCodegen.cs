@@ -398,7 +398,34 @@ namespace Doji.AI.Fusion {
         private static bool IsRow((string key, string hash, FusedProgram program, string modes) k) => k.program.HasRow;
 
         /// <summary>The index of the output that holds the reduction's result.</summary>
-        private static int RowOutput(FusedProgram program) => program.Outputs.ToList().IndexOf(program.ReductionRegister);
+        /// <summary>
+        /// The index of the output that holds the reduction's result, or -1 when an epilogue follows it: the outputs are
+        /// then written by register, as in an elementwise kernel.
+        /// </summary>
+        private static int RowOutput(FusedProgram program) => program.HasEpilogue ? -1 : program.Outputs.ToList().IndexOf(program.ReductionRegister);
+
+        /// <summary>
+        /// The code that stores the reduction's result <paramref name="value"/> at position i: into its output, or into
+        /// its register, followed by the epilogue and the writes of the outputs from that register on.
+        /// </summary>
+        private static string StoreRow((string key, string hash, FusedProgram program, string modes) k, string value, bool hlsl) {
+            var program = k.program;
+            if (!program.HasEpilogue) {
+                return hlsl ? $"O{RowOutput(program)}[i] = {value};" : $"y{RowOutput(program)}[i] = {value};";
+            }
+            var sb = new StringBuilder();
+            sb.Append($"float r{program.ReductionRegister} = {value};\n");
+            sb.Append(Instructions(program, hlsl, program.EpilogueStart, program.Instructions.Count));
+            for (int j = 0; j < program.Outputs.Count; j++) {
+                if (program.Outputs[j] < program.ReductionRegister) {
+                    continue;
+                }
+                bool full = OutputMode(k, j) == 'F';
+                string target = hlsl ? full ? $"O{j}[i]" : $"O{j}[w{j}]" : full ? $"y{j}[i]" : $"pw{j}[t * tw{j}]";
+                sb.Append($"{target} = r{program.Outputs[j]};\n");
+            }
+            return sb.ToString();
+        }
 
         /// <summary>Appends the lines of <paramref name="text"/> with <paramref name="indent"/> before each.</summary>
         private static void AppendIndented(StringBuilder sb, string text, string indent) {
@@ -408,9 +435,12 @@ namespace Doji.AI.Fusion {
         }
 
         /// <summary>The instructions of <paramref name="program"/>, one line each, without indent.</summary>
-        private static string Instructions(FusedProgram program, bool hlsl) {
+        private static string Instructions(FusedProgram program, bool hlsl) => Instructions(program, hlsl, 0, program.Instructions.Count);
+
+        /// <summary>Instructions <paramref name="from"/> to <paramref name="to"/> - 1, one line each, without indent.</summary>
+        private static string Instructions(FusedProgram program, bool hlsl, int from, int to) {
             var sb = new StringBuilder();
-            AppendInstructions(sb, program, hlsl);
+            AppendInstructions(sb, program, hlsl, from, to);
             return string.Join("\n", sb.ToString().Split('\n').Select(l => l.TrimStart())) + "\n";
         }
 
@@ -482,7 +512,7 @@ namespace Doji.AI.Fusion {
                 string guard = Guard(program, m);
                 sb.Append(guard == null ? $"float r{m} = {value};\n" : $"float r{m} = ({guard}) ? {value} : 0.0f;\n");
             }
-            sb.Append(Instructions(program, hlsl: true));
+            sb.Append(Instructions(program, true, 0, program.PrologueCount));
             return sb.ToString();
         }
 
@@ -513,7 +543,7 @@ namespace Doji.AI.Fusion {
                 sb.Append("    for (uint c = t; c < RowLength; c += 256)\n    {\n        uint i = start + c;\n");
                 AppendIndented(sb, body, "        ");
                 for (int j = 0; j < program.Outputs.Count; j++) {
-                    if (j != jr) {
+                    if (j != jr && program.Outputs[j] < program.ReductionRegister) {
                         string index = OutputMode(k, j) == 'F' ? "i" : $"w{j}";
                         sb.Append($"        O{j}[{index}] = r{program.Outputs[j]};\n");
                     }
@@ -545,11 +575,29 @@ namespace Doji.AI.Fusion {
                     sb.Append("    acc = FusedGroupSum(acc, t);\n");
                     sb.Append(row.Kind == FusedReduction.Sum ? $"    if (t == 0)\n        O{jr}[row] = acc;\n" : $"    if (t == 0)\n        O{jr}[row] = acc / n;\n");
                     break;
+                case FusedReduction.Max:
+                    sb.Append("    float acc = asfloat(0xff800000u);\n");
+                    First("acc = max(acc, v);");
+                    sb.Append($"    acc = FusedGroupMax(acc, t);\n    if (t == 0)\n        O{jr}[row] = acc;\n");
+                    break;
+                case FusedReduction.Min:
+                    sb.Append("    float acc = asfloat(0x7f800000u);\n");
+                    First("acc = min(acc, v);");
+                    sb.Append($"    acc = -FusedGroupMax(-acc, t);\n    if (t == 0)\n        O{jr}[row] = acc;\n");
+                    break;
+                case FusedReduction.LogSoftmax:
+                    sb.Append("    float acc = asfloat(0xff800000u);\n");
+                    First("acc = max(acc, v);");
+                    sb.Append("    float m = FusedGroupMax(acc, t);\n    float acc2 = 0.0f;\n");
+                    Later("acc2 += exp(v - m);", "acc2 += exp(v - m);", false);
+                    sb.Append("    float l = m + log(FusedGroupSum(acc2, t));\n");
+                    Later(StoreRow(k, "v - l", true), StoreRow(k, "v - l", true), program.HasEpilogue);
+                    break;
                 case FusedReduction.RMSNorm: {
                     sb.Append("    float acc = 0.0f;\n");
                     First("acc += v * v;");
                     sb.Append("    float den = sqrt(FusedGroupSum(acc, t) / n + Epsilon);\n");
-                    string tail = $"O{jr}[i] = r{row.Scale} * (v / den);";
+                    string tail = StoreRow(k, $"r{row.Scale} * (v / den)", true);
                     Later(tail, tail, true);
                     break;
                 }
@@ -559,7 +607,7 @@ namespace Doji.AI.Fusion {
                     sb.Append("    float mean = FusedGroupSum(acc, t) / n;\n");
                     sb.Append("    float variance = FusedGroupSum(acc2, t) / n - mean * mean;\n");
                     sb.Append("    float den = sqrt(variance + Epsilon);\n");
-                    string tail = $"O{jr}[i] = r{row.Scale} * ((v - mean) / den) + r{row.Bias};";
+                    string tail = StoreRow(k, $"r{row.Scale} * ((v - mean) / den) + r{row.Bias}", true);
                     Later(tail, tail, true);
                     break;
                 }
@@ -570,7 +618,7 @@ namespace Doji.AI.Fusion {
                     // The cache keeps exp(x - max) for the last pass.
                     Later("float e = exp(v - m);\nFusedRow[c] = e;\nacc2 += e;", "acc2 += exp(v - m);", false);
                     sb.Append("    float sum = FusedGroupSum(acc2, t);\n");
-                    Later($"O{jr}[i] = v / sum;", $"O{jr}[i] = exp(v - m) / sum;", false);
+                    Later(StoreRow(k, "v / sum", true), StoreRow(k, "exp(v - m) / sum", true), program.HasEpilogue);
                     break;
                 default:
                     throw new NotSupportedException(row.Kind.ToString());
@@ -654,7 +702,7 @@ float FusedGroupMax(float v, uint t)
                 };
                 sb.Append(guard == null ? $"{indent}float r{m} = {value};\n" : $"{indent}float r{m} = ({guard}) ? {value} : 0.0f;\n");
             }
-            AppendIndented(sb, Instructions(program, hlsl: false), indent);
+            AppendIndented(sb, Instructions(program, false, 0, program.HasRow ? program.PrologueCount : program.Instructions.Count), indent);
             AppendIndented(sb, tail, indent);
             if (spans) {
                 sb.Append("                    }\n                    span = spanEnd;\n                }\n");
@@ -695,7 +743,7 @@ float FusedGroupMax(float v, uint t)
             }
             var writes = new StringBuilder();
             for (int j = 0; j < program.Outputs.Count; j++) {
-                if (j != jr) {
+                if (j != jr && program.Outputs[j] < program.ReductionRegister) {
                     string target = OutputMode(k, j) == 'F' ? $"y{j}[i]" : $"pw{j}[t * tw{j}]";
                     writes.Append($"{target} = r{program.Outputs[j]};\n");
                 }
@@ -712,20 +760,41 @@ float FusedGroupMax(float v, uint t)
                 case FusedReduction.Mean:
                     cachedSb.Append($"                y{jr}[block] = FusedRowSum(row, a.RowLength) / n;\n");
                     break;
+                case FusedReduction.Max:
+                    cachedSb.Append($"                y{jr}[block] = FusedRowMax(row, a.RowLength);\n");
+                    break;
+                case FusedReduction.Min:
+                    cachedSb.Append($"                y{jr}[block] = FusedRowMin(row, a.RowLength);\n");
+                    break;
+                case FusedReduction.LogSoftmax:
+                    cachedSb.Append("                float m = FusedRowMax(row, a.RowLength);\n");
+                    cachedSb.Append("                float acc2 = 0.0f;\n");
+                    cachedSb.Append("                for (int j = 0; j < a.RowLength; j++) {\n                    acc2 += exp(row[j] - m);\n                }\n");
+                    cachedSb.Append("                float l = m + log(acc2);\n");
+                    if (program.HasEpilogue) {
+                        AppendCpuPass(cachedSb, k, spans, StoreRow(k, "row[i - start] - l", false));
+                    } else {
+                        cachedSb.Append($"                for (int j = 0; j < a.RowLength; j++) {{\n                    y{jr}[start + j] = row[j] - l;\n                }}\n");
+                    }
+                    break;
                 case FusedReduction.RMSNorm:
                     cachedSb.Append("                float den = sqrt(FusedRowSumSquares(row, a.RowLength) / n + a.Epsilon);\n");
-                    AppendCpuPass(cachedSb, k, spans, $"y{jr}[i] = r{row.Scale} * (row[i - start] / den);");
+                    AppendCpuPass(cachedSb, k, spans, StoreRow(k, $"r{row.Scale} * (row[i - start] / den)", false));
                     break;
                 case FusedReduction.LayerNorm:
                     cachedSb.Append("                float mean = FusedRowSum(row, a.RowLength) / n;\n");
                     cachedSb.Append("                float variance = FusedRowSumSquares(row, a.RowLength) / n - mean * mean;\n");
                     cachedSb.Append("                float den = sqrt(variance + a.Epsilon);\n");
-                    AppendCpuPass(cachedSb, k, spans, $"y{jr}[i] = r{row.Scale} * ((row[i - start] - mean) / den) + r{row.Bias};");
+                    AppendCpuPass(cachedSb, k, spans, StoreRow(k, $"r{row.Scale} * ((row[i - start] - mean) / den) + r{row.Bias}", false));
                     break;
                 case FusedReduction.Softmax:
                     cachedSb.Append("                float m = FusedRowMax(row, a.RowLength);\n");
                     cachedSb.Append("                float sum = FusedRowExp(row, a.RowLength, m);\n");
-                    cachedSb.Append($"                for (int j = 0; j < a.RowLength; j++) {{\n                    y{jr}[start + j] = row[j] / sum;\n                }}\n");
+                    if (program.HasEpilogue) {
+                        AppendCpuPass(cachedSb, k, spans, StoreRow(k, "row[i - start] / sum", false));
+                    } else {
+                        cachedSb.Append($"                for (int j = 0; j < a.RowLength; j++) {{\n                    y{jr}[start + j] = row[j] / sum;\n                }}\n");
+                    }
                     break;
             }
             sb.Append($"                if (a.RowLength <= {RowCache}) {{\n");
@@ -741,11 +810,27 @@ float FusedGroupMax(float v, uint t)
                     AppendCpuPass(longSb, k, spans, writes + $"acc += {x};");
                     longSb.Append(row.Kind == FusedReduction.Sum ? $"                y{jr}[block] = acc;\n" : $"                y{jr}[block] = acc / n;\n");
                     break;
+                case FusedReduction.Max:
+                case FusedReduction.Min: {
+                    string f = row.Kind == FusedReduction.Max ? "max" : "min";
+                    longSb.Append(row.Kind == FusedReduction.Max ? "                float acc = float.NegativeInfinity;\n" : "                float acc = float.PositiveInfinity;\n");
+                    AppendCpuPass(longSb, k, spans, writes + $"acc = {f}(acc, {x});");
+                    longSb.Append($"                y{jr}[block] = acc;\n");
+                    break;
+                }
+                case FusedReduction.LogSoftmax:
+                    longSb.Append("                float acc = float.NegativeInfinity;\n");
+                    AppendCpuPass(longSb, k, spans, writes + $"acc = max(acc, {x});");
+                    longSb.Append("                float m = acc;\n                float acc2 = 0.0f;\n");
+                    AppendCpuPass(longSb, k, spans, $"acc2 += exp({x} - m);");
+                    longSb.Append("                float l = m + log(acc2);\n");
+                    AppendCpuPass(longSb, k, spans, StoreRow(k, $"{x} - l", false));
+                    break;
                 case FusedReduction.RMSNorm:
                     longSb.Append("                float acc = 0.0f;\n");
                     AppendCpuPass(longSb, k, spans, writes + $"acc += {x} * {x};");
                     longSb.Append("                float den = sqrt(acc / n + a.Epsilon);\n");
-                    AppendCpuPass(longSb, k, spans, $"y{jr}[i] = r{row.Scale} * ({x} / den);");
+                    AppendCpuPass(longSb, k, spans, StoreRow(k, $"r{row.Scale} * ({x} / den)", false));
                     break;
                 case FusedReduction.LayerNorm:
                     longSb.Append("                float acc = 0.0f, acc2 = 0.0f;\n");
@@ -753,7 +838,7 @@ float FusedGroupMax(float v, uint t)
                     longSb.Append("                float mean = acc / n;\n");
                     longSb.Append("                float variance = acc2 / n - mean * mean;\n");
                     longSb.Append("                float den = sqrt(variance + a.Epsilon);\n");
-                    AppendCpuPass(longSb, k, spans, $"y{jr}[i] = r{row.Scale} * (({x} - mean) / den) + r{row.Bias};");
+                    AppendCpuPass(longSb, k, spans, StoreRow(k, $"r{row.Scale} * (({x} - mean) / den) + r{row.Bias}", false));
                     break;
                 case FusedReduction.Softmax:
                     longSb.Append("                float acc = float.NegativeInfinity;\n");
@@ -761,7 +846,7 @@ float FusedGroupMax(float v, uint t)
                     longSb.Append("                float m = acc;\n                float acc2 = 0.0f;\n");
                     AppendCpuPass(longSb, k, spans, $"acc2 += exp({x} - m);");
                     longSb.Append("                float sum = acc2;\n");
-                    AppendCpuPass(longSb, k, spans, $"y{jr}[i] = exp({x} - m) / sum;");
+                    AppendCpuPass(longSb, k, spans, StoreRow(k, $"exp({x} - m) / sum", false));
                     break;
                 default:
                     throw new NotSupportedException(row.Kind.ToString());
@@ -770,9 +855,12 @@ float FusedGroupMax(float v, uint t)
             sb.Append("                }\n");
         }
 
-        private static void AppendInstructions(StringBuilder sb, FusedProgram program, bool hlsl) {
-            int concat = 0;
-            for (int k = 0; k < program.Instructions.Count; k++) {
+        private static void AppendInstructions(StringBuilder sb, FusedProgram program, bool hlsl) =>
+            AppendInstructions(sb, program, hlsl, 0, program.Instructions.Count);
+
+        private static void AppendInstructions(StringBuilder sb, FusedProgram program, bool hlsl, int from, int to) {
+            int concat = program.Instructions.Take(from).Count(i => i.IsConcat);
+            for (int k = from; k < to; k++) {
                 var ins = program.Instructions[k];
                 sb.Append($"    float r{program.InputCount + k} = {Expression(ins, hlsl, ins.IsConcat ? concat++ : -1)};\n");
             }
@@ -903,6 +991,19 @@ float FusedGelu(float v)
             float s = cmax(acc);
             for (; j < n; j++) {
                 s = max(s, p[j]);
+            }
+            return s;
+        }
+
+        private static float FusedRowMin(float* p, int n) {
+            float4 acc = float.PositiveInfinity;
+            int j = 0;
+            for (; j + 4 <= n; j += 4) {
+                acc = min(acc, *(float4*)(p + j));
+            }
+            float s = cmin(acc);
+            for (; j < n; j++) {
+                s = min(s, p[j]);
             }
             return s;
         }

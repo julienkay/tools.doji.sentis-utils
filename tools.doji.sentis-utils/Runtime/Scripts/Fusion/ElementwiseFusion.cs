@@ -66,7 +66,7 @@ namespace Doji.AI.Fusion {
             options ??= DefaultOptions();
             options.MaxInputs = Math.Min(options.MaxInputs, FusedArgs.MaxInputs);
             options.MaxOutputs = Math.Min(options.MaxOutputs, FusedArgs.MaxOutputs);
-            options.NormEpilogue = false;
+            options.NormEpilogue = true;
             options.Accept = (layer, sizes) => FusedProgram.Supports(layer, sizes);
             var plan = FusionGrouping.Plan(model, inputShapes, options);
             var constants = model.constants.ToDictionary(c => c.index);

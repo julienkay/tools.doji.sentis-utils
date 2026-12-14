@@ -26,6 +26,11 @@ namespace Doji.AI.Fusion {
         Concat2,
         /// <summary>a, b or c, by the position along the axis of a Concat of three tensors.</summary>
         Concat3,
+        /// <summary>
+        /// The result of the closing row normalization, at the position. The instructions after it are the epilogue:
+        /// they run in the last pass of the row kernel.
+        /// </summary>
+        RowValue,
     }
 
     /// <summary>The closing row reduction of a fused group: over the last axis of its input.</summary>
@@ -41,6 +46,12 @@ namespace Doji.AI.Fusion {
         RMSNorm,
         /// <summary>LayerNormalization: scale * ((x - mean) / sqrt(variance + epsilon)) + bias.</summary>
         LayerNorm,
+        /// <summary>ReduceMax: one value per row.</summary>
+        Max,
+        /// <summary>ReduceMin: one value per row.</summary>
+        Min,
+        /// <summary>LogSoftmax: x - (max + log(sum(exp(x - max)))), the size of the input.</summary>
+        LogSoftmax,
     }
 
     /// <summary>
@@ -66,7 +77,7 @@ namespace Doji.AI.Fusion {
         }
 
         /// <summary>Whether the reduction writes one value per row (a Reduce layer) instead of one per input value.</summary>
-        public bool PerRow => Kind is FusedReduction.Sum or FusedReduction.Mean;
+        public bool PerRow => Kind is FusedReduction.Sum or FusedReduction.Mean or FusedReduction.Max or FusedReduction.Min;
     }
 
     /// <summary>
@@ -89,7 +100,7 @@ namespace Doji.AI.Fusion {
 
         /// <summary>The number of register operands.</summary>
         public int Arity => Op switch {
-            FusedOp.Const => 0,
+            FusedOp.Const or FusedOp.RowValue => 0,
             FusedOp.Add or FusedOp.Sub or FusedOp.Mul or FusedOp.Div or FusedOp.Pow or FusedOp.Min or FusedOp.Max or FusedOp.Concat2 => 2,
             FusedOp.Clip or FusedOp.Concat3 => 3,
             _ => 1,
@@ -167,8 +178,33 @@ namespace Doji.AI.Fusion {
 
         public int RegisterCount => InputCount + Instructions.Count;
 
-        /// <summary>The register of the closing reduction's result: after the instructions.</summary>
-        public int ReductionRegister => RegisterCount;
+        /// <summary>
+        /// The register of the closing reduction's result: the <see cref="FusedOp.RowValue"/> instruction, or after
+        /// the instructions for a program without an epilogue.
+        /// </summary>
+        public int ReductionRegister => InputCount + EpilogueStart - (HasEpilogue ? 1 : 0);
+
+        /// <summary>Whether elementwise instructions follow the closing row normalization.</summary>
+        public bool HasEpilogue => Instructions.Any(i => i.Op == FusedOp.RowValue);
+
+        /// <summary>
+        /// The first instruction of the epilogue: after the <see cref="FusedOp.RowValue"/> instruction, or the number of
+        /// instructions without one. The instructions before the <see cref="FusedOp.RowValue"/> instruction run in the
+        /// first pass of a row kernel.
+        /// </summary>
+        public int EpilogueStart {
+            get {
+                for (int k = 0; k < Instructions.Count; k++) {
+                    if (Instructions[k].Op == FusedOp.RowValue) {
+                        return k + 1;
+                    }
+                }
+                return Instructions.Count;
+            }
+        }
+
+        /// <summary>The number of instructions before the epilogue, the <see cref="FusedOp.RowValue"/> instruction excluded.</summary>
+        public int PrologueCount => HasEpilogue ? EpilogueStart - 1 : Instructions.Count;
 
         /// <summary>Whether the program ends with a row reduction.</summary>
         public bool HasRow => Row.Kind != FusedReduction.None;
@@ -282,7 +318,10 @@ namespace Doji.AI.Fusion {
             switch (layer) {
                 case L.ReduceSum: kind = FusedReduction.Sum; return true;
                 case L.ReduceMean: kind = FusedReduction.Mean; return true;
+                case L.ReduceMax: kind = FusedReduction.Max; return true;
+                case L.ReduceMin: kind = FusedReduction.Min; return true;
                 case L.Softmax: kind = FusedReduction.Softmax; return true;
+                case L.LogSoftmax: kind = FusedReduction.LogSoftmax; return true;
                 case L.RMSNormalization r: kind = FusedReduction.RMSNorm; epsilon = r.epsilon; return true;
                 case L.LayerNormalization l: kind = FusedReduction.LayerNorm; epsilon = l.epsilon; return true;
                 default: kind = FusedReduction.None; return false;
