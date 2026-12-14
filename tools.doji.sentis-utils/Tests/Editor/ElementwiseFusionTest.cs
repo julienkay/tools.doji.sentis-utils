@@ -249,8 +249,11 @@ namespace Doji.AI.Editor.Tests {
             var (compute, cs) = FusionCodegen.Emit(keys, SetName, "Doji.AI.Editor.Tests");
             string computePath = Path.Combine(GeneratedFolder, "Resources", "Fusion", SetName + ".compute");
             string csPath = Path.Combine(GeneratedFolder, SetName + ".FusedKernels.cs");
-            Assert.That(File.Exists(computePath) ? File.ReadAllText(computePath) : null, Is.EqualTo(compute), "regenerate with FUSION_REGENERATE=1");
-            Assert.That(File.Exists(csPath) ? File.ReadAllText(csPath) : null, Is.EqualTo(cs), "regenerate with FUSION_REGENERATE=1");
+            Assert.That(File.Exists(computePath) ? Lf(File.ReadAllText(computePath)) : null, Is.EqualTo(compute), "regenerate with FUSION_REGENERATE=1");
+            Assert.That(File.Exists(csPath) ? Lf(File.ReadAllText(csPath)) : null, Is.EqualTo(cs), "regenerate with FUSION_REGENERATE=1");
         }
+
+        /// <summary>The text with LF line ends: git may check the generated files out with CRLF.</summary>
+        private static string Lf(string text) => text.Replace("\r\n", "\n");
     }
 }
