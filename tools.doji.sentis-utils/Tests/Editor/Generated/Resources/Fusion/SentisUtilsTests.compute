@@ -15,6 +15,7 @@
 #pragma kernel K_2b43bf60a662dd75
 #pragma kernel K_0c729489b7a68543
 #pragma kernel K_0afa109a713f5220
+#pragma kernel K_fab9ae32327674a3
 #pragma kernel K_8b5b67ea5f5b96bc
 #pragma kernel K_bee4a75902bb89e9
 #pragma kernel K_6f6576943efaabac
@@ -1060,6 +1061,106 @@ void K_0afa109a713f5220(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadI
         v1 += GD1;
     float r0 = X0[o0 + TS0 * v1 + TS1 * v0];
     O0[i] = r0;
+}
+
+// e7|1|-||Mean 0 -1 -1 00000000|1|-|B/R
+[numthreads(256, 1, 1)]
+void K_fab9ae32327674a3(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+{
+    if (RowLength <= 32)
+    {
+        uint row = (group.y * GroupsX + group.x) * 256 + thread.x;
+        if (row < Rows)
+        {
+            uint start = row * RowLength;
+            float n = (float)RowLength;
+            bool rowSteps = Rank > 0 && Dims[Rank - 1] % RowLength == 0;
+            int o0row = B0;
+            {
+                uint rest = start;
+                for (int a = (int)Rank - 1; a >= 0; a--)
+                {
+                    uint d = Dims[a];
+                    int x = (int)(rest % d);
+                    rest /= d;
+                    o0row += x * S0[a];
+                }
+            }
+            float acc = 0.0f;
+            for (uint c = 0; c < RowLength; c++)
+            {
+                uint i = start + c;
+                int o0;
+                if (rowSteps)
+                {
+                    o0 = o0row + (int)c * S0[Rank - 1];
+                }
+                else
+                {
+                    o0 = B0;
+                    uint rest = i;
+                    for (int a = (int)Rank - 1; a >= 0; a--)
+                    {
+                        uint d = Dims[a];
+                        int x = (int)(rest % d);
+                        rest /= d;
+                        o0 += x * S0[a];
+                    }
+                }
+                float r0 = X0[o0];
+                float v = r0;
+                acc += v;
+            }
+            O0[row] = acc / n;
+        }
+        return;
+    }
+    uint row = group.y * GroupsX + group.x;
+    if (row >= Rows)
+        return;
+    uint t = thread.x;
+    uint start = row * RowLength;
+    float n = (float)RowLength;
+    bool rowSteps = Rank > 0 && Dims[Rank - 1] % RowLength == 0;
+    int o0row = B0;
+    {
+        uint rest = start;
+        for (int a = (int)Rank - 1; a >= 0; a--)
+        {
+            uint d = Dims[a];
+            int x = (int)(rest % d);
+            rest /= d;
+            o0row += x * S0[a];
+        }
+    }
+    float acc = 0.0f;
+    for (uint c = t; c < RowLength; c += 256)
+    {
+        uint i = start + c;
+        int o0;
+        if (rowSteps)
+        {
+            o0 = o0row + (int)c * S0[Rank - 1];
+        }
+        else
+        {
+            o0 = B0;
+            uint rest = i;
+            for (int a = (int)Rank - 1; a >= 0; a--)
+            {
+                uint d = Dims[a];
+                int x = (int)(rest % d);
+                rest /= d;
+                o0 += x * S0[a];
+            }
+        }
+        float r0 = X0[o0];
+        float v = r0;
+        acc += v;
+    }
+    acc = FusedGroupSum(acc, t);
+    if (t == 0)
+        O0[row] = acc / n;
 }
 
 // e7|1|-||Softmax 0 -1 -1 00000000|1|1:0.0|B/R

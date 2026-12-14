@@ -197,10 +197,6 @@ namespace Doji.AI.Fusion {
 
         internal override void Execute(ExecutionContext ctx) {
             if (!TryRunKernel(ctx, out string reason)) {
-                if (reason == LayersFaster) {
-                    RunSublayers(ctx);
-                    return;
-                }
                 FusionKernels.CountFallback($"{reason}: {string.Join(", ", sublayers.Select(l => l.GetType().Name).Distinct())}");
                 RunSublayers(ctx);
             }
@@ -241,14 +237,6 @@ namespace Doji.AI.Fusion {
             return signature.ToArray();
         }
 
-        /// <summary>
-        /// The reason for running the original layers where they are faster than the fused kernel, which is not a
-        /// fallback: a reduction over inner axes with short rows on the CPU (Crisp's box downsample), which the row
-        /// kernel runs one row per job iteration. A CPU kernel for short rows, one row after the other in a job of its
-        /// own, passed its tests without Burst but hung the test run with Burst 2.0.0 (Unity 6000.6.4f1).
-        /// </summary>
-        private const string LayersFaster = "the layers are faster";
-
         private bool TryRunKernel(ExecutionContext ctx, out string reason) {
             bool gpu = ctx.backend is GPUComputeBackend;
             bool cpu = ctx.backend is CPUBackend;
@@ -284,16 +272,15 @@ namespace Doji.AI.Fusion {
                 return false;
             }
             var launch = _lastLaunch;
-            if (cpu && launch.InnerRows && launch.RowLength <= FusedProgram.ShortRow) {
-                reason = LayersFaster;
-                return false;
-            }
             if (!_kernels.TryGetValue(launch.Modes, out var kernel)) {
                 kernel = (launch.Length == 0 ? null : FusionKernels.Find(program.Key(launch.Modes)), null);
                 _kernels[launch.Modes] = kernel;
             }
             bool interpret = false;
-            if (launch.Length > 0 && cpu && (kernel.entry?.Cpu == null || FusionKernels.PreferInterpreter)) {
+            // Short rows over inner axes: the generated CPU row kernel takes one row per job iteration, which is slower
+            // than the layers; the interpreter takes a block of rows.
+            bool shortInner = cpu && launch.InnerRows && launch.RowLength <= FusedProgram.ShortRow;
+            if (launch.Length > 0 && cpu && (kernel.entry?.Cpu == null || FusionKernels.PreferInterpreter || shortInner)) {
                 if (_code == null) {
                     reason = "the program is too large for the interpreter";
                     return false;

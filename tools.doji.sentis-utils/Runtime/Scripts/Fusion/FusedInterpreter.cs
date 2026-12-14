@@ -174,6 +174,10 @@ namespace Doji.AI.Fusion {
 
         public static JobHandle Schedule(in FusedCode code, in FusedArgs args, JobHandle dependency) {
             var job = new FusedInterpreterJob { a = args, code = code };
+            if (FusedInterpreterJob.ShortRows(code, args)) {
+                int rows = FusedInterpreterJob.RowsPerIteration(args);
+                return job.Schedule((args.Rows + rows - 1) / rows, 1, dependency);
+            }
             if (code.RowKind != (int)FusedReduction.None) {
                 return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
             }
@@ -201,7 +205,9 @@ namespace Doji.AI.Fusion {
             var regs = (float*)UnsafeUtility.Malloc(registers * Width * sizeof(float), 16, Allocator.Persistent);
             int* q = stackalloc int[(FusedProgram.MaxConcats + FusedProgram.MaxLookups) * Width + FusedProgram.MaxConcats];
             int* off = stackalloc int[Width];
-            if (code.RowKind == (int)FusedReduction.None && UseTiles(a)) {
+            if (ShortRows(code, a)) {
+                ShortRows(index, regs, q, off);
+            } else if (code.RowKind == (int)FusedReduction.None && UseTiles(a)) {
                 Tile(index, regs, q, off);
             } else if (code.RowKind == (int)FusedReduction.None) {
                 int start = index * FusedArgs.Block;
@@ -290,14 +296,44 @@ namespace Doji.AI.Fusion {
             int step = a.Strides[slot * FusedArgs.MaxRank + rank - 1];
             int o = a.Offset(slot, s);
             int x = s % inner;
+            if (x + n <= inner) {
+                for (int j = 0; j < n; j++) {
+                    dst[j] = o + j * step;
+                }
+                return;
+            }
+            // Across runs of the innermost axis: the coordinates of the outer axes step with a carry, without the
+            // divisions of a.Offset at each run (a box downsample's runs are 4 values long).
+            var c = new Coordinates();
+            int rest = s / inner;
+            for (int axis = rank - 2; axis >= 0; axis--) {
+                int d = a.Dims[axis];
+                c.X[axis] = rest % d;
+                rest /= d;
+            }
+            int baseIndex = slot * FusedArgs.MaxRank;
             for (int j = 0; j < n; j++) {
                 dst[j] = o;
                 o += step;
                 if (++x == inner) {
                     x = 0;
-                    o = a.Offset(slot, s + j + 1);
+                    o -= step * inner;
+                    for (int axis = rank - 2; axis >= 0; axis--) {
+                        int stride = a.Strides[baseIndex + axis];
+                        o += stride;
+                        if (++c.X[axis] < a.Dims[axis]) {
+                            break;
+                        }
+                        c.X[axis] = 0;
+                        o -= stride * a.Dims[axis];
+                    }
                 }
             }
+        }
+
+        /// <summary>The coordinates of a position on the axes, for <see cref="Offsets"/>.</summary>
+        private struct Coordinates {
+            public fixed int X[FusedArgs.MaxRank];
         }
 
         /// <summary>The positions of Concat <paramref name="c"/> where its input <paramref name="b"/> is: from lo to hi - 1.</summary>
@@ -509,6 +545,63 @@ namespace Doji.AI.Fusion {
         }
 
         /// <summary>One row of a row reduction: the passes of the generated row kernels.</summary>
+        /// <summary>
+        /// Whether a launch reduces short rows (ReduceSum, ReduceMean, ReduceMax, ReduceMin over up to
+        /// <see cref="FusedProgram.ShortRow"/> values, a box downsample) a block of rows at a time: one row per job
+        /// iteration would cost more than the row.
+        /// </summary>
+        public static bool ShortRows(in FusedCode code, in FusedArgs args) =>
+            args.RowLength > 0 && args.RowLength <= FusedProgram.ShortRow && (FusedReduction)code.RowKind is
+                FusedReduction.Sum or FusedReduction.Mean or FusedReduction.Max or FusedReduction.Min;
+
+        /// <summary>The short rows of one job iteration: about <see cref="FusedArgs.Block"/> values.</summary>
+        public static int RowsPerIteration(in FusedArgs args) => max(1, FusedArgs.Block / args.RowLength);
+
+        /// <summary>
+        /// The short rows of iteration <paramref name="index"/>: blocks of whole rows, up to <see cref="Width"/>
+        /// positions each, evaluated as one block of positions; then each row's values are reduced from the register.
+        /// </summary>
+        private void ShortRows(int index, float* regs, int* q, int* off) {
+            int len = a.RowLength;
+            int perBlock = max(1, Width / len);
+            int r0 = index * RowsPerIteration(a);
+            int r1 = min(r0 + RowsPerIteration(a), a.Rows);
+            var kind = (FusedReduction)code.RowKind;
+            float* y = (float*)a.Ptr[FusedArgs.MaxInputs + RowOutput()];
+            float* xv = regs + code.RowInput * Width;
+            for (int r = r0; r < r1; r += perBlock) {
+                int rows = min(perBlock, r1 - r);
+                int s = r * len;
+                Evaluate(s, rows * len, regs, q, off, 0, code.PrologueCount);
+                Write(s, rows * len, regs, off, false);
+                for (int i = 0; i < rows; i++) {
+                    float* v = xv + i * len;
+                    float acc = v[0];
+                    switch (kind) {
+                        case FusedReduction.Max:
+                            for (int j = 1; j < len; j++) {
+                                acc = max(acc, v[j]);
+                            }
+                            break;
+                        case FusedReduction.Min:
+                            for (int j = 1; j < len; j++) {
+                                acc = min(acc, v[j]);
+                            }
+                            break;
+                        default:
+                            for (int j = 1; j < len; j++) {
+                                acc += v[j];
+                            }
+                            if (kind == FusedReduction.Mean) {
+                                acc /= len;
+                            }
+                            break;
+                    }
+                    y[r + i] = acc;
+                }
+            }
+        }
+
         private void Row(int row, float* regs, int* q, int* off) {
             int len = a.RowLength;
             int start = row * len;

@@ -36,8 +36,8 @@ namespace Doji.AI.Editor.Tests {
             public bool Generated = true;
             /// <summary>The fused layers the rewrite should make.</summary>
             public int FusedLayers = 1;
-            /// <summary>The fused layers that run their layers on the CPU, where those are faster (short rows over inner axes).</summary>
-            public int CpuLayers;
+            /// <summary>The fused layers the CPU runs in the interpreter even with a generated kernel (short rows over inner axes).</summary>
+            public int CpuInterpreted;
             public override string ToString() => Name;
         }
 
@@ -553,12 +553,12 @@ namespace Doji.AI.Editor.Tests {
             },
             new() {
                 // Crisp's box downsample: a ReduceMean over axes 1 and 3 of a Reshape of a band, then the difference
-                // to the low image and a mask. Rows of 16 values, one thread each on the GPU; on the CPU the mean runs its
-                // layers.
+                // to the low image and a mask. Rows of 16 values, one thread each on the GPU, a block of rows per
+                // job iteration in the CPU interpreter.
                 Name = "BoxDownsample",
                 Shapes = new[] { new TensorShape(16, 64, 4), new TensorShape(64, 256, 4) },
                 FusedLayers = 2,
-                CpuLayers = 1,
+                CpuInterpreted = 1,
                 Build = () => {
                     var graph = new FunctionalGraph();
                     var low = graph.AddInput<float>(new TensorShape(16, 64, 4), "low");
@@ -567,6 +567,22 @@ namespace Doji.AI.Editor.Tests {
                     var block = high.Narrow(0, 0, 32).Reshape(new[] { 8, 4, 64, 4, 4 });
                     var mean = F.ReduceMean(block * 2f, new[] { 1, 3 }, keepdim: false);
                     return graph.Compile((low.Narrow(0, 0, 8) - mean) * mask);
+                },
+            },
+            new() {
+                // Crisp's difference band at its size: 65536 rows of 16 values.
+                Name = "BoxDownsampleBand",
+                Shapes = new[] { new TensorShape(512, 512, 4), new TensorShape(2048, 2048, 4) },
+                FusedLayers = 2,
+                CpuInterpreted = 1,
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var low = graph.AddInput<float>(new TensorShape(512, 512, 4), "low");
+                    var high = graph.AddInput<float>(new TensorShape(2048, 2048, 4), "high");
+                    var mask = F.Constant(new Tensor<float>(new TensorShape(1, 1, 4), new[] { 1f, 1f, 1f, 1f }));
+                    var block = high.Narrow(0, 0, 128).Reshape(new[] { 32, 4, 512, 4, 4 });
+                    var mean = F.ReduceMean(block, new[] { 1, 3 }, keepdim: false);
+                    return graph.Compile((low.Narrow(0, 0, 32) - mean) * mask);
                 },
             },
             new() {
@@ -748,7 +764,7 @@ namespace Doji.AI.Editor.Tests {
             AssertClose(actual, expected);
             if (c.Generated) {
                 Assert.That(FusionKernels.Fallbacks, Is.EqualTo(0), "a generated kernel is missing: " + string.Join("\n", FusionKernels.MissingKeys));
-                Assert.That(FusionKernels.Interpreted, Is.EqualTo(0));
+                Assert.That(FusionKernels.Interpreted, Is.EqualTo(backend == BackendType.CPU ? c.CpuInterpreted : 0));
             } else {
                 // No kernel: the CPU runs the interpreter, the GPU runs the layers.
                 Assert.That(FusionKernels.MissingKeys, Has.Count.GreaterThan(0));
@@ -773,7 +789,7 @@ namespace Doji.AI.Editor.Tests {
             } finally {
                 FusionKernels.PreferInterpreter = false;
             }
-            Assert.That(FusionKernels.Interpreted, Is.EqualTo(c.FusedLayers - c.CpuLayers));
+            Assert.That(FusionKernels.Interpreted, Is.EqualTo(c.FusedLayers));
             Assert.That(FusionKernels.Fallbacks, Is.EqualTo(0));
         }
 
