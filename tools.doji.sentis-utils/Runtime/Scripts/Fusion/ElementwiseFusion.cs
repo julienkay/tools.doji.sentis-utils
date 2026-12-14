@@ -33,10 +33,11 @@ namespace Doji.AI.Fusion {
         /// <param name="options">The grouping limits, or null for <see cref="DefaultOptions"/>.</param>
         /// <returns>The number of fused layers added.</returns>
         public static int Apply(Model model, IReadOnlyDictionary<string, TensorShape> inputShapes = null, FusionOptions options = null) {
-            var fused = Plan(model, inputShapes, options, out var keep);
+            var fused = Plan(model, inputShapes, options, out var keep, out var throughs);
             if (fused.Count == 0) {
                 return 0;
             }
+            UseShapeThrough(model, throughs);
             Replace(model, fused, keep);
             return fused.Count;
         }
@@ -57,18 +58,20 @@ namespace Doji.AI.Fusion {
 
         /// <summary>The fused layers for the groups of <paramref name="model"/>. The model is not changed.</summary>
         internal static List<FusedElementwise> Plan(Model model, IReadOnlyDictionary<string, TensorShape> inputShapes, FusionOptions options) =>
-            Plan(model, inputShapes, options, out _);
+            Plan(model, inputShapes, options, out _, out _);
 
         /// <param name="keep">The layers of the groups that stay in the model as they are, because a part of their
         /// group was left unfused and a layer outside reads what they compute.</param>
         private static List<FusedElementwise> Plan(Model model, IReadOnlyDictionary<string, TensorShape> inputShapes, FusionOptions options,
-            out HashSet<Layer> keep) {
+            out HashSet<Layer> keep, out IReadOnlyDictionary<Layer, ShapeThrough> throughs) {
             options ??= DefaultOptions();
             options.MaxInputs = Math.Min(options.MaxInputs, FusedArgs.MaxInputs);
             options.MaxOutputs = Math.Min(options.MaxOutputs, FusedArgs.MaxOutputs);
             options.NormEpilogue = true;
+            options.ShapeThrough = true;
             options.Accept = (layer, sizes) => FusedProgram.Supports(layer, sizes);
             var plan = FusionGrouping.Plan(model, inputShapes, options);
+            throughs = plan.ShapeThroughs;
             var constants = model.constants.ToDictionary(c => c.index);
             float? ScalarConstant(int tensor) {
                 if (!constants.TryGetValue(tensor, out var c) || c.dataType != DataType.Float || c.shape.length != 1 || c.array.Array == null) {
@@ -234,6 +237,22 @@ namespace Doji.AI.Fusion {
         /// Puts each fused layer in place of its sublayers and sorts the layers so each runs after the producers of
         /// its inputs. Among the layers that are ready, the one earliest in the old order runs first.
         /// </summary>
+        /// <summary>
+        /// Replaces each Shape layer that the plan let read the shapes of earlier tensors with its
+        /// <see cref="ShapeThrough"/>. All of them: a group may need the Shape layer's output before the Shape layer's
+        /// input exists.
+        /// </summary>
+        private static void UseShapeThrough(Model model, IReadOnlyDictionary<Layer, ShapeThrough> throughs) {
+            if (throughs == null || throughs.Count == 0) {
+                return;
+            }
+            for (int i = 0; i < model.layers.Count; i++) {
+                if (model.layers[i] is Unity.InferenceEngine.Layers.Shape shape && throughs.TryGetValue(shape, out var through)) {
+                    model.layers[i] = through;
+                }
+            }
+        }
+
         private static void Replace(Model model, List<FusedElementwise> fused, HashSet<Layer> keep) {
             // The groups hold layers unwrapped from ZeroCopyView, as the grouping sees them: match the model's layers
             // by the layer they wrap.

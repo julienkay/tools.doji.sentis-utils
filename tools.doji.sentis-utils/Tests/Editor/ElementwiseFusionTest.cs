@@ -482,10 +482,9 @@ namespace Doji.AI.Editor.Tests {
             },
             new() {
                 // GroupNorm of a sum, reshaped back with ReshapeLike as the VAE does: the Shape layer reads the sum,
-                // which the kernel of the sum must write although no data reader outside it reads it. The Shape layer
-                // splits the chain in two: the sum, and the norm that reshapes with its shape.
+                // which the kernel computes. A ShapeThrough layer computes the shape from a and b instead, so the sum
+                // and the norm stay one kernel.
                 Name = "GroupNormReshapeLike",
-                FusedLayers = 2,
                 Shapes = new[] { new TensorShape(1, 16, 12, 10), new TensorShape(1, 16, 12, 10) },
                 Build = () => {
                     var graph = new FunctionalGraph();

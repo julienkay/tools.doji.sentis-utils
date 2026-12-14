@@ -115,6 +115,24 @@ namespace Doji.AI.Fusion {
             return intsOf(t) ?? throw new InvalidOperationException("Shape input not known.");
         }
 
+        /// <summary>
+        /// Computes the output shapes of <paramref name="layers"/> in order, from the shapes already in
+        /// <paramref name="shapes"/>. False when a layer has no shape rule here or a shape or shape input is unknown.
+        /// </summary>
+        internal static bool TryForward(IEnumerable<Layer> layers, Dictionary<int, TensorShape> shapes, Func<int, int[]> intsOf) {
+            try {
+                foreach (var layer in layers) {
+                    if (!TryForward(layer, shapes, intsOf)) {
+                        return false;
+                    }
+                }
+                return true;
+            } catch (Exception) {
+                // An unknown shape (KeyNotFoundException), shape input or invalid shape: no shapes.
+                return false;
+            }
+        }
+
         /// <summary>Computes the output shapes of <paramref name="layer"/>, as its Execute does.</summary>
         private static bool TryForward(Layer layer, Dictionary<int, TensorShape> s, Func<int, int[]> ints) {
             if (FusedProgram.TryGetOp(layer, out _, out _, out _)) {

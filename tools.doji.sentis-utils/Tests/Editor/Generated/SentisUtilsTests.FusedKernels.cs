@@ -26,7 +26,6 @@ namespace Doji.AI.Editor.Tests {
             FusionKernels.Register("e5|1|-|ScalarMad 0 3f800000 bf000000;Square 1|Mean 2 -1 -1 00000000|3|F/R", Shader, "K_2b99b1a77f093dc0", Schedule_2b99b1a77f093dc0);
             FusionKernels.Register("e5|1|-|ScalarMad 0 40000000 00000000|LogSoftmax 1 -1 -1 00000000|2|F/R", Shader, "K_dfd4d998fec5ee11", Schedule_dfd4d998fec5ee11);
             FusionKernels.Register("e5|1|-|ScalarMad 0 40400000 00000000|Softmax 1 -1 -1 00000000|2|F/R", Shader, "K_74ed98c5ea98760d", Schedule_74ed98c5ea98760d);
-            FusionKernels.Register("e5|1|-|Swish 0 3f800000 00000000|-|1|F/F", Shader, "K_380970c6473e7845", Schedule_380970c6473e7845);
             FusionKernels.Register("e5|1|-|Tanh 0;ScalarMad 1 40000000 00000000|Max 2 -1 -1 00000000|3|F/R", Shader, "K_57db9a0d394cb87c", Schedule_57db9a0d394cb87c);
             FusionKernels.Register("e5|2|-,-|Add 0 1;ScalarMad 2 3f000000 00000000;Const 40400000 00000000;Pow 2 4;ScalarMad 5 3d372713 00000000;Add 2 6;ScalarMad 7 3f4c422a 00000000;Tanh 8;ScalarMad 9 3f800000 3f800000;Mul 3 10|-|11|FB/F", Shader, "K_745fe9c8bb7ae072", Schedule_745fe9c8bb7ae072);
             FusionKernels.Register("e5|2|-,-|Add 0 1;Sigmoid 2|-|3|BF/F", Shader, "K_0bab32bb7a272897", Schedule_0bab32bb7a272897);
@@ -48,7 +47,7 @@ namespace Doji.AI.Editor.Tests {
             FusionKernels.Register("e5|3|-,-,-|ScalarMad 0 40000000 00000000;RowValue;Mul 2 4;Add 0 5|RMSNorm 3 1 -1 358637bd|6|FBB/F", Shader, "K_e55472973443afb2", Schedule_e55472973443afb2);
             FusionKernels.Register("e5|3|-,-,-|ScalarMad 0 40000000 3f800000|InstanceNorm 3 1 2 3727c5ac|4|FBB/R", Shader, "K_cc742f96f9b8d48b", Schedule_cc742f96f9b8d48b);
             FusionKernels.Register("e5|3|-,-,-|Sub 0 1;Tanh 3;Mul 4 2|-|5|BFB/F", Shader, "K_b3189085691d8875", Schedule_b3189085691d8875);
-            FusionKernels.Register("e5|4|-,-,-,-|Add 0 1|InstanceNorm 4 2 3 358637bd|4,5|FFBB/FR", Shader, "K_215781d24da34809", Schedule_215781d24da34809);
+            FusionKernels.Register("e5|4|-,-,-,-|Add 0 1;RowValue;Swish 5 3f800000 00000000|InstanceNorm 4 2 3 358637bd|6|FFBB/F", Shader, "K_869b1b49181d6f43", Schedule_869b1b49181d6f43);
             FusionKernels.Register("e5|4|-,-,-,-|Add 0 1|LayerNorm 4 2 3 3727c5ac|5|BBBB/R", Shader, "K_dbae11b60ec91c78", Schedule_dbae11b60ec91c78);
             FusionKernels.Register("e5|4|-,-,-,-|Mul 0 1|LayerNorm 4 2 3 3727c5ac|5|FFBB/R", Shader, "K_374c127fd1127e45", Schedule_374c127fd1127e45);
             FusionKernels.Register("e5|4|-,-,-,-|RowValue;Gelu 4;Add 5 3|LayerNorm 0 1 2 3727c5ac|6|BBBB/F", Shader, "K_b36164c68b7c370a", Schedule_b36164c68b7c370a);
@@ -550,29 +549,6 @@ namespace Doji.AI.Editor.Tests {
                         float r1 = asfloat(0x40400000u) * r0 + asfloat(0x00000000u);
                         y0[i] = exp(r1 - m) / sum;
                     }
-                }
-            }
-        }
-
-        // e5|1|-|Swish 0 3f800000 00000000|-|1|F/F
-        private static JobHandle Schedule_380970c6473e7845(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_380970c6473e7845 { a = args };
-            return job.Schedule(args.Blocks, 1, dependency);
-        }
-
-        [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_380970c6473e7845 : IJobParallelFor {
-            public FusedArgs a;
-
-            public void Execute(int block) {
-                int start = block * FusedArgs.Block;
-                int end = min(start + FusedArgs.Block, a.Length);
-                float* x0 = (float*)a.Ptr[0];
-                float* y0 = (float*)a.Ptr[FusedArgs.MaxInputs + 0];
-                for (int i = start; i < end; i++) {
-                    float r0 = x0[i];
-                    float r1 = r0 / (1.0f + exp(-(asfloat(0x3f800000u) * r0)));
-                    y0[i] = r1;
                 }
             }
         }
@@ -1918,14 +1894,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|4|-,-,-,-|Add 0 1|InstanceNorm 4 2 3 358637bd|4,5|FFBB/FR
-        private static JobHandle Schedule_215781d24da34809(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_215781d24da34809 { a = args };
+        // e5|4|-,-,-,-|Add 0 1;RowValue;Swish 5 3f800000 00000000|InstanceNorm 4 2 3 358637bd|6|FFBB/F
+        private static JobHandle Schedule_869b1b49181d6f43(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_869b1b49181d6f43 { a = args };
             return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_215781d24da34809 : IJobParallelFor {
+        private struct Job_869b1b49181d6f43 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -1934,7 +1910,6 @@ namespace Doji.AI.Editor.Tests {
                 float* x2 = (float*)a.Ptr[2];
                 float* x3 = (float*)a.Ptr[3];
                 float* y0 = (float*)a.Ptr[FusedArgs.MaxInputs + 0];
-                float* y1 = (float*)a.Ptr[FusedArgs.MaxInputs + 1];
                 int start = block * a.RowLength;
                 int end = start + a.RowLength;
                 float n = a.RowLength;
@@ -1954,7 +1929,6 @@ namespace Doji.AI.Editor.Tests {
                             float r2 = p2[t * t2];
                             float r3 = p3[t * t3];
                             float r4 = r0 + r1;
-                            y0[i] = r4;
                             row[i - start] = r4;
                         }
                         span = spanEnd;
@@ -1973,7 +1947,9 @@ namespace Doji.AI.Editor.Tests {
                             float r2 = p2[t * t2];
                             float r3 = p3[t * t3];
                             float r4 = r0 + r1;
-                            y1[i] = r2 * ((row[i - start] - mean) / den) + r3;
+                            float r5 = r2 * ((row[i - start] - mean) / den) + r3;
+                            float r6 = r5 / (1.0f + exp(-(asfloat(0x3f800000u) * r5)));
+                            y0[i] = r6;
                         }
                         span = spanEnd;
                     }
@@ -1990,7 +1966,6 @@ namespace Doji.AI.Editor.Tests {
                             float r2 = p2[t * t2];
                             float r3 = p3[t * t3];
                             float r4 = r0 + r1;
-                            y0[i] = r4;
                             acc += r4;
                             acc2 += r4 * r4;
                         }
@@ -2010,7 +1985,9 @@ namespace Doji.AI.Editor.Tests {
                             float r2 = p2[t * t2];
                             float r3 = p3[t * t3];
                             float r4 = r0 + r1;
-                            y1[i] = r2 * ((r4 - mean) / den) + r3;
+                            float r5 = r2 * ((r4 - mean) / den) + r3;
+                            float r6 = r5 / (1.0f + exp(-(asfloat(0x3f800000u) * r5)));
+                            y0[i] = r6;
                         }
                         span = spanEnd;
                     }

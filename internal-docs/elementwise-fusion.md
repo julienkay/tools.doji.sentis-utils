@@ -83,7 +83,7 @@ Microbenchmark, 2026-12-14: 4 binary ops with `y` on 16384 x 3072 floats, then a
 - **Offsets.** When the innermost collapsed axis holds whole rows, each strided form is computed once per row and stepped by the column; otherwise per value, as in an elementwise kernel. Row kernels are never tiled.
 - **InstanceNormalization and GroupNorm.** InstanceNormalization on an input of rank 3 or more closes a group too: its rows are axes 2 and on (one row per batch and channel), with LayerNorm's formula and the scale and bias of the row's channel. GroupNorm built from ops, as Crisp's VAE does without `Fused.GroupNorm` (Reshape to (1, groups, -1), InstanceNorm, Reshape back, scale, shift, SiLU), is one kernel: the epilogue may pass through layers that keep the order of the values (Reshape, Flatten, Squeeze, Unsqueeze, Identity), and an output after such a Reshape maps to the row's index space through it.
 - **Split rows (GPU).** A row normalization (RMSNorm, LayerNorm, InstanceNorm) with rows longer than 4096 values runs in two dispatches of one kernel, one group per chunk of 4096 values of a row: phase 0 writes the chunk's sums to a temporary buffer, phase 1 adds up the sums of the row and writes the chunk's values. A VAE GroupNorm has 32 rows of up to a million values; one group per row left most of the GPU idle. Such a row does not fit the groupshared cache, so the values are read twice either way.
-- **Shape readers.** A Shape layer (as in `ReshapeLike`) is a CPU read: it does not stop its tensor from fusing, but the kernel then writes the tensor, and the grouping's cycle check follows it. When the Shape layer's input is inside the group whose Reshape it feeds, the group splits there (see the open items).
+- **Shape readers.** `ReshapeLike(x)` reads the shape of `x` with a Shape layer, and a GroupNorm of a residual sum reshapes with the shape of the sum: the kernel would need the Shape layer's output before it computes `x`. The rewrite replaces such a Shape layer with `ShapeThrough` (option `FusionOptions.ShapeThrough`, on in the rewrite), which computes the shape from the shapes of the tensors the elementwise and layout chain to `x` starts from, as `FusedIndexing` does, without reading data. The grouping then counts the Shape layer as a reader of those tensors, so `x` stays inside the kernel. A Shape layer whose chain has more than 256 layers, or whose shapes the planning shapes do not give, stays a reader of `x`: the kernel writes `x`, and the group splits there.
 - **Limits.** A row of length 0 runs the layers (the layers write what a reduction of nothing gives). ReduceL1, ReduceL2, ReduceProd, ReduceLogSumExp and the other reductions stay opaque. Reductions over other axes than the last, other than InstanceNormalization's, end no group.
 
 ## Interpreter (phase 5)
@@ -163,17 +163,17 @@ Hand-written Burst jobs, whole upscale: 123 ms. The compiled graphs take 4x that
 - `FusionKernels.FallbackReasons`: why fused layers ran their layers at run time, with counts.
 ### SeedVR2 VAE decoder
 
-One 64 x 64 latent tile (512 px), D3D12, RTX 3060, Unity 6000.6.4f1, float32, 2026-12-14, median of 5 runs after a warm-up. Two runs of each variant in alternation agreed within 2 ms.
+One 64 x 64 latent tile (512 px), D3D12, RTX 3060, Unity 6000.6.4f1, float32, 2026-12-14, median of 5 runs after a warm-up. Two runs of each variant in alternation agreed within 2 ms. Before `ShapeThrough`, the compiled ops took 253 ms (184 layers): the residual sums before each GroupNorm were kernels of their own.
 
 | Variant | Layers | Time |
 |---|---|---|
 | Hand: `Fused.GroupNorm` | 101 | 246 ms |
 | GroupNorm as ops, unfused | 339 | 360 ms |
-| GroupNorm as ops, compiled | 184 (43 fused) | 253 ms |
-| Hand, compiled | 96 (3 fused) | 263 ms (one run, before split rows) |
+| GroupNorm as ops, compiled | 173 (31 fused) | 251 ms |
+| Hand, compiled | 96 (3 fused) | 248 ms |
 
 - **Output.** Against the unfused ops: maximum difference 3.8e-6 for compiled, 4.0e-6 for hand; no NaN.
-- **One GroupNorm**, microbenchmark of 20 runs, GroupNorm with SiLU of an input `x`: (1, 128, 512, 512) hand 2.22 ms, ops 10.1 ms, compiled 4.26 ms with one group per row, 2.45 ms with split rows; (1, 512, 128, 128) hand 0.69 ms, compiled 0.69 ms. Of a sum `a + b` read by `ReshapeLike`: compiled 3.39 ms against hand 2.56 ms, because the sum is a kernel and a tensor of its own (see the open items).
+- **One GroupNorm**, microbenchmark of 20 runs, GroupNorm with SiLU of an input `x`: (1, 128, 512, 512) hand 2.22 ms, ops 10.1 ms, compiled 4.26 ms with one group per row, 2.45 ms with split rows; (1, 512, 128, 128) hand 0.69 ms, compiled 0.69 ms. Of a sum `a + b` read by `ReshapeLike`: compiled 2.20 ms against hand 2.65 ms (one kernel for the sum and the norm; 3.39 ms before `ShapeThrough`).
 
 ## How it works
 
@@ -213,5 +213,4 @@ Questions the measurements of phases 3 to 6 left open:
 - **CPU transpose.** The generated tiled transpose runs at about 8 GB/s against 12.5 GB/s for a plain chain, after the staged tiles (see the layout section). The rest is likely the strided rows of the tile (a page per row) and the prefetcher.
 - **Interpreter.** A strided read or write that covers n consecutive values of the innermost axis is now one copy, and a guarded read whose block lies wholly inside (or outside) its Concat input reads as an unguarded one (or is zero). CPU microbenchmarks against the generated kernels, same machine, 2026-12-14: RMSNorm 63 against 49 ms (74 before), LayerNorm 62 against 50 ms (98 before), Softmax 61 against 53 ms, heads 80 against 81 ms (108 before), rotate half 117 against 63 ms (175 before). The rest of the rotate gap is the Concat instruction, which picks per value.
 - **Reductions over other axes.** The box downsample of Crisp (a `ReduceMean` over axes 1 and 3) is not supported.
-- **Shape of a fused intermediate.** `ReshapeLike(x)` reads the shape of `x` with a Shape layer. When `x` is computed in the group that reshapes with it (a residual sum before a GroupNorm), the group splits at `x`: the sum is written and read again. This is likely most of the 7 ms the compiled VAE decoder takes more than with `Fused.GroupNorm`. A fix: a Shape layer whose input the group computes could read a group input of the same shape, where shape inference proves it.
 - **Crisp image operations.** The compiled graphs take 4x Crisp's hand-written jobs: the Gathers stay passes of their own, and the box downsample reduces axes that are not the last.

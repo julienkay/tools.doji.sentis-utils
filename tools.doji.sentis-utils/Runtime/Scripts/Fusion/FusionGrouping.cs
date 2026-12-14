@@ -29,6 +29,13 @@ namespace Doji.AI.Fusion {
         public bool NormEpilogue { get; set; }
 
         /// <summary>
+        /// Lets a Shape layer read the shape of a tensor a group computes without splitting the group there: the
+        /// rewrite replaces it with a <c>ShapeThrough</c> layer that computes the shape from the group's inputs. The
+        /// plan's base rule (false) treats the Shape layer as a reader of the tensor.
+        /// </summary>
+        public bool ShapeThrough { get; set; }
+
+        /// <summary>
         /// The most distinct tensors one group may write. A kernel binds each as a writable buffer, and Direct3D 11
         /// allows 8 of them.
         /// </summary>
@@ -97,6 +104,12 @@ namespace Doji.AI.Fusion {
         /// <summary>The shapes that shape inference found, for the rewrite.</summary>
         internal TensorSizes Sizes { get; set; }
 
+        /// <summary>
+        /// With <see cref="FusionOptions.ShapeThrough"/>: the Shape layers that the plan treated as readers of the
+        /// tensors their shapes come from, and the layer that replaces each one.
+        /// </summary>
+        internal IReadOnlyDictionary<Layer, ShapeThrough> ShapeThroughs { get; set; }
+
         /// <summary>The group that holds <paramref name="layer"/>, or null.</summary>
         public FusionGroup GroupOf(Layer layer) {
             layer = Unity.InferenceEngine.Layers.ZeroCopyView.Unwrap(layer);
@@ -153,6 +166,8 @@ namespace Doji.AI.Fusion {
             private readonly Dictionary<int, List<(int node, int slot)>> _readers = new();
             /// <summary>Every layer that reads each tensor, shape and CPU reads included: the order a fused layer must keep.</summary>
             private readonly Dictionary<int, List<int>> _dependents = new();
+            /// <summary>The Shape layers that read the shapes of earlier tensors instead of their input, by position.</summary>
+            private readonly Dictionary<int, ShapeThrough> _shapeThroughs = new();
             private readonly Dictionary<int, int> _producer = new();
 
             /// <summary>The group of each layer: a representative layer position (union-find).</summary>
@@ -182,9 +197,31 @@ namespace Doji.AI.Fusion {
                         }
                     }
                 }
+                if (options.ShapeThrough) {
+                    for (int i = 0; i < _layers.Length; i++) {
+                        if (_layers[i] is L.Shape shape) {
+                            var through = Doji.AI.Fusion.ShapeThrough.TryCreate(shape, t => _producer.TryGetValue(t, out int p) ? _layers[p] : null,
+                                l => _position[l], t => _sizes.TryGetShape(t, out var s) ? s : null, t => _sizes.TryGetInts(t, out var v) ? v : null);
+                            if (through != null) {
+                                _shapeThroughs[i] = through;
+                            }
+                        }
+                    }
+                }
                 for (int i = 0; i < _layers.Length; i++) {
                     var layer = _layers[i];
                     var inputs = new List<int>();
+                    if (_shapeThroughs.TryGetValue(i, out var replacement)) {
+                        // The Shape layer depends on the tensors its shape comes from, not on its input.
+                        foreach (int tensor in replacement.inputs) {
+                            if (!_dependents.TryGetValue(tensor, out var all)) {
+                                _dependents[tensor] = all = new List<int>();
+                            }
+                            all.Add(i);
+                        }
+                        _dataInputs[i] = Array.Empty<int>();
+                        continue;
+                    }
                     for (int slot = 0; slot < layer.inputs.Length; slot++) {
                         int tensor = layer.inputs[slot];
                         if (tensor >= 0) {
@@ -481,7 +518,8 @@ namespace Doji.AI.Fusion {
             /// Whether only CPU reads (shape inputs) read <paramref name="output"/>: it has no data readers but has
             /// readers, so it must still be written.
             /// </summary>
-            private bool ReadOnCpuOnly(int output) => !_readers.ContainsKey(output) && _graph.Readers(output).Count > 0;
+            private bool ReadOnCpuOnly(int output) => !_readers.ContainsKey(output) &&
+                _graph.Readers(output).Any(r => !(_position.TryGetValue(r.layer, out int i) && _shapeThroughs.ContainsKey(i)));
 
             /// <summary>
             /// The bytes a set of layers reads and writes: each output once, and of each input what its readers in the
@@ -612,6 +650,7 @@ namespace Doji.AI.Fusion {
                     LayerBytes = layerBytes,
                     UnknownShapes = tensors.Count(t => _sizes.Elements(t) < 0),
                     Sizes = _sizes,
+                    ShapeThroughs = _shapeThroughs.ToDictionary(p => (Layer)_layers[p.Key], p => p.Value),
                 };
             }
         }

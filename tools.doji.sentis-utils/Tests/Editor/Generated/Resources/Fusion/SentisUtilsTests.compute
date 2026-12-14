@@ -8,7 +8,6 @@
 #pragma kernel K_2b99b1a77f093dc0
 #pragma kernel K_dfd4d998fec5ee11
 #pragma kernel K_74ed98c5ea98760d
-#pragma kernel K_380970c6473e7845
 #pragma kernel K_57db9a0d394cb87c
 #pragma kernel K_745fe9c8bb7ae072
 #pragma kernel K_0bab32bb7a272897
@@ -30,7 +29,7 @@
 #pragma kernel K_e55472973443afb2
 #pragma kernel K_cc742f96f9b8d48b
 #pragma kernel K_b3189085691d8875
-#pragma kernel K_215781d24da34809
+#pragma kernel K_869b1b49181d6f43
 #pragma kernel K_dbae11b60ec91c78
 #pragma kernel K_374c127fd1127e45
 #pragma kernel K_b36164c68b7c370a
@@ -514,18 +513,6 @@ void K_74ed98c5ea98760d(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadI
             O0[i] = exp(v - m) / sum;
         }
     }
-}
-
-// e5|1|-|Swish 0 3f800000 00000000|-|1|F/F
-[numthreads(256, 1, 1)]
-void K_380970c6473e7845(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
-{
-    uint i = (group.y * GroupsX + group.x) * 256 + thread.x;
-    if (i >= Length)
-        return;
-    float r0 = X0[i];
-    float r1 = r0 / (1.0f + exp(-(asfloat(0x3f800000u) * r0)));
-    O0[i] = r1;
 }
 
 // e5|1|-|Tanh 0;ScalarMad 1 40000000 00000000|Max 2 -1 -1 00000000|3|F/R
@@ -2465,9 +2452,9 @@ void K_b3189085691d8875(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadI
     O0[i] = r5;
 }
 
-// e5|4|-,-,-,-|Add 0 1|InstanceNorm 4 2 3 358637bd|4,5|FFBB/FR
+// e5|4|-,-,-,-|Add 0 1;RowValue;Swish 5 3f800000 00000000|InstanceNorm 4 2 3 358637bd|6|FFBB/F
 [numthreads(256, 1, 1)]
-void K_215781d24da34809(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+void K_869b1b49181d6f43(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
     if (Chunks > 1)
     {
@@ -2523,7 +2510,6 @@ void K_215781d24da34809(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadI
                 float r2 = X2[o2];
                 float r3 = X3[o3];
                 float r4 = r0 + r1;
-                O0[i] = r4;
                 float v = r4;
                 acc += v;
                 acc2 += v * v;
@@ -2577,7 +2563,9 @@ void K_215781d24da34809(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadI
             float r3 = X3[o3];
             float r4 = r0 + r1;
             float v = r4;
-            O1[i] = r2 * ((v - mean) / den) + r3;
+            float r5 = r2 * ((v - mean) / den) + r3;
+            float r6 = r5 / (1.0f + exp(-(asfloat(0x3f800000u) * r5)));
+            O0[i] = r6;
         }
         return;
     }
@@ -2630,7 +2618,6 @@ void K_215781d24da34809(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadI
         float r2 = X2[o2];
         float r3 = X3[o3];
         float r4 = r0 + r1;
-        O0[i] = r4;
         float v = r4;
         if (cached)
             FusedRow[c] = v;
@@ -2671,7 +2658,9 @@ void K_215781d24da34809(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadI
             float r3 = X3[o3];
             float r4 = r0 + r1;
             float v = FusedRow[c];
-            O1[i] = r2 * ((v - mean) / den) + r3;
+            float r5 = r2 * ((v - mean) / den) + r3;
+            float r6 = r5 / (1.0f + exp(-(asfloat(0x3f800000u) * r5)));
+            O0[i] = r6;
         }
         else
         {
@@ -2701,7 +2690,9 @@ void K_215781d24da34809(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadI
             float r3 = X3[o3];
             float r4 = r0 + r1;
             float v = r4;
-            O1[i] = r2 * ((v - mean) / den) + r3;
+            float r5 = r2 * ((v - mean) / den) + r3;
+            float r6 = r5 / (1.0f + exp(-(asfloat(0x3f800000u) * r5)));
+            O0[i] = r6;
         }
     }
 }
