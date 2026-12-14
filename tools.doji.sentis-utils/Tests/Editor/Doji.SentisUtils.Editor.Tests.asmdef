@@ -3,6 +3,7 @@
     "rootNamespace": "",
     "references": [
         "GUID:63a57c8b658089e49a173b0f0c4870a7",
+        "GUID:9a9be325188f03b488b3cc911c32a3bc",
         "UnityEngine.TestRunner",
         "UnityEditor.TestRunner"
     ],

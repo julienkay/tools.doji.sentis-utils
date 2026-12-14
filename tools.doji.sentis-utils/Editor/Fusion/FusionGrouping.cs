@@ -1,0 +1,566 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using Unity.InferenceEngine;
+using L = Unity.InferenceEngine.Layers;
+
+namespace Doji.AI.Fusion {
+
+    /// <summary>The limits of <see cref="FusionGrouping.Plan"/>.</summary>
+    public sealed class FusionOptions {
+
+        /// <summary>
+        /// The most distinct input tensors of one group: each one is a buffer that the kernel binds.
+        /// </summary>
+        public int MaxInputs { get; set; } = 16;
+
+        /// <summary>
+        /// The most work a group may repeat, in simple operations per value it writes. A value is computed again when
+        /// two readers in the group read it at different positions, or in each pass of a closing reduction. A merge
+        /// that goes over this is refused, as XLA refuses to duplicate a producer too often.
+        /// </summary>
+        public double RecomputeBudget { get; set; } = 8;
+
+        /// <summary>
+        /// Also fuse elementwise layers after a closing row normalization (Softmax, RMSNormalization,
+        /// LayerNormalization), as the hand-fused <c>GatedAddRMSNorm</c> applies the scale and shift after its norm.
+        /// The plan's base rule (false) ends a group at its reduction.
+        /// </summary>
+        public bool NormEpilogue { get; set; }
+    }
+
+    /// <summary>
+    /// One group of layers that a generated kernel would run as one: connected elementwise and layout layers, and at
+    /// most one closing reduction over the last axis.
+    /// </summary>
+    public sealed class FusionGroup {
+
+        /// <summary>The layers, in the order of the model.</summary>
+        public IReadOnlyList<Layer> Layers { get; internal set; }
+
+        /// <summary>The closing reduction, or null.</summary>
+        public Layer Reduction { get; internal set; }
+
+        /// <summary>The tensors the group reads that it does not compute: model inputs, constants, other layers' outputs.</summary>
+        public IReadOnlyList<int> Inputs { get; internal set; }
+
+        /// <summary>
+        /// The tensors the group writes: model outputs, tensors that a layer outside the group reads, and tensors no
+        /// layer reads. More than one makes a multi-output kernel.
+        /// </summary>
+        public IReadOnlyList<int> Outputs { get; internal set; }
+
+        /// <summary>The bytes that the layers of the group read and write when each runs alone.</summary>
+        public long BytesUnfused { get; internal set; }
+
+        /// <summary>The bytes that the group reads and writes as one kernel: its inputs once, its outputs once.</summary>
+        public long BytesFused { get; internal set; }
+
+        /// <summary>The layer types of the group, sorted by name, with a count where a type repeats: "Add, Mul x2, Reshape".</summary>
+        public string Signature { get; internal set; }
+
+        public override string ToString() => $"{Layers.Count} layers ({Signature}), {Inputs.Count} in, {Outputs.Count} out";
+    }
+
+    /// <summary>The groups of a model and the class of each layer.</summary>
+    public sealed class FusionPlan {
+
+        /// <summary>Every layer of the model, unwrapped from <c>ZeroCopyView</c>, in order.</summary>
+        public IReadOnlyList<Layer> Layers { get; internal set; }
+
+        /// <summary>The class of each layer of <see cref="Layers"/>.</summary>
+        public IReadOnlyList<OpClass> Classes { get; internal set; }
+
+        /// <summary>
+        /// The groups of two or more layers. A fusible layer that is in none of them stays one kernel of its own.
+        /// </summary>
+        public IReadOnlyList<FusionGroup> Groups { get; internal set; }
+
+        /// <summary>The bytes each layer of <see cref="Layers"/> reads and writes when it runs alone.</summary>
+        public IReadOnlyList<long> LayerBytes { get; internal set; }
+
+        /// <summary>The number of tensors whose shape inference gave no concrete shape. Their bytes count as 0.</summary>
+        public int UnknownShapes { get; internal set; }
+
+        /// <summary>The group that holds <paramref name="layer"/>, or null.</summary>
+        public FusionGroup GroupOf(Layer layer) {
+            layer = Unity.InferenceEngine.Layers.ZeroCopyView.Unwrap(layer);
+            return Groups.FirstOrDefault(g => g.Layers.Contains(layer));
+        }
+    }
+
+    /// <summary>
+    /// Finds the groups of layers of a model that one generated kernel could run: phase 1 of the fusion compiler,
+    /// which only counts and estimates, and changes nothing.
+    /// </summary>
+    /// <remarks>
+    /// <para>The rules, after TVM and XLA:</para>
+    /// <list type="bullet">
+    /// <item>Elementwise and layout layers (<see cref="OpClass"/>) join the group of the layer that produces their
+    /// input, along data inputs only (not the shape inputs that a layer reads on the CPU).</item>
+    /// <item>A reduction over the last axis (Reduce* with axes {-1}, Softmax and LogSoftmax on the last axis,
+    /// RMSNormalization, LayerNormalization) can close a group: it joins the group of its data input. A group holds
+    /// at most one. With <see cref="FusionOptions.NormEpilogue"/>, elementwise layers of the same size after a row
+    /// normalization join too.</item>
+    /// <item>A broadcast edge is not merged: an elementwise layer or an Expand whose output is larger than the input
+    /// would compute the small producer once per output value. The small tensor stays its own group.</item>
+    /// <item>A merge is refused if it would make a cycle (a path out of the group and back in), if the group would
+    /// read more than <see cref="FusionOptions.MaxInputs"/> tensors, if the bytes moved would grow, or if the
+    /// repeated work would pass <see cref="FusionOptions.RecomputeBudget"/>.</item>
+    /// <item>A tensor that a layer outside the group reads is an extra output of the group.</item>
+    /// </list>
+    /// <para>Bytes are estimates: each layer alone reads each data input once and writes each output once; a group
+    /// reads each of its inputs once (broadcast inputs from cache) and writes each output once.</para>
+    /// </remarks>
+    public static class FusionGrouping {
+
+        /// <summary>
+        /// Groups the layers of <paramref name="model"/>. The model is not changed.
+        /// </summary>
+        /// <param name="model">The model, with <c>ZeroCopyView</c> layers or without.</param>
+        /// <param name="inputShapes">The concrete shape of each input by name, for the bytes; inputs not named keep
+        /// the model's shape.</param>
+        /// <param name="options">The limits, or null for the defaults.</param>
+        public static FusionPlan Plan(Model model, IReadOnlyDictionary<string, TensorShape> inputShapes = null, FusionOptions options = null) {
+            return new Planner(model, inputShapes, options ?? new FusionOptions()).Run();
+        }
+
+        private sealed class Planner {
+
+            private readonly FusionOptions _options;
+            private readonly TensorSizes _sizes;
+            private readonly GraphIndex _graph;
+            private readonly Layer[] _layers;
+            private readonly Dictionary<Layer, int> _position = new();
+            private readonly OpClass[] _class;
+            private readonly int[][] _dataInputs;
+            /// <summary>The data readers of each tensor: layer position and input slot.</summary>
+            private readonly Dictionary<int, List<(int node, int slot)>> _readers = new();
+            private readonly Dictionary<int, int> _producer = new();
+
+            /// <summary>The group of each layer: a representative layer position (union-find).</summary>
+            private readonly int[] _parent;
+            private readonly Dictionary<int, List<int>> _members = new();
+            /// <summary>The closing reduction of each group, by representative; -1 for none.</summary>
+            private readonly Dictionary<int, int> _reduction = new();
+            /// <summary>Layers after the closing reduction of their group (its epilogue).</summary>
+            private readonly HashSet<int> _epilogue = new();
+
+            public Planner(Model model, IReadOnlyDictionary<string, TensorShape> inputShapes, FusionOptions options) {
+                _options = options;
+                _sizes = new TensorSizes(model, inputShapes);
+                _graph = new GraphIndex(model);
+                _layers = model.layers.Select(Unity.InferenceEngine.Layers.ZeroCopyView.Unwrap).ToArray();
+                _class = new OpClass[_layers.Length];
+                _dataInputs = new int[_layers.Length][];
+                _parent = new int[_layers.Length];
+                for (int i = 0; i < _layers.Length; i++) {
+                    _position[_layers[i]] = i;
+                    _parent[i] = i;
+                    _members[i] = new List<int> { i };
+                    _reduction[i] = -1;
+                    foreach (int output in _layers[i].outputs) {
+                        if (output >= 0) {
+                            _producer[output] = i;
+                        }
+                    }
+                }
+                for (int i = 0; i < _layers.Length; i++) {
+                    var layer = _layers[i];
+                    var inputs = new List<int>();
+                    for (int slot = 0; slot < layer.inputs.Length; slot++) {
+                        int tensor = layer.inputs[slot];
+                        if (tensor < 0 || layer.IsInputCPURead(slot) || layer.IsInputNoDataDependency(slot)) {
+                            continue;
+                        }
+                        inputs.Add(tensor);
+                        if (!_readers.TryGetValue(tensor, out var list)) {
+                            _readers[tensor] = list = new List<(int, int)>();
+                        }
+                        list.Add((i, slot));
+                    }
+                    _dataInputs[i] = inputs.Distinct().ToArray();
+                }
+                Classify();
+                for (int i = 0; i < _layers.Length; i++) {
+                    if (_class[i] == OpClass.Reduction && IsClosingReduction(i)) {
+                        _reduction[i] = i;
+                    }
+                }
+            }
+
+            /// <summary>
+            /// Sets <see cref="_class"/>: the class of each layer, and <see cref="OpClass.ShapeComputation"/> for a
+            /// layer whose outputs only CPU reads (shape inputs) or other shape computations read.
+            /// </summary>
+            private void Classify() {
+                var shapeTensor = new HashSet<int>();
+                for (int i = _layers.Length - 1; i >= 0; i--) {
+                    var layer = _layers[i];
+                    _class[i] = OpClasses.Classify(layer);
+                    bool allShape = layer.outputs.Length > 0;
+                    foreach (int output in layer.outputs) {
+                        allShape &= output >= 0 && IsShapeTensor(output, shapeTensor);
+                    }
+                    if (_class[i] == OpClass.ShapeComputation || allShape) {
+                        _class[i] = OpClass.ShapeComputation;
+                        foreach (int output in layer.outputs) {
+                            if (output >= 0) {
+                                shapeTensor.Add(output);
+                            }
+                        }
+                    }
+                }
+            }
+
+            private bool IsShapeTensor(int tensor, HashSet<int> shapeTensor) {
+                if (_graph.IsOutput(tensor)) {
+                    return false;
+                }
+                var readers = _graph.Readers(tensor);
+                if (readers.Count == 0) {
+                    return false;
+                }
+                foreach (var (reader, slot) in readers) {
+                    bool cpu = reader.IsInputCPURead(slot) || reader.IsInputNoDataDependency(slot);
+                    bool shapeReader = reader.outputs.Length > 0 && reader.outputs.All(o => o >= 0 && shapeTensor.Contains(o));
+                    if (!cpu && !shapeReader) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            public FusionPlan Run() {
+                for (int c = 0; c < _layers.Length; c++) {
+                    var cls = _class[c];
+                    if (cls is not (OpClass.Elementwise or OpClass.Layout or OpClass.Reduction)) {
+                        continue;
+                    }
+                    if (cls == OpClass.Reduction && _reduction[c] != c) {
+                        continue;
+                    }
+                    foreach (int tensor in _dataInputs[c]) {
+                        if (_producer.TryGetValue(tensor, out int p)) {
+                            TryMerge(p, c, tensor);
+                        }
+                    }
+                }
+                return BuildPlan();
+            }
+
+            private int Find(int i) {
+                while (_parent[i] != i) {
+                    _parent[i] = _parent[_parent[i]];
+                    i = _parent[i];
+                }
+                return i;
+            }
+
+            private bool Fusible(int node) => _class[node] is OpClass.Elementwise or OpClass.Layout;
+
+            /// <summary>Whether the reduction at <paramref name="node"/> reduces over the last axis only.</summary>
+            private bool IsClosingReduction(int node) {
+                var layer = _layers[node];
+                switch (layer) {
+                    case L.RMSNormalization or L.LayerNormalization:
+                        return true;
+                    case L.Softmax softmax:
+                        return IsLastAxis(softmax.axis, layer.inputs[0]);
+                    case L.LogSoftmax logSoftmax:
+                        return IsLastAxis(logSoftmax.axis, layer.inputs[0]);
+                }
+                if (!OpClasses.IsReduce(layer) || layer.inputs.Length < 2 || !_sizes.TryGetInts(layer.inputs[1], out var axes)) {
+                    return false;
+                }
+                return axes.Length == 1 && IsLastAxis(axes[0], layer.inputs[0]);
+            }
+
+            private bool IsLastAxis(int axis, int tensor) {
+                int rank = _sizes.Rank(tensor);
+                return axis == -1 || rank > 0 && axis == rank - 1;
+            }
+
+            private long OutputElements(int node) {
+                long sum = 0;
+                foreach (int output in _layers[node].outputs) {
+                    long n = _sizes.Elements(output);
+                    if (n < 0) {
+                        return -1;
+                    }
+                    sum += n;
+                }
+                return sum;
+            }
+
+            /// <summary>
+            /// Merges the group of producer <paramref name="p"/> with the group of consumer <paramref name="c"/>,
+            /// which reads <paramref name="tensor"/> of <paramref name="p"/>, if the rules allow it.
+            /// </summary>
+            private void TryMerge(int p, int c, int tensor) {
+                int gp = Find(p), gc = Find(c);
+                if (gp == gc) {
+                    return;
+                }
+                // The producer is fusible, or it is the closing reduction of its group (an epilogue edge).
+                bool producerIsReduction = _class[p] == OpClass.Reduction;
+                if (!Fusible(p) && !(producerIsReduction && _reduction[gp] == p)) {
+                    return;
+                }
+                long n = _sizes.Elements(tensor), nOut = OutputElements(c);
+                if (n < 0 || nOut < 0) {
+                    return;
+                }
+
+                // The consumer's side of the edge.
+                var consumer = _layers[c];
+                if (_class[c] == OpClass.Reduction) {
+                    // A closing reduction joins the group of its data input 0 only; the scale and bias stay inputs.
+                    if (consumer.inputs[0] != tensor || _reduction[gp] >= 0 || _reduction[gc] >= 0 && _reduction[gc] != c) {
+                        return;
+                    }
+                } else if (_class[c] == OpClass.Elementwise) {
+                    if (n != nOut) {
+                        return; // broadcast: the producer would run once per output value
+                    }
+                } else if (OpClasses.Replicates(consumer) && n < nOut) {
+                    return;
+                }
+
+                // Epilogue: the consumer reads the reduction or a layer after it.
+                bool epilogue = (_reduction[gp] >= 0 && (_reduction[gp] == p || _epilogue.Contains(p)));
+                if (epilogue) {
+                    int r = _reduction[gp];
+                    if (!_options.NormEpilogue || !OpClasses.IsRowNormalization(_layers[r]) || _class[c] != OpClass.Elementwise ||
+                        n != nOut || nOut != OutputElements(r)) {
+                        return;
+                    }
+                }
+                if (producerIsReduction && !epilogue) {
+                    return;
+                }
+                if (_reduction[gp] >= 0 && _reduction[gc] >= 0) {
+                    return;
+                }
+
+                var merged = _members[gp].Concat(_members[gc]).OrderBy(i => i).ToList();
+                var mergedSet = new HashSet<int>(merged);
+                if (MakesCycle(mergedSet, merged[merged.Count - 1])) {
+                    return;
+                }
+                var (inputs, outputs) = Boundary(mergedSet);
+                if (inputs.Count > _options.MaxInputs) {
+                    return;
+                }
+                long fused = Bytes(inputs, outputs);
+                var (pIn, pOut) = Boundary(new HashSet<int>(_members[gp]));
+                var (cIn, cOut) = Boundary(new HashSet<int>(_members[gc]));
+                if (fused > Bytes(pIn, pOut) + Bytes(cIn, cOut)) {
+                    return;
+                }
+                int reduction = Math.Max(_reduction[gp], _reduction[gc]);
+                if (Recompute(merged, mergedSet, outputs) > _options.RecomputeBudget * WrittenElements(outputs)) {
+                    return;
+                }
+
+                // Merge gc into gp.
+                _parent[gc] = gp;
+                _members[gp] = merged;
+                _members.Remove(gc);
+                _reduction[gp] = reduction;
+                _reduction.Remove(gc);
+                if (epilogue) {
+                    _epilogue.Add(c);
+                }
+            }
+
+            /// <summary>
+            /// Whether a path leaves the group <paramref name="members"/> and comes back into it, so one kernel could
+            /// not run it. Layers are in topological order, so the search stops at the last member.
+            /// </summary>
+            private bool MakesCycle(HashSet<int> members, int last) {
+                var stack = new Stack<int>();
+                var seen = new HashSet<int>();
+                foreach (int m in members) {
+                    foreach (int output in _layers[m].outputs) {
+                        if (output < 0 || !_readers.TryGetValue(output, out var readers)) {
+                            continue;
+                        }
+                        foreach (var (reader, _) in readers) {
+                            if (!members.Contains(reader) && reader < last && seen.Add(reader)) {
+                                stack.Push(reader);
+                            }
+                        }
+                    }
+                }
+                while (stack.Count > 0) {
+                    int node = stack.Pop();
+                    foreach (int output in _layers[node].outputs) {
+                        if (output < 0 || !_readers.TryGetValue(output, out var readers)) {
+                            continue;
+                        }
+                        foreach (var (reader, _) in readers) {
+                            if (members.Contains(reader)) {
+                                return true;
+                            }
+                            if (reader < last && seen.Add(reader)) {
+                                stack.Push(reader);
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
+
+            /// <summary>The input tensors and the written tensors of a set of layers.</summary>
+            private (List<int> inputs, List<int> outputs) Boundary(HashSet<int> members) {
+                var inputs = new List<int>();
+                var outputs = new List<int>();
+                var seen = new HashSet<int>();
+                foreach (int m in members.OrderBy(i => i)) {
+                    foreach (int tensor in _dataInputs[m]) {
+                        if ((!_producer.TryGetValue(tensor, out int p) || !members.Contains(p)) && seen.Add(tensor)) {
+                            inputs.Add(tensor);
+                        }
+                    }
+                    foreach (int output in _layers[m].outputs) {
+                        if (output < 0) {
+                            continue;
+                        }
+                        bool written = _graph.IsOutput(output) || !_readers.TryGetValue(output, out var readers) ||
+                            readers.Any(r => !members.Contains(r.node)) || ReadOnCpuOnly(output);
+                        if (written) {
+                            outputs.Add(output);
+                        }
+                    }
+                }
+                return (inputs, outputs);
+            }
+
+            /// <summary>
+            /// Whether only CPU reads (shape inputs) read <paramref name="output"/>: it has no data readers but has
+            /// readers, so it must still be written.
+            /// </summary>
+            private bool ReadOnCpuOnly(int output) => !_readers.ContainsKey(output) && _graph.Readers(output).Count > 0;
+
+            private long Bytes(List<int> inputs, List<int> outputs) {
+                long sum = 0;
+                foreach (int t in inputs) {
+                    sum += _sizes.Bytes(t);
+                }
+                foreach (int t in outputs) {
+                    sum += _sizes.Bytes(t);
+                }
+                return sum;
+            }
+
+            private long WrittenElements(List<int> outputs) {
+                long sum = 0;
+                foreach (int t in outputs) {
+                    sum += Math.Max(0, _sizes.Elements(t));
+                }
+                return Math.Max(1, sum);
+            }
+
+            /// <summary>
+            /// The work the merged group repeats: for each layer, the values it computes beyond its own size, times
+            /// its cost. A value read at the same position by elementwise readers of its size is computed once per
+            /// position; otherwise each reader pulls its own copy, and a closing reduction pulls one per pass.
+            /// </summary>
+            private double Recompute(List<int> members, HashSet<int> set, List<int> outputs) {
+                var written = new HashSet<int>(outputs);
+                var evaluations = new Dictionary<int, double>();
+                double extra = 0;
+                for (int k = members.Count - 1; k >= 0; k--) {
+                    int m = members[k];
+                    double total = 0;
+                    foreach (int output in _layers[m].outputs) {
+                        if (output < 0) {
+                            continue;
+                        }
+                        long n = Math.Max(0, _sizes.Elements(output));
+                        var demands = new List<double>();
+                        bool sameIndex = true;
+                        if (_readers.TryGetValue(output, out var readers)) {
+                            foreach (var (reader, _) in readers) {
+                                if (!set.Contains(reader)) {
+                                    continue;
+                                }
+                                double demand;
+                                if (_class[reader] == OpClass.Reduction) {
+                                    demand = OpClasses.Passes(_layers[reader]) * (double)n;
+                                    sameIndex = false;
+                                } else if (_layers[reader] is L.Concat) {
+                                    demand = evaluations[reader] * n / Math.Max(1, OutputElements(reader));
+                                    sameIndex = false;
+                                } else {
+                                    demand = evaluations[reader];
+                                    sameIndex &= _class[reader] == OpClass.Elementwise && OutputElements(reader) == n;
+                                }
+                                demands.Add(demand);
+                            }
+                        }
+                        double pulled = demands.Count == 0 ? 0 : sameIndex ? demands.Max() : demands.Sum();
+                        total += Math.Max(pulled, written.Contains(output) ? n : 0);
+                    }
+                    evaluations[m] = Math.Max(total, 0);
+                    long own = Math.Max(0, OutputElements(m));
+                    if (_class[m] != OpClass.Reduction && evaluations[m] > own) {
+                        extra += (evaluations[m] - own) * OpClasses.Cost(_layers[m]);
+                    }
+                    if (_class[m] == OpClass.Reduction) {
+                        evaluations[m] = own;
+                    }
+                }
+                return extra;
+            }
+
+            private FusionPlan BuildPlan() {
+                var layerBytes = new long[_layers.Length];
+                for (int i = 0; i < _layers.Length; i++) {
+                    var (inputs, outputs) = Boundary(new HashSet<int> { i });
+                    layerBytes[i] = Bytes(inputs, outputs);
+                }
+                var groups = new List<FusionGroup>();
+                foreach (var (root, members) in _members.OrderBy(kv => kv.Value[0])) {
+                    if (members.Count < 2) {
+                        continue;
+                    }
+                    var set = new HashSet<int>(members);
+                    var (inputs, outputs) = Boundary(set);
+                    var layers = members.Select(i => _layers[i]).ToList();
+                    groups.Add(new FusionGroup {
+                        Layers = layers,
+                        Reduction = _reduction[root] >= 0 ? _layers[_reduction[root]] : null,
+                        Inputs = inputs,
+                        Outputs = outputs,
+                        BytesUnfused = members.Sum(i => layerBytes[i]),
+                        BytesFused = Bytes(inputs, outputs),
+                        Signature = Signature(layers),
+                    });
+                }
+                var tensors = new HashSet<int>();
+                foreach (var layer in _layers) {
+                    foreach (int t in layer.outputs) {
+                        if (t >= 0) {
+                            tensors.Add(t);
+                        }
+                    }
+                }
+                return new FusionPlan {
+                    Layers = _layers,
+                    Classes = _class,
+                    Groups = groups,
+                    LayerBytes = layerBytes,
+                    UnknownShapes = tensors.Count(t => _sizes.Elements(t) < 0),
+                };
+            }
+        }
+
+        /// <summary>The layer types of <paramref name="layers"/>, sorted, with a count where one repeats.</summary>
+        internal static string Signature(IEnumerable<Layer> layers) {
+            return string.Join(", ", layers.GroupBy(l => l.GetType().Name).OrderBy(g => g.Key, StringComparer.Ordinal)
+                .Select(g => g.Count() == 1 ? g.Key : $"{g.Key} x{g.Count()}"));
+        }
+    }
+}
