@@ -57,7 +57,7 @@ Decode runs hundreds of small layers per token, so the number of layers matters 
 | Free activations of a worker kept for later | `WorkerUtils.TryReleaseActivations` | [FittedModelStorage](fitted-model-storage.md) |
 | TopK over a long row with a large k (keypoint selection, top-k of a score map) | `RadixTopK.Apply`, `ModelFile.UseRadixTopK`: Inference Engine's GPU TopK runs one thread per row and can take seconds | [RadixTopK](radix-topk.md) |
 | Upload many weights in batch mode or one long step | `GpuUpload` (`ModelFile.CreateWorker` uses it) | [GpuUpload](gpu-upload.md) |
-| Many elementwise layers in a row, with Reshape, Transpose, Slice, Concat or Gather between them, optionally ending in RMSNorm, LayerNorm, Softmax, ReduceSum or ReduceMean over the last axis, or in InstanceNorm or a GroupNorm built from ops (prototype, not in `ModelOptimizations`) | `ElementwiseFusion.Apply` after all other edits, kernels from `FusionCodegen` in the package that ships the model (without them, a Burst interpreter on the CPU) | [Elementwise fusion](elementwise-fusion.md) |
+| Many elementwise layers in a row, with Reshape, Transpose, Slice, Concat or Gather between them, optionally ending in RMSNorm, LayerNorm, Softmax, ReduceSum or ReduceMean over the last axis, or in InstanceNorm or a GroupNorm built from ops, and a PRelu even alone, between two convolutions (prototype, not in `ModelOptimizations`) | `ElementwiseFusion.Apply` after all other edits, kernels from `FusionCodegen` in the package that ships the model (without them, a Burst interpreter on the CPU) | [Elementwise fusion](elementwise-fusion.md) |
 
 ## Order of graph edits
 
