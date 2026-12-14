@@ -21,7 +21,7 @@ namespace Doji.AI {
     /// </summary>
     /// <remarks>
     /// The order: attention, <see cref="Attention.UseUpdateCache"/>, <see cref="HalfPrecision.Apply"/>,
-    /// <see cref="FunctionalResize.UseFastResize"/>, <see cref="Doji.AI.WinogradConv.Apply"/>, <see cref="Doji.AI.NarrowConv.Apply"/>, <see cref="Doji.AI.LargeConv.Apply"/>, <see cref="Doji.AI.RadixTopK.Apply"/>, <see cref="Doji.AI.ZeroCopyReshape.Apply"/>. UpdateCache looks
+    /// <see cref="FunctionalResize.UseFastResize"/>, <see cref="Doji.AI.WinogradConv.Apply"/>, <see cref="Doji.AI.NarrowConv.Apply"/>, <see cref="Doji.AI.LargeConv.Apply"/>, <see cref="Doji.AI.LargeTranspose.Apply"/>, <see cref="Doji.AI.RadixTopK.Apply"/>, <see cref="Doji.AI.ZeroCopyReshape.Apply"/>. UpdateCache looks
     /// for a Concat that reads a cache input, and HalfPrecision puts a cast between the two, so UpdateCache goes first.
     /// Do not save the model afterwards with <c>ModelWriter.Save</c>.
     /// </remarks>
@@ -56,6 +56,9 @@ namespace Doji.AI {
 
         /// <summary>Let the Conv and ConvTranspose layers run on the GPU at any output size (<see cref="Doji.AI.LargeConv"/>).</summary>
         public bool LargeConv { get; set; }
+
+        /// <summary>Let the Transpose layers run on the GPU at any size (<see cref="Doji.AI.LargeTranspose"/>).</summary>
+        public bool LargeTranspose { get; set; }
 
         /// <summary>Run the TopK layers with a parallel GPU kernel (<see cref="Doji.AI.RadixTopK"/>).</summary>
         public bool RadixTopK { get; set; }
@@ -92,6 +95,9 @@ namespace Doji.AI {
             if (LargeConv) {
                 result.Convs = Doji.AI.LargeConv.Apply(model);
             }
+            if (LargeTranspose) {
+                result.Transposes = Doji.AI.LargeTranspose.Apply(model);
+            }
             if (RadixTopK) {
                 result.TopKs = Doji.AI.RadixTopK.Apply(model);
             }
@@ -120,10 +126,12 @@ namespace Doji.AI {
         public int NarrowConvs;
         /// <summary>3 x 3 Conv layers replaced with Winograd.</summary>
         public int WinogradConvs;
+        /// <summary>Transpose layers replaced.</summary>
+        public int Transposes;
         /// <summary>TopK layers replaced.</summary>
         public int TopKs;
 
         public override string ToString() =>
-            $"attentions {Attentions}, cache updates {CacheUpdates}, half precision {HalfPrecision}, resizes {Resizes}, winograd convs {WinogradConvs}, narrow convs {NarrowConvs}, convs {Convs}, topks {TopKs}, zero-copy views {ZeroCopyViews}";
+            $"attentions {Attentions}, cache updates {CacheUpdates}, half precision {HalfPrecision}, resizes {Resizes}, winograd convs {WinogradConvs}, narrow convs {NarrowConvs}, convs {Convs}, transposes {Transposes}, topks {TopKs}, zero-copy views {ZeroCopyViews}";
     }
 }

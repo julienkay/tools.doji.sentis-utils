@@ -1,0 +1,34 @@
+#pragma kernel Transpose2D
+
+// LargeTranspose of sentis-utils: the Transpose2D kernel of Inference Engine 2.6.1 (CopyOps.compute), dispatched in
+// parts of at most 65535 thread groups per axis. The only change: GroupOffset is added to the thread group index.
+// The values are copied as 32-bit words, so any 32-bit data type works.
+
+StructuredBuffer<uint> Xptr;
+RWStructuredBuffer<uint> Optr;
+uint X_width, X_height;
+uint2 GroupOffset;
+
+#define BLOCK_DIM 16
+
+groupshared uint LDS_BLOCK[BLOCK_DIM][BLOCK_DIM + 1];
+
+[numthreads(BLOCK_DIM, BLOCK_DIM, 1)]
+void Transpose2D(uint3 groupThreadID : SV_GroupThreadID, uint3 dispatchGroupID : SV_GroupID)
+{
+    uint2 groupID = dispatchGroupID.xy + GroupOffset;
+    uint x = groupID.x * BLOCK_DIM + groupThreadID.x;
+    uint y = groupID.y * BLOCK_DIM + groupThreadID.y;
+
+    LDS_BLOCK[groupThreadID.y][groupThreadID.x] = (x < X_width && y < X_height) ? Xptr[y * X_width + x] : 0;
+
+    GroupMemoryBarrierWithGroupSync();
+
+    x = groupID.y * BLOCK_DIM + groupThreadID.x;
+    y = groupID.x * BLOCK_DIM + groupThreadID.y;
+
+    if (x < X_height && y < X_width)
+    {
+        Optr[y * X_height + x] = LDS_BLOCK[groupThreadID.x][groupThreadID.y];
+    }
+}

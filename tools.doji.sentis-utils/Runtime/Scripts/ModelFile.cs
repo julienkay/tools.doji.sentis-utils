@@ -207,6 +207,16 @@ namespace Doji.AI {
         }
 
         /// <summary>
+        /// Lets the Transpose layers of the workers created after this run on the GPU at any size, as
+        /// <see cref="LargeTranspose.Apply"/> does.
+        /// </summary>
+        /// <returns>The number of replaced layers.</returns>
+        public int UseLargeTranspose() {
+            ThrowIfDisposed();
+            return LargeTranspose.Apply(_model);
+        }
+
+        /// <summary>
         /// Runs the TopK layers of the workers created after this with a parallel GPU kernel, as
         /// <see cref="RadixTopK.Apply"/> does.
         /// </summary>
