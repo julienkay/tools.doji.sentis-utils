@@ -227,6 +227,18 @@ namespace Doji.AI.Fusion {
             }
         }
 
+        /// <summary>
+        /// The offset of form <paramref name="slot"/> at position s when positions s to s + n - 1 lie in one run of the
+        /// innermost axis and the form steps by 1 along it, so they are n consecutive values; otherwise -1.
+        /// </summary>
+        private int ContiguousRun(int slot, int s, int n) {
+            int rank = a.Rank;
+            if (rank == 0 || a.Strides[slot * FusedArgs.MaxRank + rank - 1] != 1 || s % a.Dims[rank - 1] + n > a.Dims[rank - 1]) {
+                return -1;
+            }
+            return a.Offset(slot, s);
+        }
+
         /// <summary>The offsets of form <paramref name="slot"/> at positions s to s + n - 1, stepping along the innermost axis.</summary>
         private void Offsets(int slot, int s, int n, int* dst) {
             int rank = a.Rank;
@@ -271,23 +283,10 @@ namespace Doji.AI.Fusion {
                 float* x = (float*)a.Ptr[m];
                 int g = code.Guard[m];
                 byte mode = code.ReadMode[m];
-                if (mode == FusedCode.Strided) {
-                    Offsets(m, s, n, off);
-                }
-                if (g == 0) {
-                    if (mode == FusedCode.Full) {
-                        UnsafeUtility.MemCpy(d, x + s, n * sizeof(float));
-                    } else if (mode == FusedCode.Scalar) {
-                        float v = x[a.Base[m]];
-                        for (int j = 0; j < n; j++) {
-                            d[j] = v;
-                        }
-                    } else {
-                        for (int j = 0; j < n; j++) {
-                            d[j] = x[off[j]];
-                        }
-                    }
-                } else {
+                // A guarded read: where the block lies wholly inside (or outside) its Concat inputs, it reads as an
+                // unguarded one (or is zero).
+                int inCount = n;
+                if (g != 0) {
                     for (int j = 0; j < n; j++) {
                         inside[j] = true;
                     }
@@ -302,11 +301,40 @@ namespace Doji.AI.Fusion {
                             inside[j] &= qc[j] >= lo && qc[j] < hi;
                         }
                     }
+                    inCount = 0;
+                    for (int j = 0; j < n; j++) {
+                        inCount += inside[j] ? 1 : 0;
+                    }
+                }
+                if (inCount == 0) {
+                    UnsafeUtility.MemClear(d, n * sizeof(float));
+                    continue;
+                }
+                int run = mode == FusedCode.Strided ? ContiguousRun(m, s, n) : -1;
+                if (mode == FusedCode.Strided && run < 0) {
+                    Offsets(m, s, n, off);
+                }
+                if (inCount == n) {
+                    if (mode == FusedCode.Full) {
+                        UnsafeUtility.MemCpy(d, x + s, n * sizeof(float));
+                    } else if (run >= 0) {
+                        UnsafeUtility.MemCpy(d, x + run, n * sizeof(float));
+                    } else if (mode == FusedCode.Scalar) {
+                        float v = x[a.Base[m]];
+                        for (int j = 0; j < n; j++) {
+                            d[j] = v;
+                        }
+                    } else {
+                        for (int j = 0; j < n; j++) {
+                            d[j] = x[off[j]];
+                        }
+                    }
+                } else {
                     for (int j = 0; j < n; j++) {
                         if (!inside[j]) {
                             d[j] = 0;
                         } else {
-                            d[j] = mode switch { FusedCode.Full => x[s + j], FusedCode.Scalar => x[a.Base[m]], _ => x[off[j]] };
+                            d[j] = mode switch { FusedCode.Full => x[s + j], FusedCode.Scalar => x[a.Base[m]], _ => run >= 0 ? x[run + j] : x[off[j]] };
                         }
                     }
                 }
@@ -334,8 +362,11 @@ namespace Doji.AI.Fusion {
                 }
                 float* v = regs + code.Output[j] * Width;
                 float* y = (float*)a.Ptr[FusedArgs.MaxInputs + j];
+                int run = mode == FusedCode.Strided ? ContiguousRun(FusedIndexing.OutputSlot + j, s, n) : -1;
                 if (mode == FusedCode.Full) {
                     UnsafeUtility.MemCpy(y + s, v, n * sizeof(float));
+                } else if (run >= 0) {
+                    UnsafeUtility.MemCpy(y + run, v, n * sizeof(float));
                 } else {
                     Offsets(FusedIndexing.OutputSlot + j, s, n, off);
                     for (int t = 0; t < n; t++) {
