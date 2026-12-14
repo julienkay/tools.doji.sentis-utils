@@ -192,7 +192,7 @@ namespace Doji.AI.Fusion {
     internal unsafe struct FusedInterpreterJob : IJobParallelFor {
 
         /// <summary>The positions of one block of the interpreter.</summary>
-        public const int Width = 64;
+        public const int Width = 256;
 
         /// <summary>The longest row kept in memory between the passes of a row reduction.</summary>
         private const int RowCache = 4096;
@@ -281,6 +281,30 @@ namespace Doji.AI.Fusion {
                 return -1;
             }
             return a.Offset(slot, s);
+        }
+
+        /// <summary>
+        /// Whether form <paramref name="slot"/> steps by 1 along an innermost axis of at least 16 values, so that
+        /// <see cref="CopyRuns"/> beats a copy per value.
+        /// </summary>
+        private bool UnitInner(int slot) => a.Rank > 0 && a.Dims[a.Rank - 1] >= 16 && a.Strides[slot * FusedArgs.MaxRank + a.Rank - 1] == 1;
+
+        /// <summary>
+        /// Copies positions s to s + n - 1 between the block <paramref name="block"/> and memory at
+        /// <paramref name="off"/>, one copy per run of the innermost axis, for a form that steps by 1 along it: a block
+        /// that spans several runs (heads of 64 values in a block of 256) needs no copy per value.
+        /// </summary>
+        private void CopyRuns(int s, int n, int* off, float* memory, float* block, bool read) {
+            int inner = a.Dims[a.Rank - 1];
+            for (int j = 0; j < n;) {
+                int len = min(inner - (s + j) % inner, n - j);
+                if (read) {
+                    UnsafeUtility.MemCpy(block + j, memory + off[j], len * sizeof(float));
+                } else {
+                    UnsafeUtility.MemCpy(memory + off[j], block + j, len * sizeof(float));
+                }
+                j += len;
+            }
         }
 
         /// <summary>The offsets of form <paramref name="slot"/> at positions s to s + n - 1, stepping along the innermost axis.</summary>
@@ -467,6 +491,8 @@ namespace Doji.AI.Fusion {
                         for (int j = 0; j < n; j++) {
                             d[j] = v;
                         }
+                    } else if (code.Looked[m] == 0 && UnitInner(m)) {
+                        CopyRuns(s, n, off, x, d, true);
                     } else {
                         for (int j = 0; j < n; j++) {
                             d[j] = x[off[j]];
@@ -528,8 +554,12 @@ namespace Doji.AI.Fusion {
                     UnsafeUtility.MemCpy(y + run, v, n * sizeof(float));
                 } else {
                     Offsets(FusedIndexing.OutputSlot + j, s, n, off);
-                    for (int t = 0; t < n; t++) {
-                        y[off[t]] = v[t];
+                    if (UnitInner(FusedIndexing.OutputSlot + j)) {
+                        CopyRuns(s, n, off, y, v, false);
+                    } else {
+                        for (int t = 0; t < n; t++) {
+                            y[off[t]] = v[t];
+                        }
                     }
                 }
             }
