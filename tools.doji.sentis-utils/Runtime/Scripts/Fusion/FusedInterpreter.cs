@@ -18,7 +18,12 @@ namespace Doji.AI.Fusion {
         /// <summary>The most registers: reads and instructions.</summary>
         public const int MaxRegisters = 208;
 
-        public int InputCount, InstructionCount, OutputCount, ConcatCount;
+        public int InputCount, InstructionCount, OutputCount, ConcatCount, LookupCount, TermCount;
+        /// <summary>The read and the lookup of each lookup term: <see cref="FusedProgram.Terms"/>.</summary>
+        public fixed int TermRead[FusedProgram.MaxTerms];
+        public fixed int TermLookup[FusedProgram.MaxTerms];
+        /// <summary>1 for a read with lookup terms.</summary>
+        public fixed byte Looked[FusedArgs.MaxInputs];
         public fixed byte Op[MaxInstructions];
         public fixed int A[MaxInstructions];
         public fixed int B[MaxInstructions];
@@ -76,6 +81,16 @@ namespace Doji.AI.Fusion {
                 }
             }
             code.ConcatCount = concat;
+            if (program.LookupCount > 0 && program.HasRow) {
+                return false; // the groups keep Gathers out of row reductions
+            }
+            code.LookupCount = program.LookupCount;
+            code.TermCount = program.Terms.Count;
+            for (int t = 0; t < program.Terms.Count; t++) {
+                code.TermRead[t] = program.Terms[t].read;
+                code.TermLookup[t] = program.Terms[t].lookup;
+                code.Looked[program.Terms[t].read] = 1;
+            }
             for (int m = 0; m < program.InputCount; m++) {
                 code.Guard[m] = program.Guards[m];
             }
@@ -161,7 +176,7 @@ namespace Doji.AI.Fusion {
         public void Execute(int index) {
             int registers = code.InputCount + code.InstructionCount;
             var regs = (float*)UnsafeUtility.Malloc(registers * Width * sizeof(float), 16, Allocator.Persistent);
-            int* q = stackalloc int[FusedProgram.MaxConcats * Width];
+            int* q = stackalloc int[(FusedProgram.MaxConcats + FusedProgram.MaxLookups) * Width];
             int* off = stackalloc int[Width];
             if (code.RowKind == (int)FusedReduction.None && UseTiles(a)) {
                 Tile(index, regs, q, off);
@@ -275,6 +290,18 @@ namespace Doji.AI.Fusion {
             for (int c = 0; c < code.ConcatCount; c++) {
                 Offsets(FusedIndexing.ConcatSlot + c, s, n, q + c * Width);
             }
+            // The table value of each lookup, after the Concat positions.
+            int* values = q + FusedProgram.MaxConcats * Width;
+            for (int l = 0; l < code.LookupCount; l++) {
+                int* v = values + l * Width;
+                Offsets(FusedIndexing.LookupSlot + l, s, n, v);
+                int* table = (int*)a.Tables[l];
+                int dim = a.TableDim[l];
+                for (int j = 0; j < n; j++) {
+                    int value = table[v[j]];
+                    v[j] = value < 0 ? value + dim : value;
+                }
+            }
             for (int m = 0; m < code.InputCount; m++) {
                 if (neededOnly && code.Need[m] == 0) {
                     continue;
@@ -310,9 +337,19 @@ namespace Doji.AI.Fusion {
                     UnsafeUtility.MemClear(d, n * sizeof(float));
                     continue;
                 }
-                int run = mode == FusedCode.Strided ? ContiguousRun(m, s, n) : -1;
+                int run = mode == FusedCode.Strided && code.Looked[m] == 0 ? ContiguousRun(m, s, n) : -1;
                 if (mode == FusedCode.Strided && run < 0) {
                     Offsets(m, s, n, off);
+                    for (int t = 0; t < code.TermCount; t++) {
+                        if (code.TermRead[t] != m) {
+                            continue;
+                        }
+                        int stride = a.TermStride[t];
+                        int* v = values + code.TermLookup[t] * Width;
+                        for (int j = 0; j < n; j++) {
+                            off[j] += stride * v[j];
+                        }
+                    }
                 }
                 if (inCount == n) {
                     if (mode == FusedCode.Full) {

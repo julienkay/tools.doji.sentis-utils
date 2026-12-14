@@ -564,6 +564,54 @@ namespace Doji.AI.Editor.Tests {
                 },
             },
             new() {
+                // Crisp's upsample: two Gathers of a band at i / 4 and at the next column, clamped, blended.
+                Name = "UpsampleGather",
+                Shapes = new[] { new TensorShape(6, 16, 3) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(6, 16, 3), "x");
+                    var source = x.Narrow(0, 1, 4);
+                    var left = source.IndexSelect(1, Ints(64, i => i / 4));
+                    var right = source.IndexSelect(1, Ints(64, i => Math.Min(15, i / 4 + 1)));
+                    return graph.Compile(left + (right - left) * 0.375f);
+                },
+            },
+            new() {
+                // Edge addressing over two axes, then a transpose and a reshape of the gathered tile.
+                Name = "ClampedTile",
+                Shapes = new[] { new TensorShape(10, 12, 3) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(10, 12, 3), "x");
+                    var t = x.IndexSelect(0, Ints(14, i => Math.Clamp(i - 2, 0, 9))).IndexSelect(1, Ints(16, i => Math.Clamp(i - 2, 0, 11)));
+                    return graph.Compile(t.Permute(new[] { 2, 0, 1 }).Reshape(new[] { 1, 3, 14, 16 }) * 2f + 1f);
+                },
+            },
+            new() {
+                // Negative indices count from the end; a Narrow between the Gather and its input.
+                Name = "NegativeIndices",
+                Shapes = new[] { new TensorShape(5, 7), new TensorShape(3, 4) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(5, 7), "x");
+                    var y = graph.AddInput<float>(new TensorShape(3, 4), "y");
+                    var picked = x.Narrow(0, 1, 3).IndexSelect(1, F.Constant(new Tensor<int>(new TensorShape(4), new[] { -1, -7, 3, 0 })));
+                    return graph.Compile(F.Exp(picked) * y);
+                },
+            },
+            new() {
+                // A gathered block that three windows read: the Gathers write it in a group of their own.
+                Name = "GatheredWindows",
+                Shapes = new[] { new TensorShape(8, 3) },
+                FusedLayers = 2,
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(8, 3), "x");
+                    var block = x.IndexSelect(0, Ints(10, i => Math.Clamp(i - 1, 0, 7))).IndexSelect(1, Ints(3, i => 2 - i));
+                    return graph.Compile(block.Narrow(0, 0, 8) * 0.25f + block.Narrow(0, 1, 8) * 0.5f + block.Narrow(0, 2, 8) * 0.25f);
+                },
+            },
+            new() {
                 Name = "NotGenerated",
                 Generated = false,
                 Shapes = new[] { Matrix, Matrix },
@@ -575,6 +623,9 @@ namespace Doji.AI.Editor.Tests {
                 },
             },
         };
+
+        private static FunctionalTensor Ints(int count, Func<int, int> value) =>
+            F.Constant(new Tensor<int>(new TensorShape(count), Enumerable.Range(0, count).Select(value).ToArray()));
 
         private static Dictionary<string, TensorShape> ShapesByName(Model model, TensorShape[] shapes) {
             var result = new Dictionary<string, TensorShape>();

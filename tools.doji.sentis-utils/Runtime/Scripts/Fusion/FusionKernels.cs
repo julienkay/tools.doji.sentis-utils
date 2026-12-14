@@ -25,8 +25,8 @@ namespace Doji.AI.Fusion {
         /// <summary>The most axes of the collapsed shape.</summary>
         public const int MaxRank = 8;
 
-        /// <summary>The number of forms: reads, outputs and Concat positions.</summary>
-        public const int Forms = MaxInputs + MaxOutputs + FusedProgram.MaxConcats;
+        /// <summary>The number of forms: reads, outputs, Concat positions and lookup positions.</summary>
+        public const int Forms = MaxInputs + MaxOutputs + FusedProgram.MaxConcats + FusedProgram.MaxLookups;
 
         /// <summary>The values that one job iteration computes.</summary>
         public const int Block = 4096;
@@ -51,6 +51,15 @@ namespace Doji.AI.Fusion {
 
         /// <summary>Where inputs 1 and 2 of each Concat start along its axis.</summary>
         public fixed int Splits[2 * FusedProgram.MaxConcats];
+
+        /// <summary>The address of the table (int indices of a Gather) of each lookup.</summary>
+        public fixed long Tables[FusedProgram.MaxLookups];
+
+        /// <summary>The size of the gathered axis of each lookup: a negative table value counts from its end.</summary>
+        public fixed int TableDim[FusedProgram.MaxLookups];
+
+        /// <summary>The stride of each lookup term: the read's offset adds it times the table value.</summary>
+        public fixed int TermStride[FusedProgram.MaxTerms];
 
         /// <summary>The side of a tile of a tiled kernel, in values.</summary>
         public const int Tile = 64;

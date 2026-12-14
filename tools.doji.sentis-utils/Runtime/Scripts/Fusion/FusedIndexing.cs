@@ -28,9 +28,12 @@ namespace Doji.AI.Fusion {
         /// <summary>The slot of the first Concat position in the forms of a <see cref="Launch"/>: after the outputs.</summary>
         public const int ConcatSlot = FusedArgs.MaxInputs + FusedArgs.MaxOutputs;
 
+        /// <summary>The slot of the first lookup position (where a kernel reads a Gather's indices): after the Concat positions.</summary>
+        public const int LookupSlot = ConcatSlot + FusedProgram.MaxConcats;
+
         /// <summary>Whether <paramref name="layer"/> is a layout layer that <see cref="TryPlan"/> can map.</summary>
         public static bool IsLayout(Layer layer) => layer is L.Reshape or L.Flatten or L.Squeeze or L.Unsqueeze or L.Identity or
-            L.Transpose or L.MoveDim or L.Slice or L.Narrow or L.Select or L.Split or L.Expand or L.Concat;
+            L.Transpose or L.MoveDim or L.Slice or L.Narrow or L.Select or L.Split or L.Expand or L.Concat or L.Gather;
 
         /// <summary>What a kernel needs for one run: the shapes, the collapsed output space and each form.</summary>
         internal sealed class Launch {
@@ -45,6 +48,10 @@ namespace Doji.AI.Fusion {
             public readonly int[][] Strides = new int[FusedArgs.Forms][];
             /// <summary>The positions where each Concat's inputs 1 and 2 start.</summary>
             public readonly int[] Splits = new int[2 * FusedProgram.MaxConcats];
+            /// <summary>The size of the gathered axis of each lookup.</summary>
+            public readonly int[] TableDim = new int[FusedProgram.MaxLookups];
+            /// <summary>The stride of each lookup term (<see cref="FusedProgram.Terms"/>).</summary>
+            public readonly int[] TermStride = new int[FusedProgram.MaxTerms];
             /// <summary>
             /// One letter per read and per output: F (full), S (scalar), B (strided), separated by a slash, and "/T"
             /// at the end for a tiled kernel.
@@ -218,6 +225,9 @@ namespace Doji.AI.Fusion {
                     s[c.outputs[0]] = shape;
                     return true;
                 }
+                case L.Gather g:
+                    s[g.outputs[0]] = Unity.InferenceEngine.ShapeInference.Gather(x, s[g.inputs[1]], g.axis);
+                    return true;
             }
             return false;
         }
@@ -398,24 +408,48 @@ namespace Doji.AI.Fusion {
             }
         }
 
-        /// <summary>The coordinate along each axis of a tensor: Base[a] + the sum of Rows[a][id] * position[id].</summary>
+        /// <summary>
+        /// The coordinate along each axis of a tensor: Base[a] + the sum of Rows[a][id] * position[id], plus, on an axis
+        /// a Gather walks, Lookups[a].Scale times the value of the lookup's table at its position.
+        /// </summary>
         private sealed class Map {
             public readonly long[] Base;
             public readonly Dictionary<int, long>[] Rows;
+            public readonly Lookup[] Lookups;
 
             public Map(int rank) {
                 Base = new long[rank];
                 Rows = new Dictionary<int, long>[rank];
+                Lookups = new Lookup[rank];
                 for (int a = 0; a < rank; a++) {
                     Rows[a] = new Dictionary<int, long>();
                 }
             }
+
+            public bool HasLookups => Lookups.Any(l => l != null);
 
             public void Copy(int to, Map from, int a) {
                 Base[to] = from.Base[a];
                 foreach (var (id, c) in from.Rows[a]) {
                     Rows[to][id] = c;
                 }
+                Lookups[to] = from.Lookups[a];
+            }
+        }
+
+        /// <summary>
+        /// A Gather's part of a coordinate: <see cref="Scale"/> times the value of lookup <see cref="Index"/>'s table at
+        /// the position <see cref="Position"/> (a map of rank 1 over the space axes).
+        /// </summary>
+        private sealed class Lookup {
+            public readonly int Index;
+            public readonly long Scale;
+            public readonly Map Position;
+
+            public Lookup(int index, long scale, Map position) {
+                Index = index;
+                Scale = scale;
+                Position = position;
             }
         }
 
@@ -505,6 +539,15 @@ namespace Doji.AI.Fusion {
                 if (maps[n] == null) {
                     return Fail($"no index math through {node.Step?.GetType().Name} ({shapes[graph.Nodes[node.Parent].Tensor]} from {shapes[node.Tensor]})");
                 }
+                if (node.Lookup >= 0) {
+                    var data = shapes[node.Tensor];
+                    launch.TableDim[node.Lookup] = data[data.Axis(((L.Gather)node.Step).axis)];
+                }
+            }
+            foreach (int n in graph.Sinks.Concat(graph.OutputNodes.Where(o => o >= 0)).Concat(graph.RowValueNodes)) {
+                if (maps[n].HasLookups) {
+                    return Fail("an output or a normalized value at gathered positions");
+                }
             }
             if (launch.Length == 0) {
                 launch.Modes = "";
@@ -522,10 +565,37 @@ namespace Doji.AI.Fusion {
 
             // The forms over the space axes.
             var forms = new List<(int slot, long @base, Dictionary<int, long> coef)>();
+            var positions = new Map[program.LookupCount];
             for (int k = 0; k < program.InputCount; k++) {
                 int node = graph.ReadNodes[k];
-                var (b, coef) = space.Resolve(Linear(maps[node], shapes[graph.Nodes[node].Tensor]));
+                var shape = shapes[graph.Nodes[node].Tensor];
+                var (b, coef) = space.Resolve(Linear(maps[node], shape));
                 forms.Add((k, b, coef));
+                // The lookup terms of the read: the stride of each gathered axis times the lookup's scale.
+                var strides = ContiguousStrides(shape);
+                var termStride = new Dictionary<int, long>();
+                for (int a = 0; a < shape.rank; a++) {
+                    if (maps[node].Lookups[a] is { } l) {
+                        termStride[l.Index] = (termStride.TryGetValue(l.Index, out long old) ? old : 0) + strides[a] * l.Scale;
+                        positions[l.Index] = l.Position;
+                    }
+                }
+                for (int t = 0; t < program.Terms.Count; t++) {
+                    var (read, lookup) = program.Terms[t];
+                    if (read != k) {
+                        continue;
+                    }
+                    long value = termStride.TryGetValue(lookup, out long st) ? st : 0;
+                    if (value < int.MinValue || value > int.MaxValue) {
+                        return Fail("a lookup stride out of the int range");
+                    }
+                    launch.TermStride[t] = (int)value;
+                }
+            }
+            for (int l = 0; l < program.LookupCount; l++) {
+                // A lookup no read sees (an axis of size 1 that broadcasts) reads the table at its first value.
+                var (b, coef) = positions[l] == null ? (0L, new Dictionary<int, long>()) : space.Resolve(positions[l].Base[0], positions[l].Rows[0]);
+                forms.Add((LookupSlot + l, b, coef));
             }
             for (int j = 0; j < program.Outputs.Count; j++) {
                 int node = graph.OutputNodes[j];
@@ -645,8 +715,43 @@ namespace Doji.AI.Fusion {
                     }
                     return u;
                 }
+                case L.Gather g: {
+                    // The data input: the axes of the indices (in the output) give a position in the table, whose
+                    // value is the coordinate along the gathered axis.
+                    if (node.Lookup < 0) {
+                        return null;
+                    }
+                    int axis = us.Axis(g.axis);
+                    int indexRank = vs.rank - us.rank + 1;
+                    var u = space.NewMap(us.rank);
+                    for (int a = 0; a < us.rank; a++) {
+                        if (a < axis) {
+                            u.Copy(a, v, a);
+                        } else if (a > axis) {
+                            u.Copy(a, v, a + indexRank - 1);
+                        }
+                    }
+                    var position = space.NewMap(1);
+                    long stride = 1;
+                    for (int j = indexRank - 1; j >= 0; j--) {
+                        int va = axis + j;
+                        if (v.Lookups[va] != null) {
+                            return null; // a gather of gathered positions
+                        }
+                        position.Base[0] += stride * v.Base[va];
+                        foreach (var (id, c) in v.Rows[va]) {
+                            position.Rows[0][id] = (position.Rows[0].TryGetValue(id, out long old) ? old : 0) + stride * c;
+                        }
+                        stride *= vs[va];
+                    }
+                    u.Lookups[axis] = new Lookup(node.Lookup, 1, position);
+                    return u;
+                }
                 case L.Concat c: {
                     int axis = vs.Axis(c.axis);
+                    if (v.Lookups[axis] != null) {
+                        return null; // a Concat along a gathered axis
+                    }
                     int offset = 0;
                     for (int i = 0; i < node.Slot; i++) {
                         offset += shapes[c.inputs[i]][axis];
@@ -712,6 +817,9 @@ namespace Doji.AI.Fusion {
             foreach (int id in u.Rows[axis].Keys.ToList()) {
                 u.Rows[axis][id] *= step;
             }
+            if (u.Lookups[axis] is { } l) {
+                u.Lookups[axis] = new Lookup(l.Index, l.Scale * step, l.Position);
+            }
         }
 
         /// <summary>The map of an input that broadcasts to <paramref name="vs"/>: its axes align on the right, and an axis of size 1 reads coordinate 0.</summary>
@@ -765,6 +873,9 @@ namespace Doji.AI.Fusion {
         /// when the offset cannot be written so.
         /// </summary>
         private static Map Reshape(Space space, Map v, TensorShape vs, TensorShape us) {
+            if (v.HasLookups) {
+                return null; // a gathered coordinate is not a multiple of the positions
+            }
             var (b, coef) = Linear(v, vs);
             var u = space.NewMap(us.rank);
             var ustride = ContiguousStrides(us);
@@ -911,6 +1022,9 @@ namespace Doji.AI.Fusion {
                 launch.Base[slot] = (int)b;
                 launch.Strides[slot] = s;
                 char mode = full ? 'F' : zero ? 'S' : 'B';
+                if (slot < OutputSlot && program.HasTerms(slot)) {
+                    mode = 'B'; // the lookups add to the offset of each value
+                }
                 if (slot < OutputSlot) {
                     modes[slot] = mode;
                 } else if (slot < ConcatSlot) {
@@ -919,8 +1033,8 @@ namespace Doji.AI.Fusion {
             }
             modes[program.InputCount] = '/';
             launch.Modes = new string(modes);
-            // A row kernel walks rows in order: no tiles.
-            launch.TileAxis = program.HasRow ? -1 : TileAxis(forms, launch);
+            // A row kernel walks rows in order, and a lookup reads its table along the innermost axis: no tiles.
+            launch.TileAxis = program.HasRow || program.LookupCount > 0 ? -1 : TileAxis(forms, launch);
             if (launch.TileAxis >= 0) {
                 launch.Modes += "/T";
             }

@@ -24,6 +24,9 @@ namespace Doji.AI.Fusion {
 
         /// <summary>The input slot of <see cref="Step"/> that reads <see cref="Tensor"/>.</summary>
         public int Slot;
+
+        /// <summary>For the data input of a Gather: the lookup it makes; otherwise -1.</summary>
+        public int Lookup = -1;
     }
 
     /// <summary>
@@ -56,6 +59,9 @@ namespace Doji.AI.Fusion {
 
         /// <summary>The closing reduction layer of the group, or null.</summary>
         public Layer Reduction;
+
+        /// <summary>The indices tensor (the table) of each lookup.</summary>
+        public int[] LookupTables = Array.Empty<int>();
 
         /// <summary>
         /// The nodes where the epilogue reads the result of the closing normalization. Its value there is the value at
@@ -104,6 +110,7 @@ namespace Doji.AI.Fusion {
             private readonly Dictionary<int, (int register, int node, int guard)> _first = new();
             private readonly Layer _reduction;
             private readonly List<int> _rowValueNodes = new();
+            private readonly List<int> _lookupTables = new();
             private int _rowValue = -1;
             private int _concats;
 
@@ -215,8 +222,24 @@ namespace Doji.AI.Fusion {
                     Sinks = sinks.ToArray(),
                     Reduction = _reduction,
                     RowValueNodes = _rowValueNodes.ToArray(),
+                    LookupTables = _lookupTables.ToArray(),
                 };
-                return new FusedProgram(_readNodes.Count, _guards.Select(Renumber).ToArray(), instructions, outputRegisters, row);
+                // The lookups on the path of each read, from the read up.
+                var terms = new List<(int read, int lookup)>();
+                for (int m = 0; m < _readNodes.Count; m++) {
+                    for (int n = _readNodes[m]; n >= 0; n = _nodes[n].Parent) {
+                        if (_nodes[n].Lookup >= 0) {
+                            terms.Add((m, _nodes[n].Lookup));
+                        }
+                    }
+                }
+                if (terms.Count > FusedProgram.MaxTerms) {
+                    throw new NotSupportedException($"More than {FusedProgram.MaxTerms} lookup terms in one group.");
+                }
+                if (_lookupTables.Count > 0 && _reduction != null) {
+                    throw new NotSupportedException("A Gather in a group with a reduction.");
+                }
+                return new FusedProgram(_readNodes.Count, _guards.Select(Renumber).ToArray(), instructions, outputRegisters, row, _lookupTables.Count, terms);
             }
 
             /// <summary>Reads are registers 0 to R - 1; instructions follow.</summary>
@@ -280,6 +303,19 @@ namespace Doji.AI.Fusion {
                     var concatOp = layer.inputs.Length == 2 ? FusedOp.Concat2 : FusedOp.Concat3;
                     register = Emit(new FusedInstruction(concatOp, branches[0], branches[1], branches[2]));
                     _concatInstructions[q] = _instructions.Count - 1;
+                } else if (layer is L.Gather) {
+                    // A lookup: the data input is read at the positions the indices give.
+                    if (_lookupTables.Count == FusedProgram.MaxLookups) {
+                        throw new NotSupportedException($"More than {FusedProgram.MaxLookups} Gathers in one group.");
+                    }
+                    int child = _nodes.Count;
+                    int lookup = _lookupTables.Count;
+                    _lookupTables.Add(layer.inputs[1]);
+                    register = Visit(layer.inputs[0], node, layer, 0, $"{path}/{tensor}", guard);
+                    if (child >= _nodes.Count || _nodes[child].Step != layer) {
+                        throw new NotSupportedException("A Gather input reached twice.");
+                    }
+                    _nodes[child].Lookup = lookup;
                 } else {
                     register = Visit(layer.inputs[0], node, layer, 0, $"{path}/{tensor}", guard);
                 }

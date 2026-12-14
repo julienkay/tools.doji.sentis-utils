@@ -104,7 +104,7 @@ namespace Doji.AI.Fusion {
 
         private static bool IsLayout(Layer layer) => layer is
             L.Reshape or L.Flatten or L.Squeeze or L.Unsqueeze or L.Transpose or L.MoveDim or L.Slice or L.Expand or
-            L.Concat or L.Identity or L.Narrow or L.Select or L.Split or L.Tile;
+            L.Concat or L.Identity or L.Narrow or L.Select or L.Split or L.Tile or L.Gather;
 
         private static bool IsReduction(Layer layer) => layer is
             L.ReduceL1 or L.ReduceL2 or L.ReduceLogSum or L.ReduceLogSumExp or L.ReduceMax or L.ReduceMean or L.ReduceMin or

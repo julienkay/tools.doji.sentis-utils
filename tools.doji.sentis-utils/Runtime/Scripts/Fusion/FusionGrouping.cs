@@ -388,6 +388,10 @@ namespace Doji.AI.Fusion {
                     return;
                 }
 
+                if (!GatherEdgeOk(p, c, tensor)) {
+                    return;
+                }
+
                 // The consumer's side of the edge.
                 if (_class[c] == OpClass.Reduction) {
                     // A closing reduction joins the group of its data input 0 only; the scale and bias stay inputs.
@@ -440,6 +444,9 @@ namespace Doji.AI.Fusion {
                 if (Recompute(merged, mergedSet, outputs) > _options.RecomputeBudget * WrittenElements(outputs)) {
                     return;
                 }
+                if (!GathersOk(merged, mergedSet, outputs, reduction)) {
+                    return;
+                }
 
                 // Merge gc into gp.
                 _parent[gc] = gp;
@@ -450,6 +457,66 @@ namespace Doji.AI.Fusion {
                 if (epilogue) {
                     _epilogue.Add(c);
                 }
+            }
+
+            /// <summary>
+            /// Whether the edge from <paramref name="p"/> to <paramref name="c"/> over <paramref name="tensor"/> may join
+            /// a Gather to its neighbor. A Gather joins through its data input only: its indices are a table the kernel
+            /// reads. An elementwise producer does not join a Gather that reads its values more than once (an upsample),
+            /// as for a broadcast. A Gather whose output several layers read, one of them a layout layer, does not join
+            /// them: each path through a layout layer is a lookup of its own (a blur's seven windows of one gathered
+            /// block would be fourteen), so the gathered tensor is written once instead.
+            /// </summary>
+            private bool GatherEdgeOk(int p, int c, int tensor) {
+                if (_layers[c] is L.Gather gather && (gather.inputs[0] != tensor ||
+                    _class[p] == OpClass.Elementwise && _sizes.Elements(tensor) is var n && (n < 0 || n < OutputElements(c)))) {
+                    return false;
+                }
+                if (_layers[p] is L.Gather && _readers.TryGetValue(tensor, out var readers) && readers.Count > 1 &&
+                    readers.Any(r => _class[r.node] == OpClass.Layout)) {
+                    return false;
+                }
+                return true;
+            }
+
+            /// <summary>
+            /// Whether the group <paramref name="members"/> keeps its Gathers within what a kernel does: no closing
+            /// reduction, no Reshape or Concat between a Gather and the tensors it reads (a gathered coordinate is not a
+            /// multiple of the positions), and at most <see cref="FusedProgram.MaxLookups"/> lookups and
+            /// <see cref="FusedProgram.MaxTerms"/> lookup terms, which the program of the group counts.
+            /// </summary>
+            private bool GathersOk(List<int> merged, HashSet<int> members, List<int> outputs, int reduction) {
+                var gathers = merged.Where(i => _layers[i] is L.Gather).ToList();
+                if (gathers.Count == 0) {
+                    return true;
+                }
+                if (reduction >= 0) {
+                    return false;
+                }
+                var stack = new Stack<int>();
+                var seen = new HashSet<int>();
+                foreach (int g in gathers) {
+                    stack.Push(_layers[g].inputs[0]);
+                }
+                while (stack.Count > 0) {
+                    int t = stack.Pop();
+                    if (!seen.Add(t) || !_producer.TryGetValue(t, out int q) || !members.Contains(q)) {
+                        continue;
+                    }
+                    var layer = _layers[q];
+                    if (OpClasses.KeepsOrder(layer) && layer is not L.Identity || layer is L.Concat) {
+                        return false;
+                    }
+                    foreach (int input in _dataInputs[q]) {
+                        stack.Push(input);
+                    }
+                }
+                try {
+                    FusedGraph.Build(merged.Select(i => _layers[i]).ToList(), outputs, _ => null, out _);
+                } catch (Exception) {
+                    return false;
+                }
+                return true;
             }
 
             /// <summary>

@@ -128,16 +128,25 @@ namespace Doji.AI.Fusion {
     /// computes at run time from the layout layers between the tensor and the output (see <c>FusedIndexing</c>). The
     /// kernel does not know the layout layers; it only knows each read's mode (full, scalar or strided) and its guard: a
     /// read inside one input of a Concat reads only where the output position falls in that input.
+    /// <para>A Gather on the path of a read is a lookup: the read's offset along the gathered axis is a value of the
+    /// Gather's indices, a table the kernel reads at a position of its own. <see cref="Terms"/> says which lookups
+    /// each read adds.</para>
     /// <para>A program with a <see cref="Row"/> reduction runs one row of the reduction's input at a time, and computes
     /// the instructions again in each pass over the row (statistics, then the values).</para>
     /// </remarks>
     internal sealed class FusedProgram {
 
         /// <summary>The version of the text format. Change it when the meaning of an instruction changes.</summary>
-        public const string Version = "e6";
+        public const string Version = "e7";
 
         /// <summary>The most Concat instructions of one program.</summary>
         public const int MaxConcats = 8;
+
+        /// <summary>The most lookups (Gathers on the paths of the reads) of one program.</summary>
+        public const int MaxLookups = 4;
+
+        /// <summary>The most lookup terms (a read and a lookup on its path) of one program.</summary>
+        public const int MaxTerms = 8;
 
         /// <summary>The number of reads: registers 0 to InputCount - 1.</summary>
         public int InputCount { get; }
@@ -168,18 +177,32 @@ namespace Doji.AI.Fusion {
         /// <summary>The closing reduction; its kind is <see cref="FusedReduction.None"/> for a group without one.</summary>
         public FusedRow Row { get; }
 
-        /// <summary>The canonical text: the version, the reads, the instructions and the outputs.</summary>
+        /// <summary>The canonical text: the version, the reads, the instructions, the outputs and the lookups.</summary>
         public string Text { get; }
 
+        /// <summary>The number of lookups: the Gathers on the paths of the reads, each with its table.</summary>
+        public int LookupCount { get; }
+
+        /// <summary>
+        /// The lookup terms: each read adds, for each lookup on its path, a multiple of the lookup's table value to its
+        /// offset. A read with terms is always strided.
+        /// </summary>
+        public IReadOnlyList<(int read, int lookup)> Terms { get; }
+
         public FusedProgram(int inputCount, IReadOnlyList<int> guards, IReadOnlyList<FusedInstruction> instructions, IReadOnlyList<int> outputs,
-            FusedRow row = default) {
+            FusedRow row = default, int lookupCount = 0, IReadOnlyList<(int read, int lookup)> terms = null) {
             InputCount = inputCount;
             Guards = guards;
             Instructions = instructions;
             Outputs = outputs;
             Row = row;
+            LookupCount = lookupCount;
+            Terms = terms ?? Array.Empty<(int, int)>();
             Text = BuildText();
         }
+
+        /// <summary>Whether read <paramref name="m"/> adds lookup terms.</summary>
+        public bool HasTerms(int m) => Terms.Any(t => t.read == m);
 
         public int RegisterCount => InputCount + Instructions.Count;
 
@@ -270,6 +293,12 @@ namespace Doji.AI.Fusion {
                 }
                 sb.Append(Outputs[k]);
             }
+            sb.Append('|');
+            if (LookupCount == 0) {
+                sb.Append('-');
+            } else {
+                sb.Append(LookupCount).Append(':').Append(string.Join(",", Terms.Select(t => $"{t.read}.{t.lookup}")));
+            }
             return sb.ToString();
         }
 
@@ -313,6 +342,13 @@ namespace Doji.AI.Fusion {
             for (int slot = 0; slot < layer.inputs.Length; slot++) {
                 int t = layer.inputs[slot];
                 if (t < 0 || layout && layer.IsInputCPURead(slot)) {
+                    continue;
+                }
+                if (layer is L.Gather && slot == 1) {
+                    // The indices: a table of ints the kernel reads.
+                    if (sizes.DataTypeOf(t) != DataType.Int) {
+                        return false;
+                    }
                     continue;
                 }
                 if (layer.IsInputCPURead(slot) || sizes.DataTypeOf(t) != DataType.Float) {
@@ -406,7 +442,7 @@ namespace Doji.AI.Fusion {
         /// </summary>
         public static FusedProgram Parse(string key, out string modes) {
             var parts = key.Split('|');
-            if (parts.Length != 7 || parts[0] != Version) {
+            if (parts.Length != 8 || parts[0] != Version) {
                 throw new FormatException($"Not a fused kernel key of version {Version}: {key}");
             }
             int inputCount = int.Parse(parts[1], CultureInfo.InvariantCulture);
@@ -448,8 +484,18 @@ namespace Doji.AI.Fusion {
                     int.Parse(f[2], CultureInfo.InvariantCulture), int.Parse(f[3], CultureInfo.InvariantCulture), FromHex(f[4]));
             }
             var outputs = parts[5].Split(',').Select(o => int.Parse(o, CultureInfo.InvariantCulture)).ToList();
-            modes = parts[6];
-            var program = new FusedProgram(inputCount, guards, instructions, outputs, row);
+            int lookupCount = 0;
+            var terms = new List<(int, int)>();
+            if (parts[6] != "-") {
+                var lt = parts[6].Split(':');
+                lookupCount = int.Parse(lt[0], CultureInfo.InvariantCulture);
+                foreach (var term in lt[1].Split(',')) {
+                    var ml = term.Split('.');
+                    terms.Add((int.Parse(ml[0], CultureInfo.InvariantCulture), int.Parse(ml[1], CultureInfo.InvariantCulture)));
+                }
+            }
+            modes = parts[7];
+            var program = new FusedProgram(inputCount, guards, instructions, outputs, row, lookupCount, terms);
             if (program.Key(modes) != key) {
                 throw new FormatException($"The key does not read back the same: {key}");
             }

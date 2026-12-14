@@ -65,6 +65,11 @@ namespace Doji.AI.Fusion {
         private static readonly int[] s_ConcatBaseIDs = Ids("CB", FusedProgram.MaxConcats);
         private static readonly int[] s_ConcatSplit1IDs = Ids("CL", FusedProgram.MaxConcats);
         private static readonly int[] s_ConcatSplit2IDs = Ids("CM", FusedProgram.MaxConcats);
+        private static readonly int[] s_TableIDs = Ids("T", FusedProgram.MaxLookups);
+        private static readonly int[] s_LookupStrideIDs = Ids("G", FusedProgram.MaxLookups);
+        private static readonly int[] s_LookupBaseIDs = Ids("GB", FusedProgram.MaxLookups);
+        private static readonly int[] s_TableDimIDs = Ids("GD", FusedProgram.MaxLookups);
+        private static readonly int[] s_TermStrideIDs = Ids("TS", FusedProgram.MaxTerms);
 
         private static int[] Ids(string prefix, int count) => Enumerable.Range(0, count).Select(k => Shader.PropertyToID(prefix + k)).ToArray();
 
@@ -260,6 +265,14 @@ namespace Doji.AI.Fusion {
                 }
                 reads[k] = t;
             }
+            var tables = new Tensor<int>[program.LookupCount];
+            for (int l = 0; l < tables.Length; l++) {
+                if (ctx.storage.GetTensor(graph.LookupTables[l]) is not Tensor<int> t) {
+                    reason = "a Gather's indices are not an int tensor";
+                    return false;
+                }
+                tables[l] = t;
+            }
             var signature = Signature(ctx);
             if (_lastSignature == null || !signature.AsSpan().SequenceEqual(_lastSignature)) {
                 _lastOk = FusedIndexing.TryPlan(program, graph, sublayers, t => ctx.storage.GetTensorShape(t), t => ctx.storage.GetInts(t).ToArray(), out _lastLaunch);
@@ -311,20 +324,20 @@ namespace Doji.AI.Fusion {
                 return true;
             }
             if (gpu) {
-                Dispatch(ctx, (GPUComputeBackend)ctx.backend, kernel.fn, reads, outputTensors, launch);
+                Dispatch(ctx, (GPUComputeBackend)ctx.backend, kernel.fn, reads, tables, outputTensors, launch);
             } else if (interpret) {
                 var code = _code.Value;
                 code.SetModes(launch.Modes);
-                Schedule((in FusedArgs args, JobHandle dependency) => FusedInterpreter.Schedule(code, args, dependency), reads, outputTensors, launch);
+                Schedule((in FusedArgs args, JobHandle dependency) => FusedInterpreter.Schedule(code, args, dependency), reads, tables, outputTensors, launch);
                 FusionKernels.CountInterpreted();
             } else {
-                Schedule(kernel.entry.Cpu, reads, outputTensors, launch);
+                Schedule(kernel.entry.Cpu, reads, tables, outputTensors, launch);
             }
             return true;
         }
 
-        private void Dispatch(ExecutionContext ctx, GPUComputeBackend backend, ComputeFunction fn, Tensor<float>[] reads, Tensor<float>[] outputTensors,
-            FusedIndexing.Launch launch) {
+        private void Dispatch(ExecutionContext ctx, GPUComputeBackend backend, ComputeFunction fn, Tensor<float>[] reads, Tensor<int>[] tables,
+            Tensor<float>[] outputTensors, FusedIndexing.Launch launch) {
             var cb = backend.GetCommandBuffer();
             bool tiled = launch.TileAxis >= 0;
             bool rows = program.HasRow;
@@ -367,6 +380,15 @@ namespace Doji.AI.Fusion {
                 cb.SetComputeIntParam(fn.shader, s_ConcatSplit1IDs[q], launch.Splits[2 * q]);
                 cb.SetComputeIntParam(fn.shader, s_ConcatSplit2IDs[q], launch.Splits[2 * q + 1]);
             }
+            for (int l = 0; l < tables.Length; l++) {
+                cb.SetTensorAsBuffer(fn, s_TableIDs[l], ComputeTensorData.Pin(tables[l]));
+                cb.SetInt8(fn, s_LookupStrideIDs[l], launch.Strides[FusedIndexing.LookupSlot + l]);
+                cb.SetComputeIntParam(fn.shader, s_LookupBaseIDs[l], launch.Base[FusedIndexing.LookupSlot + l]);
+                cb.SetComputeIntParam(fn.shader, s_TableDimIDs[l], launch.TableDim[l]);
+            }
+            for (int t = 0; t < program.Terms.Count; t++) {
+                cb.SetComputeIntParam(fn.shader, s_TermStrideIDs[t], launch.TermStride[t]);
+            }
             if (!program.SplitsRows) {
                 cb.Dispatch(fn, groupsX * GpuThreads, (groups + groupsX - 1) / groupsX, 1);
                 return;
@@ -385,7 +407,7 @@ namespace Doji.AI.Fusion {
             ctx.storage.Dispose(partials);
         }
 
-        private unsafe void Schedule(FusedCpuKernel kernel, Tensor<float>[] reads, Tensor<float>[] outputTensors, FusedIndexing.Launch launch) {
+        private unsafe void Schedule(FusedCpuKernel kernel, Tensor<float>[] reads, Tensor<int>[] tables, Tensor<float>[] outputTensors, FusedIndexing.Launch launch) {
             var args = new FusedArgs {
                 Length = launch.Length, Rank = launch.Rank, TileAxis = launch.TileAxis,
                 RowLength = launch.RowLength, Rows = launch.Rows, Epsilon = program.Row.Epsilon,
@@ -408,7 +430,13 @@ namespace Doji.AI.Fusion {
             for (int s = 0; s < launch.Splits.Length; s++) {
                 args.Splits[s] = launch.Splits[s];
             }
-            var inputData = new CPUTensorData[reads.Length];
+            for (int l = 0; l < FusedProgram.MaxLookups; l++) {
+                args.TableDim[l] = launch.TableDim[l];
+            }
+            for (int t = 0; t < FusedProgram.MaxTerms; t++) {
+                args.TermStride[t] = launch.TermStride[t];
+            }
+            var inputData = new CPUTensorData[reads.Length + tables.Length];
             var outputData = new CPUTensorData[outputTensors.Length];
             JobHandle dependency = default;
             for (int k = 0; k < reads.Length; k++) {
@@ -416,6 +444,12 @@ namespace Doji.AI.Fusion {
                 inputData[k] = data;
                 dependency = JobHandle.CombineDependencies(dependency, data.fence);
                 args.Ptr[k] = (long)data.rawPtr;
+            }
+            for (int l = 0; l < tables.Length; l++) {
+                var data = CPUTensorData.Pin(tables[l]);
+                inputData[reads.Length + l] = data;
+                dependency = JobHandle.CombineDependencies(dependency, data.fence);
+                args.Tables[l] = (long)data.rawPtr;
             }
             for (int j = 0; j < outputTensors.Length; j++) {
                 var data = CPUTensorData.Pin(outputTensors[j], clearOnInit: false);
