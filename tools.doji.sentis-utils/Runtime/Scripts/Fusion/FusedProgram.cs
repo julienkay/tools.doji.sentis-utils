@@ -137,7 +137,7 @@ namespace Doji.AI.Fusion {
     internal sealed class FusedProgram {
 
         /// <summary>The version of the text format. Change it when the meaning of an instruction changes.</summary>
-        public const string Version = "e7";
+        public const string Version = "e1";
 
         /// <summary>The most Concat instructions of one program.</summary>
         public const int MaxConcats = 8;
