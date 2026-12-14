@@ -112,12 +112,23 @@ namespace Doji.AI.Fusion {
             if (kernels.Any(Tiled)) {
                 sb.Append("uint TileAxis, Tiles;\n\n");
             }
+            if (kernels.Any(IsRow)) {
+                sb.Append("uint RowLength, Rows;\nfloat Epsilon;\n\n");
+            }
             sb.Append(HlslHelpers);
+            if (kernels.Any(IsRow)) {
+                sb.Append(HlslRowHelpers);
+            }
             foreach (var k in kernels) {
                 var program = k.program;
                 sb.Append("\n// ").Append(k.key).Append('\n');
                 sb.Append("[numthreads(256, 1, 1)]\n");
                 sb.Append($"void K_{k.hash}(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)\n{{\n");
+                if (IsRow(k)) {
+                    EmitRowHlsl(sb, k);
+                    sb.Append("}\n");
+                    continue;
+                }
                 var stridedReads = Enumerable.Range(0, program.InputCount).Where(m => ReadMode(k, m) == 'B').ToList();
                 var stridedOutputs = Enumerable.Range(0, program.Outputs.Count).Where(j => OutputMode(k, j) == 'B').ToList();
                 int concatCount = program.ConcatCount;
@@ -208,7 +219,7 @@ namespace Doji.AI.Fusion {
 
         private static string EmitCSharp(List<(string key, string hash, FusedProgram program, string modes)> kernels, string name, string ns) {
             var sb = new StringBuilder(Header);
-            sb.Append("using Doji.AI.Fusion;\nusing Unity.Burst;\nusing Unity.Jobs;\nusing static Unity.Mathematics.math;\n\n");
+            sb.Append("using Doji.AI.Fusion;\nusing Unity.Burst;\nusing Unity.Jobs;\nusing Unity.Mathematics;\nusing static Unity.Mathematics.math;\n\n");
             sb.Append($"namespace {ns} {{\n\n");
             sb.Append($"    /// <summary>The fused kernels of the set {name}. Generated: do not edit.</summary>\n");
             sb.Append($"    internal static unsafe class {name}FusedKernels {{\n\n");
@@ -221,17 +232,21 @@ namespace Doji.AI.Fusion {
             }
             sb.Append("        }\n");
             sb.Append(CSharpHelpers);
+            if (kernels.Any(IsRow)) {
+                sb.Append(CSharpRowHelpers);
+            }
             foreach (var k in kernels) {
                 var program = k.program;
                 sb.Append($"\n        // {k.key}\n");
                 sb.Append($"        private static JobHandle Schedule_{k.hash}(in FusedArgs args, JobHandle dependency) {{\n");
                 sb.Append($"            var job = new Job_{k.hash} {{ a = args }};\n");
-                sb.Append(Tiled(k) ? "            return job.Schedule(args.Tiles, 1, dependency);\n        }\n\n" : "            return job.Schedule(args.Blocks, 1, dependency);\n        }\n\n");
+                sb.Append(IsRow(k) ? "            return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);\n        }\n\n"
+                    : Tiled(k) ? "            return job.Schedule(args.Tiles, 1, dependency);\n        }\n\n" : "            return job.Schedule(args.Blocks, 1, dependency);\n        }\n\n");
                 sb.Append("        [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]\n");
                 sb.Append($"        private struct Job_{k.hash} : IJobParallelFor {{\n");
                 sb.Append("            public FusedArgs a;\n\n");
                 sb.Append("            public void Execute(int block) {\n");
-                if (!Tiled(k)) {
+                if (!Tiled(k) && !IsRow(k)) {
                     sb.Append("                int start = block * FusedArgs.Block;\n");
                     sb.Append("                int end = min(start + FusedArgs.Block, a.Length);\n");
                 }
@@ -245,6 +260,11 @@ namespace Doji.AI.Fusion {
                     if (ReadMode(k, m) == 'S' && program.Guards[m] < 0) {
                         sb.Append($"                float s{m} = x{m}[a.Base[{m}]];\n");
                     }
+                }
+                if (IsRow(k)) {
+                    EmitRowCSharp(sb, k);
+                    sb.Append("            }\n        }\n");
+                    continue;
                 }
                 var stridedReads = Enumerable.Range(0, program.InputCount).Where(m => ReadMode(k, m) == 'B').ToList();
                 var stridedOutputs = Enumerable.Range(0, program.Outputs.Count).Where(j => OutputMode(k, j) == 'B').ToList();
@@ -366,6 +386,382 @@ namespace Doji.AI.Fusion {
             return sb.ToString();
         }
 
+        /// <summary>Whether <paramref name="k"/> is a row kernel: its program ends with a reduction.</summary>
+        private static bool IsRow((string key, string hash, FusedProgram program, string modes) k) => k.program.HasRow;
+
+        /// <summary>The index of the output that holds the reduction's result.</summary>
+        private static int RowOutput(FusedProgram program) => program.Outputs.ToList().IndexOf(program.ReductionRegister);
+
+        /// <summary>Appends the lines of <paramref name="text"/> with <paramref name="indent"/> before each.</summary>
+        private static void AppendIndented(StringBuilder sb, string text, string indent) {
+            foreach (var line in text.Split('\n').Where(l => l.Length > 0)) {
+                sb.Append(indent).Append(line).Append('\n');
+            }
+        }
+
+        /// <summary>The instructions of <paramref name="program"/>, one line each, without indent.</summary>
+        private static string Instructions(FusedProgram program, bool hlsl) {
+            var sb = new StringBuilder();
+            AppendInstructions(sb, program, hlsl);
+            return string.Join("\n", sb.ToString().Split('\n').Select(l => l.TrimStart())) + "\n";
+        }
+
+        /// <summary>The variables of the strided forms of <paramref name="k"/> and their base values.</summary>
+        private static List<(string name, string init, string strides)> StridedForms((string key, string hash, FusedProgram program, string modes) k) {
+            var program = k.program;
+            return Enumerable.Range(0, program.InputCount).Where(m => ReadMode(k, m) == 'B').Select(m => ($"o{m}", $"B{m}", $"S{m}"))
+                .Concat(Enumerable.Range(0, program.Outputs.Count).Where(j => OutputMode(k, j) == 'B').Select(j => ($"w{j}", "0", $"W{j}")))
+                .Concat(Enumerable.Range(0, program.ConcatCount).Select(q => ($"q{q}", $"CB{q}", $"C{q}"))).ToList();
+        }
+
+        /// <summary>
+        /// HLSL of a row kernel that computes the offset of each strided form at the start of the row: the forms
+        /// <c>{name}row</c>. When the innermost axis holds whole rows (<c>rowSteps</c>), an offset inside the row is
+        /// that one plus the column times the innermost stride.
+        /// </summary>
+        private static string HlslRowStart((string key, string hash, FusedProgram program, string modes) k) {
+            var forms = StridedForms(k);
+            var sb = new StringBuilder();
+            sb.Append("bool rowSteps = Rank > 0 && Dims[Rank - 1] % RowLength == 0;\n");
+            if (forms.Count == 0) {
+                return sb.ToString();
+            }
+            sb.Append("int ").Append(string.Join(", ", forms.Select(f => $"{f.name}row = {f.init}"))).Append(";\n");
+            sb.Append("{\n    uint rest = start;\n");
+            sb.Append("    for (int a = (int)Rank - 1; a >= 0; a--)\n    {\n");
+            sb.Append("        uint d = Dims[a];\n        int x = (int)(rest % d);\n        rest /= d;\n");
+            foreach (var f in forms) {
+                sb.Append($"        {f.name}row += x * {f.strides}[a];\n");
+            }
+            sb.Append("    }\n}\n");
+            return sb.ToString();
+        }
+
+        /// <summary>
+        /// HLSL that computes every register at position <c>i</c>, column <c>c</c> of a row kernel (uints in scope):
+        /// the offsets of the strided forms, the reads and the instructions.
+        /// </summary>
+        private static string HlslPosition((string key, string hash, FusedProgram program, string modes) k) {
+            var program = k.program;
+            var sb = new StringBuilder();
+            var stridedReads = Enumerable.Range(0, program.InputCount).Where(m => ReadMode(k, m) == 'B').ToList();
+            var stridedOutputs = Enumerable.Range(0, program.Outputs.Count).Where(j => OutputMode(k, j) == 'B').ToList();
+            int concatCount = program.ConcatCount;
+            var init = stridedReads.Select(m => $"o{m} = B{m}").Concat(stridedOutputs.Select(j => $"w{j} = 0"))
+                .Concat(Enumerable.Range(0, concatCount).Select(q => $"q{q} = CB{q}")).ToList();
+            if (init.Count > 0) {
+                var forms = StridedForms(k);
+                sb.Append("int ").Append(string.Join(", ", forms.Select(f => f.name))).Append(";\n");
+                sb.Append("if (rowSteps)\n{\n");
+                foreach (var f in forms) {
+                    sb.Append($"    {f.name} = {f.name}row + (int)c * {f.strides}[Rank - 1];\n");
+                }
+                sb.Append("}\nelse\n{\n");
+                foreach (var f in forms) {
+                    sb.Append($"    {f.name} = {f.init};\n");
+                }
+                sb.Append("    uint rest = i;\n");
+                sb.Append("    for (int a = (int)Rank - 1; a >= 0; a--)\n    {\n");
+                sb.Append("        uint d = Dims[a];\n        int x = (int)(rest % d);\n        rest /= d;\n");
+                foreach (var f in forms) {
+                    sb.Append($"        {f.name} += x * {f.strides}[a];\n");
+                }
+                sb.Append("    }\n}\n");
+            }
+            for (int m = 0; m < program.InputCount; m++) {
+                string index = ReadMode(k, m) switch { 'F' => "i", 'S' => $"B{m}", _ => $"o{m}" };
+                string value = $"X{m}[{index}]";
+                string guard = Guard(program, m);
+                sb.Append(guard == null ? $"float r{m} = {value};\n" : $"float r{m} = ({guard}) ? {value} : 0.0f;\n");
+            }
+            sb.Append(Instructions(program, hlsl: true));
+            return sb.ToString();
+        }
+
+        /// <summary>The longest row that a row kernel keeps in fast memory between its passes: groupshared on the GPU, the stack on the CPU.</summary>
+        private const int RowCache = 4096;
+
+        /// <summary>
+        /// A row kernel: one group of 256 threads per row of the reduction's input. The first pass computes the
+        /// reduced values, writes the group's other outputs and keeps the values in groupshared memory when the row
+        /// fits (<see cref="RowCache"/> values); the later passes read them there, or compute them again for a longer
+        /// row. The threads combine their partial results in groupshared memory. The formulas are those of Inference
+        /// Engine's kernels: the variance of LayerNormalization is mean(x * x) - mean(x)^2, as its
+        /// GlobalAverageVariancePool computes it.
+        /// </summary>
+        private static void EmitRowHlsl(StringBuilder sb, (string key, string hash, FusedProgram program, string modes) k) {
+            var program = k.program;
+            var row = program.Row;
+            int jr = RowOutput(program);
+            string x = $"r{row.Input}";
+            sb.Append("    uint row = group.y * GroupsX + group.x;\n");
+            sb.Append("    if (row >= Rows)\n        return;\n");
+            sb.Append("    uint t = thread.x;\n    uint start = row * RowLength;\n    float n = (float)RowLength;\n");
+            sb.Append($"    bool cached = RowLength <= {RowCache};\n");
+            AppendIndented(sb, HlslRowStart(k), "    ");
+            string body = HlslPosition(k);
+            // The first pass: the values, the other outputs, the cache.
+            void First(string tail) {
+                sb.Append("    for (uint c = t; c < RowLength; c += 256)\n    {\n        uint i = start + c;\n");
+                AppendIndented(sb, body, "        ");
+                for (int j = 0; j < program.Outputs.Count; j++) {
+                    if (j != jr) {
+                        string index = OutputMode(k, j) == 'F' ? "i" : $"w{j}";
+                        sb.Append($"        O{j}[{index}] = r{program.Outputs[j]};\n");
+                    }
+                }
+                sb.Append($"        float v = {x};\n        if (cached)\n            FusedRow[c] = v;\n");
+                AppendIndented(sb, tail, "        ");
+                sb.Append("    }\n");
+            }
+            // A later pass: v is the cached value, or the value computed again. The body also gives the scale and bias.
+            void Later(string cachedTail, string tail, bool needsBody) {
+                sb.Append("    for (uint c = t; c < RowLength; c += 256)\n    {\n        uint i = start + c;\n");
+                sb.Append("        if (cached)\n        {\n");
+                if (needsBody) {
+                    AppendIndented(sb, body, "            ");
+                }
+                sb.Append("            float v = FusedRow[c];\n");
+                AppendIndented(sb, cachedTail, "            ");
+                sb.Append("        }\n        else\n        {\n");
+                AppendIndented(sb, body, "            ");
+                sb.Append($"            float v = {x};\n");
+                AppendIndented(sb, tail, "            ");
+                sb.Append("        }\n    }\n");
+            }
+            switch (row.Kind) {
+                case FusedReduction.Sum:
+                case FusedReduction.Mean:
+                    sb.Append("    float acc = 0.0f;\n");
+                    First("acc += v;");
+                    sb.Append("    acc = FusedGroupSum(acc, t);\n");
+                    sb.Append(row.Kind == FusedReduction.Sum ? $"    if (t == 0)\n        O{jr}[row] = acc;\n" : $"    if (t == 0)\n        O{jr}[row] = acc / n;\n");
+                    break;
+                case FusedReduction.RMSNorm: {
+                    sb.Append("    float acc = 0.0f;\n");
+                    First("acc += v * v;");
+                    sb.Append("    float den = sqrt(FusedGroupSum(acc, t) / n + Epsilon);\n");
+                    string tail = $"O{jr}[i] = r{row.Scale} * (v / den);";
+                    Later(tail, tail, true);
+                    break;
+                }
+                case FusedReduction.LayerNorm: {
+                    sb.Append("    float acc = 0.0f, acc2 = 0.0f;\n");
+                    First("acc += v;\nacc2 += v * v;");
+                    sb.Append("    float mean = FusedGroupSum(acc, t) / n;\n");
+                    sb.Append("    float variance = FusedGroupSum(acc2, t) / n - mean * mean;\n");
+                    sb.Append("    float den = sqrt(variance + Epsilon);\n");
+                    string tail = $"O{jr}[i] = r{row.Scale} * ((v - mean) / den) + r{row.Bias};";
+                    Later(tail, tail, true);
+                    break;
+                }
+                case FusedReduction.Softmax:
+                    sb.Append("    float acc = asfloat(0xff800000u);\n");
+                    First("acc = max(acc, v);");
+                    sb.Append("    float m = FusedGroupMax(acc, t);\n    float acc2 = 0.0f;\n");
+                    // The cache keeps exp(x - max) for the last pass.
+                    Later("float e = exp(v - m);\nFusedRow[c] = e;\nacc2 += e;", "acc2 += exp(v - m);", false);
+                    sb.Append("    float sum = FusedGroupSum(acc2, t);\n");
+                    Later($"O{jr}[i] = v / sum;", $"O{jr}[i] = exp(v - m) / sum;", false);
+                    break;
+                default:
+                    throw new NotSupportedException(row.Kind.ToString());
+            }
+        }
+
+        private const string HlslRowHelpers = @"
+// Row kernels: the 256 threads of a group combine their partial results, and keep a row of up to 4096 values.
+groupshared float FusedShared[256];
+groupshared float FusedRow[4096];
+
+float FusedGroupSum(float v, uint t)
+{
+    FusedShared[t] = v;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint s = 128; s > 0; s >>= 1)
+    {
+        if (t < s)
+            FusedShared[t] += FusedShared[t + s];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    float r = FusedShared[0];
+    GroupMemoryBarrierWithGroupSync();
+    return r;
+}
+
+float FusedGroupMax(float v, uint t)
+{
+    FusedShared[t] = v;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint s = 128; s > 0; s >>= 1)
+    {
+        if (t < s)
+            FusedShared[t] = max(FusedShared[t], FusedShared[t + s]);
+        GroupMemoryBarrierWithGroupSync();
+    }
+    float r = FusedShared[0];
+    GroupMemoryBarrierWithGroupSync();
+    return r;
+}
+";
+
+        /// <summary>
+        /// The C# loop of one pass over a row, from <c>start</c> to <c>end</c>: reads and instructions at each position,
+        /// then <paramref name="tail"/>. With strided forms or Concats it walks spans of the innermost axis.
+        /// </summary>
+        private static void AppendCpuPass(StringBuilder sb, (string key, string hash, FusedProgram program, string modes) k, bool spans, string tail) {
+            var program = k.program;
+            var stridedReads = Enumerable.Range(0, program.InputCount).Where(m => ReadMode(k, m) == 'B').ToList();
+            var stridedOutputs = Enumerable.Range(0, program.Outputs.Count).Where(j => OutputMode(k, j) == 'B').ToList();
+            int concatCount = program.ConcatCount;
+            string indent;
+            if (spans) {
+                sb.Append("                for (int span = start; span < end;) {\n");
+                sb.Append("                    int spanEnd = min(end, span + inner - span % inner);\n");
+                foreach (int m in stridedReads) {
+                    sb.Append($"                    float* p{m} = x{m} + a.Offset({m}, span);\n");
+                }
+                foreach (int j in stridedOutputs) {
+                    sb.Append($"                    float* pw{j} = y{j} + a.Offset({FusedIndexing.OutputSlot + j}, span);\n");
+                }
+                for (int q = 0; q < concatCount; q++) {
+                    sb.Append($"                    int qs{q} = a.Offset({FusedIndexing.ConcatSlot + q}, span);\n");
+                }
+                sb.Append("                    for (int i = span; i < spanEnd; i++) {\n");
+                indent = "                        ";
+                sb.Append($"{indent}int t = i - span;\n");
+                for (int q = 0; q < concatCount; q++) {
+                    sb.Append($"{indent}int q{q} = qs{q} + t * tq{q};\n");
+                }
+            } else {
+                sb.Append("                for (int i = start; i < end; i++) {\n");
+                indent = "                    ";
+            }
+            for (int m = 0; m < program.InputCount; m++) {
+                string guard = Guard(program, m);
+                string value = ReadMode(k, m) switch {
+                    'F' => $"x{m}[i]",
+                    'S' => guard == null ? $"s{m}" : $"x{m}[a.Base[{m}]]",
+                    _ => $"p{m}[t * t{m}]",
+                };
+                sb.Append(guard == null ? $"{indent}float r{m} = {value};\n" : $"{indent}float r{m} = ({guard}) ? {value} : 0.0f;\n");
+            }
+            AppendIndented(sb, Instructions(program, hlsl: false), indent);
+            AppendIndented(sb, tail, indent);
+            if (spans) {
+                sb.Append("                    }\n                    span = spanEnd;\n                }\n");
+            } else {
+                sb.Append("                }\n");
+            }
+        }
+
+        /// <summary>
+        /// The body of a CPU row kernel: one job iteration per row. A row of up to <see cref="RowCache"/> values is kept
+        /// on the stack after the first pass, and reduced there four values at a time; a longer row is computed again
+        /// in each pass.
+        /// </summary>
+        private static void EmitRowCSharp(StringBuilder sb, (string key, string hash, FusedProgram program, string modes) k) {
+            var program = k.program;
+            var row = program.Row;
+            int jr = RowOutput(program);
+            string x = $"r{row.Input}";
+            sb.Append("                int start = block * a.RowLength;\n                int end = start + a.RowLength;\n");
+            sb.Append("                float n = a.RowLength;\n");
+            var stridedReads = Enumerable.Range(0, program.InputCount).Where(m => ReadMode(k, m) == 'B').ToList();
+            var stridedOutputs = Enumerable.Range(0, program.Outputs.Count).Where(j => OutputMode(k, j) == 'B').ToList();
+            int concatCount = program.ConcatCount;
+            bool spans = stridedReads.Count + stridedOutputs.Count + concatCount > 0;
+            if (spans) {
+                sb.Append("                int inner = a.Rank > 0 ? a.Dims[a.Rank - 1] : 1;\n");
+                string Innermost(int slot) => $"a.Rank > 0 ? a.Strides[{slot} * FusedArgs.MaxRank + a.Rank - 1] : 0";
+                foreach (int m in stridedReads) {
+                    sb.Append($"                int t{m} = {Innermost(m)};\n");
+                }
+                foreach (int j in stridedOutputs) {
+                    sb.Append($"                int tw{j} = {Innermost(FusedIndexing.OutputSlot + j)};\n");
+                }
+                for (int q = 0; q < concatCount; q++) {
+                    sb.Append($"                int tq{q} = {Innermost(FusedIndexing.ConcatSlot + q)};\n");
+                    sb.Append($"                int CL{q} = a.Splits[{2 * q}], CM{q} = a.Splits[{2 * q + 1}];\n");
+                }
+            }
+            var writes = new StringBuilder();
+            for (int j = 0; j < program.Outputs.Count; j++) {
+                if (j != jr) {
+                    string target = OutputMode(k, j) == 'F' ? $"y{j}[i]" : $"pw{j}[t * tw{j}]";
+                    writes.Append($"{target} = r{program.Outputs[j]};\n");
+                }
+            }
+
+            // A row that fits: the values on the stack.
+            var cachedSb = new StringBuilder();
+            cachedSb.Append($"                float* row = stackalloc float[{RowCache}];\n");
+            AppendCpuPass(cachedSb, k, spans, writes + $"row[i - start] = {x};");
+            switch (row.Kind) {
+                case FusedReduction.Sum:
+                    cachedSb.Append($"                y{jr}[block] = FusedRowSum(row, a.RowLength);\n");
+                    break;
+                case FusedReduction.Mean:
+                    cachedSb.Append($"                y{jr}[block] = FusedRowSum(row, a.RowLength) / n;\n");
+                    break;
+                case FusedReduction.RMSNorm:
+                    cachedSb.Append("                float den = sqrt(FusedRowSumSquares(row, a.RowLength) / n + a.Epsilon);\n");
+                    AppendCpuPass(cachedSb, k, spans, $"y{jr}[i] = r{row.Scale} * (row[i - start] / den);");
+                    break;
+                case FusedReduction.LayerNorm:
+                    cachedSb.Append("                float mean = FusedRowSum(row, a.RowLength) / n;\n");
+                    cachedSb.Append("                float variance = FusedRowSumSquares(row, a.RowLength) / n - mean * mean;\n");
+                    cachedSb.Append("                float den = sqrt(variance + a.Epsilon);\n");
+                    AppendCpuPass(cachedSb, k, spans, $"y{jr}[i] = r{row.Scale} * ((row[i - start] - mean) / den) + r{row.Bias};");
+                    break;
+                case FusedReduction.Softmax:
+                    cachedSb.Append("                float m = FusedRowMax(row, a.RowLength);\n");
+                    cachedSb.Append("                float sum = FusedRowExp(row, a.RowLength, m);\n");
+                    cachedSb.Append($"                for (int j = 0; j < a.RowLength; j++) {{\n                    y{jr}[start + j] = row[j] / sum;\n                }}\n");
+                    break;
+            }
+            sb.Append($"                if (a.RowLength <= {RowCache}) {{\n");
+            AppendIndented(sb, cachedSb.ToString(), "    ");
+            sb.Append("                } else {\n");
+
+            // A longer row: every pass computes the values again.
+            var longSb = new StringBuilder();
+            switch (row.Kind) {
+                case FusedReduction.Sum:
+                case FusedReduction.Mean:
+                    longSb.Append("                float acc = 0.0f;\n");
+                    AppendCpuPass(longSb, k, spans, writes + $"acc += {x};");
+                    longSb.Append(row.Kind == FusedReduction.Sum ? $"                y{jr}[block] = acc;\n" : $"                y{jr}[block] = acc / n;\n");
+                    break;
+                case FusedReduction.RMSNorm:
+                    longSb.Append("                float acc = 0.0f;\n");
+                    AppendCpuPass(longSb, k, spans, writes + $"acc += {x} * {x};");
+                    longSb.Append("                float den = sqrt(acc / n + a.Epsilon);\n");
+                    AppendCpuPass(longSb, k, spans, $"y{jr}[i] = r{row.Scale} * ({x} / den);");
+                    break;
+                case FusedReduction.LayerNorm:
+                    longSb.Append("                float acc = 0.0f, acc2 = 0.0f;\n");
+                    AppendCpuPass(longSb, k, spans, writes + $"acc += {x};\nacc2 += {x} * {x};");
+                    longSb.Append("                float mean = acc / n;\n");
+                    longSb.Append("                float variance = acc2 / n - mean * mean;\n");
+                    longSb.Append("                float den = sqrt(variance + a.Epsilon);\n");
+                    AppendCpuPass(longSb, k, spans, $"y{jr}[i] = r{row.Scale} * (({x} - mean) / den) + r{row.Bias};");
+                    break;
+                case FusedReduction.Softmax:
+                    longSb.Append("                float acc = float.NegativeInfinity;\n");
+                    AppendCpuPass(longSb, k, spans, writes + $"acc = max(acc, {x});");
+                    longSb.Append("                float m = acc;\n                float acc2 = 0.0f;\n");
+                    AppendCpuPass(longSb, k, spans, $"acc2 += exp({x} - m);");
+                    longSb.Append("                float sum = acc2;\n");
+                    AppendCpuPass(longSb, k, spans, $"y{jr}[i] = exp({x} - m) / sum;");
+                    break;
+                default:
+                    throw new NotSupportedException(row.Kind.ToString());
+            }
+            AppendIndented(sb, longSb.ToString(), "    ");
+            sb.Append("                }\n");
+        }
+
         private static void AppendInstructions(StringBuilder sb, FusedProgram program, bool hlsl) {
             int concat = 0;
             for (int k = 0; k < program.Instructions.Count; k++) {
@@ -459,6 +855,67 @@ float FusedGelu(float v)
 {
     return (FusedErf(v / sqrt(2)) + 1) * v * 0.5f;
 }
+";
+
+        private const string CSharpRowHelpers = @"
+        // Row kernels: reductions of a row kept on the stack, four values at a time.
+        private static float FusedRowSum(float* p, int n) {
+            float4 acc = 0;
+            int j = 0;
+            for (; j + 4 <= n; j += 4) {
+                acc += *(float4*)(p + j);
+            }
+            float s = acc.x + acc.y + acc.z + acc.w;
+            for (; j < n; j++) {
+                s += p[j];
+            }
+            return s;
+        }
+
+        private static float FusedRowSumSquares(float* p, int n) {
+            float4 acc = 0;
+            int j = 0;
+            for (; j + 4 <= n; j += 4) {
+                float4 v = *(float4*)(p + j);
+                acc += v * v;
+            }
+            float s = acc.x + acc.y + acc.z + acc.w;
+            for (; j < n; j++) {
+                s += p[j] * p[j];
+            }
+            return s;
+        }
+
+        private static float FusedRowMax(float* p, int n) {
+            float4 acc = float.NegativeInfinity;
+            int j = 0;
+            for (; j + 4 <= n; j += 4) {
+                acc = max(acc, *(float4*)(p + j));
+            }
+            float s = cmax(acc);
+            for (; j < n; j++) {
+                s = max(s, p[j]);
+            }
+            return s;
+        }
+
+        /// <summary>Replaces each value v with exp(v - m) and returns their sum.</summary>
+        private static float FusedRowExp(float* p, int n, float m) {
+            float4 acc = 0;
+            int j = 0;
+            for (; j + 4 <= n; j += 4) {
+                float4 v = exp(*(float4*)(p + j) - m);
+                *(float4*)(p + j) = v;
+                acc += v;
+            }
+            float s = acc.x + acc.y + acc.z + acc.w;
+            for (; j < n; j++) {
+                float v = exp(p[j] - m);
+                p[j] = v;
+                s += v;
+            }
+            return s;
+        }
 ";
 
         private const string CSharpHelpers = @"

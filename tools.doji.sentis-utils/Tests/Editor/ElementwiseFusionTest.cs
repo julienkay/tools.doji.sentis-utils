@@ -184,6 +184,94 @@ namespace Doji.AI.Editor.Tests {
                 },
             },
             new() {
+                // A residual add, then a norm: the sum is also an output, written in the first pass over each row.
+                Name = "AddRMSNorm",
+                Shapes = new[] { new TensorShape(5, 7, 96), new TensorShape(5, 7, 96), new TensorShape(96) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(5, 7, 96), "x");
+                    var y = graph.AddInput<float>(new TensorShape(5, 7, 96), "y");
+                    var w = graph.AddInput<float>(new TensorShape(96), "w");
+                    var h = x + y;
+                    return graph.Compile(h, F.RMSNorm(F.Gelu(h), w, 1e-5f));
+                },
+            },
+            new() {
+                // Attention scores: scale, add a mask that broadcasts, softmax over rows longer than a thread group.
+                Name = "MaskedSoftmax",
+                Shapes = new[] { new TensorShape(2, 3, 5, 300), new TensorShape(5, 300) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(2, 3, 5, 300), "x");
+                    var mask = graph.AddInput<float>(new TensorShape(5, 300), "mask");
+                    return graph.Compile(F.Softmax(x * 0.125f + mask, -1));
+                },
+            },
+            new() {
+                // A norm of a transposed input: the rows read across the input's rows.
+                Name = "TransposedLayerNorm",
+                Shapes = new[] { new TensorShape(4, 24, 16), new TensorShape(24), new TensorShape(24), new TensorShape(24) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(4, 24, 16), "x");
+                    var b = graph.AddInput<float>(new TensorShape(24), "b");
+                    var s = graph.AddInput<float>(new TensorShape(24), "s");
+                    var c = graph.AddInput<float>(new TensorShape(24), "c");
+                    return graph.Compile(F.LayerNorm(x.Transpose(1, 2) + b, s, c, 1e-5f));
+                },
+            },
+            new() {
+                Name = "MeanOfSquares",
+                Shapes = new[] { new TensorShape(6, 40, 33) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(6, 40, 33), "x");
+                    return graph.Compile(F.ReduceMean(F.Square(x - 0.5f), -1, true));
+                },
+            },
+            new() {
+                Name = "SumOfExp",
+                Shapes = new[] { new TensorShape(300, 70) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(300, 70), "x");
+                    return graph.Compile(F.ReduceSum(F.Exp(x), -1));
+                },
+            },
+            new() {
+                // Heads back to channels, then a norm: a row spans the heads, so offsets step across axes inside it.
+                Name = "MergeHeadsRMSNorm",
+                Shapes = new[] { new TensorShape(2, 4, 6, 8), new TensorShape(32) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(2, 4, 6, 8), "x");
+                    var w = graph.AddInput<float>(new TensorShape(32), "w");
+                    return graph.Compile(F.RMSNorm(F.Sigmoid(x).Transpose(1, 2).Reshape(new[] { 2, 6, 32 }), w, 1e-5f));
+                },
+            },
+            new() {
+                // Rows longer than the kernels keep between passes: each pass computes the values again.
+                Name = "LongRowSoftmax",
+                Shapes = new[] { new TensorShape(3, 5000) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(3, 5000), "x");
+                    return graph.Compile(F.Softmax(x * 3f, -1));
+                },
+            },
+            new() {
+                Name = "LongRowLayerNorm",
+                Shapes = new[] { new TensorShape(2, 4500), new TensorShape(2, 4500), new TensorShape(4500), new TensorShape(4500) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(2, 4500), "x");
+                    var y = graph.AddInput<float>(new TensorShape(2, 4500), "y");
+                    var s = graph.AddInput<float>(new TensorShape(4500), "s");
+                    var c = graph.AddInput<float>(new TensorShape(4500), "c");
+                    return graph.Compile(F.LayerNorm(x * y, s, c, 1e-5f));
+                },
+            },
+            new() {
                 Name = "NotGenerated",
                 Generated = false,
                 Shapes = new[] { Matrix, Matrix },

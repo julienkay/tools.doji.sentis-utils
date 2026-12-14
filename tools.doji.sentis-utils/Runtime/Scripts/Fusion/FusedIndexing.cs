@@ -51,6 +51,13 @@ namespace Doji.AI.Fusion {
             /// </summary>
             public string Modes;
             /// <summary>
+            /// For a program with a closing reduction: the length of a row, the last axis of the reduction's input. The
+            /// rows are the runs of <see cref="RowLength"/> output positions; there are <see cref="Length"/> /
+            /// <see cref="RowLength"/> of them.
+            /// </summary>
+            public int RowLength;
+            public int Rows => RowLength == 0 ? 0 : Length / RowLength;
+            /// <summary>
             /// The axis that a tiled kernel tiles with the innermost axis, or -1. Tiles keep both the forms contiguous
             /// along the innermost axis and those contiguous along this one (a transposed read) in contiguous runs.
             /// </summary>
@@ -112,6 +119,14 @@ namespace Doji.AI.Fusion {
             }
             var x = s[layer.inputs[0]];
             switch (layer) {
+                case L.ReduceSum or L.ReduceMean: {
+                    bool keepdims = layer is L.ReduceSum sum ? sum.keepdims : ((L.ReduceMean)layer).keepdims;
+                    s[layer.outputs[0]] = x.Reduce(Ints(ints, layer, 1, false), keepdims);
+                    return true;
+                }
+                case L.Softmax or L.RMSNormalization or L.LayerNormalization:
+                    s[layer.outputs[0]] = x;
+                    return true;
                 case L.Reshape r:
                     s[r.outputs[0]] = x.Reshape(Ints(ints, r, 1, false), r.allowZero);
                     return true;
@@ -270,15 +285,30 @@ namespace Doji.AI.Fusion {
 
         private static bool TryMap(FusedProgram program, FusedGraph graph, Func<int, int[]> ints, Launch launch) {
             var shapes = launch.Shapes;
-            // The domain: the sink of the highest rank. Every sink has its shape, up to leading axes of size 1.
+            // The domain: the sink of the highest rank, or the input of the closing reduction. Every sink has its
+            // shape, up to leading axes of size 1.
             int domainNode = graph.Sinks[0];
-            foreach (int n in graph.Sinks) {
-                if (shapes[graph.Nodes[n].Tensor].rank > shapes[graph.Nodes[domainNode].Tensor].rank) {
-                    domainNode = n;
+            if (graph.Reduction == null) {
+                foreach (int n in graph.Sinks) {
+                    if (shapes[graph.Nodes[n].Tensor].rank > shapes[graph.Nodes[domainNode].Tensor].rank) {
+                        domainNode = n;
+                    }
                 }
             }
             var domain = shapes[graph.Nodes[domainNode].Tensor];
             launch.Length = domain.length;
+            if (graph.Reduction != null) {
+                if (domain.rank == 0) {
+                    return false;
+                }
+                launch.RowLength = domain[-1];
+                if (launch.RowLength == 0) {
+                    return false; // empty rows: the layers write what a reduction of nothing gives
+                }
+                if (program.Row.PerRow && shapes[graph.Reduction.outputs[0]].length != launch.Rows) {
+                    return false; // the Reduce does not reduce the last axis alone
+                }
+            }
             var space = new Space();
             var root = space.NewMap(domain.rank);
             for (int a = 0; a < domain.rank; a++) {
@@ -320,6 +350,9 @@ namespace Doji.AI.Fusion {
             }
             for (int j = 0; j < program.Outputs.Count; j++) {
                 int node = graph.OutputNodes[j];
+                if (node < 0) {
+                    continue; // the reduction's result: by row, or at the position of its input value
+                }
                 var shape = shapes[graph.Nodes[node].Tensor];
                 var (b, coef) = Linear(maps[node], shape);
                 if (!IsBijection(space, b, coef, shape.length)) {
@@ -358,7 +391,8 @@ namespace Doji.AI.Fusion {
             var layer = node.Step;
             var vs = shapes[vTensor];
             var us = shapes[node.Tensor];
-            if (FusedProgram.TryGetOp(layer, out _, out _, out _) || layer is L.Expand) {
+            if (FusedProgram.TryGetOp(layer, out _, out _, out _) || layer is L.Expand or L.RMSNormalization or L.LayerNormalization) {
+                // A norm's scale and bias broadcast to its input as an elementwise layer's input does.
                 return Restrict(space, v, vs, us);
             }
             switch (layer) {
@@ -613,6 +647,9 @@ namespace Doji.AI.Fusion {
                 stride *= launch.Dims[a];
             }
             var modes = new char[program.InputCount + 1 + program.Outputs.Count];
+            for (int j = 0; j < program.Outputs.Count; j++) {
+                modes[program.InputCount + 1 + j] = 'R'; // the forms below overwrite all but the reduction's result
+            }
             for (int f = 0; f < forms.Count; f++) {
                 var (slot, b, _) = forms[f];
                 var s = new int[FusedArgs.MaxRank];
@@ -640,7 +677,8 @@ namespace Doji.AI.Fusion {
             }
             modes[program.InputCount] = '/';
             launch.Modes = new string(modes);
-            launch.TileAxis = TileAxis(forms, launch);
+            // A row kernel walks rows in order: no tiles.
+            launch.TileAxis = program.HasRow ? -1 : TileAxis(forms, launch);
             if (launch.TileAxis >= 0) {
                 launch.Modes += "/T";
             }

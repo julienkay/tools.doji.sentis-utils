@@ -64,6 +64,15 @@ namespace Doji.AI.Fusion {
         /// <summary>For a tiled kernel: the number of tiles.</summary>
         public int Tiles;
 
+        /// <summary>For a row kernel: the values of one row, the last axis of the reduction's input.</summary>
+        public int RowLength;
+
+        /// <summary>For a row kernel: the number of rows. Each job iteration computes one row.</summary>
+        public int Rows;
+
+        /// <summary>For a row kernel of a norm: its epsilon.</summary>
+        public float Epsilon;
+
         /// <summary>The number of job iterations for <see cref="Length"/> values.</summary>
         public int Blocks => (Length + Block - 1) / Block;
 

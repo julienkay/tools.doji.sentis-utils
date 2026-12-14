@@ -6,15 +6,15 @@ using Unity.InferenceEngine;
 namespace Doji.AI.Fusion {
 
     /// <summary>
-    /// Replaces groups of elementwise and layout layers of a model with one <c>FusedElementwise</c> layer each:
-    /// phases 2 and 3 of the fusion compiler. The layer runs a kernel generated in the Editor when one is registered
+    /// Replaces groups of elementwise and layout layers of a model, optionally closed by a row reduction, with one
+    /// <c>FusedElementwise</c> layer each: phases 2 to 4 of the fusion compiler. The layer runs a kernel generated in the Editor when one is registered
     /// for it, and its original layers otherwise.
     /// </summary>
     /// <remarks>
     /// Elementwise layers on floats join (see <c>FusedOp</c>), and layout layers on floats (Reshape, Flatten, Squeeze,
     /// Unsqueeze, Identity, Transpose, MoveDim, Slice, Narrow, Select, Split, Expand, Concat of two or three tensors),
-    /// which become index math in the kernel (see <c>FusedIndexing</c>). Reductions do not join yet. Inputs may
-    /// broadcast. A model with fused layers cannot be saved with <c>ModelWriter</c>. Run it before a worker is created.
+    /// which become index math in the kernel (see <c>FusedIndexing</c>). A group may end with one reduction over the
+    /// last axis: ReduceSum, ReduceMean, Softmax, RMSNormalization or LayerNormalization. Inputs may broadcast. A model with fused layers cannot be saved with <c>ModelWriter</c>. Run it before a worker is created.
     /// </remarks>
     public static class ElementwiseFusion {
 
@@ -58,13 +58,10 @@ namespace Doji.AI.Fusion {
             }
             var result = new List<FusedElementwise>();
             foreach (var group in plan.Groups) {
-                if (group.Reduction != null) {
-                    continue;
-                }
                 FusedProgram program;
                 FusedGraph graph;
                 try {
-                    program = FusedGraph.Build(group.Layers, group.Outputs, ScalarConstant, out graph);
+                    program = FusedGraph.Build(group.Layers, group.Outputs, ScalarConstant, out graph, group.Reduction);
                 } catch (NotSupportedException) {
                     continue;
                 }

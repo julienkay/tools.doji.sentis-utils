@@ -28,6 +28,47 @@ namespace Doji.AI.Fusion {
         Concat3,
     }
 
+    /// <summary>The closing row reduction of a fused group: over the last axis of its input.</summary>
+    internal enum FusedReduction : byte {
+        None,
+        /// <summary>ReduceSum: one value per row.</summary>
+        Sum,
+        /// <summary>ReduceMean: one value per row.</summary>
+        Mean,
+        /// <summary>Softmax: exp(x - max) / sum, the size of the input.</summary>
+        Softmax,
+        /// <summary>RMSNormalization: scale * (x / sqrt(mean(x * x) + epsilon)).</summary>
+        RMSNorm,
+        /// <summary>LayerNormalization: scale * ((x - mean) / sqrt(variance + epsilon)) + bias.</summary>
+        LayerNorm,
+    }
+
+    /// <summary>
+    /// The closing reduction of a <see cref="FusedProgram"/>: its kind and the registers it reads. Its result is the
+    /// register <see cref="FusedProgram.ReductionRegister"/>.
+    /// </summary>
+    internal readonly struct FusedRow {
+        public readonly FusedReduction Kind;
+        /// <summary>The register of the reduced values.</summary>
+        public readonly int Input;
+        /// <summary>The register of the scale of a norm, or -1.</summary>
+        public readonly int Scale;
+        /// <summary>The register of the bias of a LayerNormalization, or -1.</summary>
+        public readonly int Bias;
+        public readonly float Epsilon;
+
+        public FusedRow(FusedReduction kind, int input, int scale = -1, int bias = -1, float epsilon = 0) {
+            Kind = kind;
+            Input = input;
+            Scale = scale;
+            Bias = bias;
+            Epsilon = epsilon;
+        }
+
+        /// <summary>Whether the reduction writes one value per row (a Reduce layer) instead of one per input value.</summary>
+        public bool PerRow => Kind is FusedReduction.Sum or FusedReduction.Mean;
+    }
+
     /// <summary>
     /// One operation of a <see cref="FusedProgram"/>. Its operands are registers: the reads first, then the result of
     /// each instruction before it.
@@ -71,11 +112,13 @@ namespace Doji.AI.Fusion {
     /// computes at run time from the layout layers between the tensor and the output (see <c>FusedIndexing</c>). The
     /// kernel does not know the layout layers; it only knows each read's mode (full, scalar or strided) and its guard: a
     /// read inside one input of a Concat reads only where the output position falls in that input.
+    /// <para>A program with a <see cref="Row"/> reduction runs one row of the reduction's input at a time, and computes
+    /// the instructions again in each pass over the row (statistics, then the values).</para>
     /// </remarks>
     internal sealed class FusedProgram {
 
         /// <summary>The version of the text format. Change it when the meaning of an instruction changes.</summary>
-        public const string Version = "e2";
+        public const string Version = "e3";
 
         /// <summary>The most Concat instructions of one program.</summary>
         public const int MaxConcats = 4;
@@ -92,21 +135,35 @@ namespace Doji.AI.Fusion {
         /// <summary>The instructions. Instruction k writes register InputCount + k.</summary>
         public IReadOnlyList<FusedInstruction> Instructions { get; }
 
-        /// <summary>The register of each output, in the order of the fused layer's outputs.</summary>
+        /// <summary>
+        /// The register of each output, in the order of the fused layer's outputs. <see cref="ReductionRegister"/> is
+        /// the result of the closing reduction.
+        /// </summary>
         public IReadOnlyList<int> Outputs { get; }
+
+        /// <summary>The closing reduction; its kind is <see cref="FusedReduction.None"/> for a group without one.</summary>
+        public FusedRow Row { get; }
 
         /// <summary>The canonical text: the version, the reads, the instructions and the outputs.</summary>
         public string Text { get; }
 
-        public FusedProgram(int inputCount, IReadOnlyList<int> guards, IReadOnlyList<FusedInstruction> instructions, IReadOnlyList<int> outputs) {
+        public FusedProgram(int inputCount, IReadOnlyList<int> guards, IReadOnlyList<FusedInstruction> instructions, IReadOnlyList<int> outputs,
+            FusedRow row = default) {
             InputCount = inputCount;
             Guards = guards;
             Instructions = instructions;
             Outputs = outputs;
+            Row = row;
             Text = BuildText();
         }
 
         public int RegisterCount => InputCount + Instructions.Count;
+
+        /// <summary>The register of the closing reduction's result: after the instructions.</summary>
+        public int ReductionRegister => RegisterCount;
+
+        /// <summary>Whether the program ends with a row reduction.</summary>
+        public bool HasRow => Row.Kind != FusedReduction.None;
 
         /// <summary>The number of Concat instructions.</summary>
         public int ConcatCount => Instructions.Count(i => i.IsConcat);
@@ -135,6 +192,13 @@ namespace Doji.AI.Fusion {
                 }
             }
             sb.Append('|');
+            if (HasRow) {
+                sb.Append(Row.Kind).Append(' ').Append(Row.Input).Append(' ').Append(Row.Scale).Append(' ').Append(Row.Bias)
+                    .Append(' ').Append(Hex(Row.Epsilon));
+            } else {
+                sb.Append('-');
+            }
+            sb.Append('|');
             for (int k = 0; k < Outputs.Count; k++) {
                 if (k > 0) {
                     sb.Append(',');
@@ -153,7 +217,7 @@ namespace Doji.AI.Fusion {
 
         /// <summary>
         /// The key of a kernel: the program text and the modes, one letter per read, a slash, and one letter per
-        /// output: "FBS/F".
+        /// output: "FBS/F". The result of a closing reduction has the letter R.
         /// </summary>
         public string Key(string modes) => Text + "|" + modes;
 
@@ -162,7 +226,7 @@ namespace Doji.AI.Fusion {
         /// layout layer that <c>FusedIndexing</c> maps, with its data inputs and outputs float.
         /// </summary>
         public static bool Supports(Layer layer, TensorSizes sizes) {
-            bool layout = FusedIndexing.IsLayout(layer);
+            bool layout = FusedIndexing.IsLayout(layer) || TryGetReduction(layer, out _, out _);
             if (!layout && !TryGetOp(layer, out _, out _, out _)) {
                 return false;
             }
@@ -184,6 +248,22 @@ namespace Doji.AI.Fusion {
                 return false;
             }
             return layout || layer.outputs.Length == 1;
+        }
+
+        /// <summary>
+        /// The kind of the reduction <paramref name="layer"/>, if a fused kernel can close a group with it. Whether it
+        /// reduces over the last axis is the grouping's check.
+        /// </summary>
+        public static bool TryGetReduction(Layer layer, out FusedReduction kind, out float epsilon) {
+            epsilon = 0;
+            switch (layer) {
+                case L.ReduceSum: kind = FusedReduction.Sum; return true;
+                case L.ReduceMean: kind = FusedReduction.Mean; return true;
+                case L.Softmax: kind = FusedReduction.Softmax; return true;
+                case L.RMSNormalization r: kind = FusedReduction.RMSNorm; epsilon = r.epsilon; return true;
+                case L.LayerNormalization l: kind = FusedReduction.LayerNorm; epsilon = l.epsilon; return true;
+                default: kind = FusedReduction.None; return false;
+            }
         }
 
         /// <summary>The operation of the elementwise <paramref name="layer"/> and its parameters.</summary>
@@ -242,7 +322,7 @@ namespace Doji.AI.Fusion {
         /// </summary>
         public static FusedProgram Parse(string key, out string modes) {
             var parts = key.Split('|');
-            if (parts.Length != 6 || parts[0] != Version) {
+            if (parts.Length != 7 || parts[0] != Version) {
                 throw new FormatException($"Not a fused kernel key of version {Version}: {key}");
             }
             int inputCount = int.Parse(parts[1], CultureInfo.InvariantCulture);
@@ -275,9 +355,15 @@ namespace Doji.AI.Fusion {
                     instructions.Add(new FusedInstruction(op, operands[0], operands[1], operands[2], p0, p1));
                 }
             }
-            var outputs = parts[4].Split(',').Select(o => int.Parse(o, CultureInfo.InvariantCulture)).ToList();
-            modes = parts[5];
-            var program = new FusedProgram(inputCount, guards, instructions, outputs);
+            var row = default(FusedRow);
+            if (parts[4] != "-") {
+                var f = parts[4].Split(' ');
+                row = new FusedRow((FusedReduction)Enum.Parse(typeof(FusedReduction), f[0]), int.Parse(f[1], CultureInfo.InvariantCulture),
+                    int.Parse(f[2], CultureInfo.InvariantCulture), int.Parse(f[3], CultureInfo.InvariantCulture), FromHex(f[4]));
+            }
+            var outputs = parts[5].Split(',').Select(o => int.Parse(o, CultureInfo.InvariantCulture)).ToList();
+            modes = parts[6];
+            var program = new FusedProgram(inputCount, guards, instructions, outputs, row);
             if (program.Key(modes) != key) {
                 throw new FormatException($"The key does not read back the same: {key}");
             }

@@ -48,8 +48,14 @@ namespace Doji.AI.Fusion {
         /// <summary>The Concat layer of each Concat instruction.</summary>
         public L.Concat[] ConcatLayers;
 
-        /// <summary>The nodes of the sinks: the outputs that no layer of the group reads.</summary>
+        /// <summary>
+        /// The nodes of the sinks: the outputs that no layer of the group reads. With a closing reduction, the first
+        /// sink is the reduction's input, whose shape is the index space of the kernel.
+        /// </summary>
         public int[] Sinks;
+
+        /// <summary>The closing reduction layer of the group, or null.</summary>
+        public Layer Reduction;
 
         /// <summary>
         /// Builds the program of a group and its graph. The program starts from the sinks and follows each data
@@ -60,10 +66,14 @@ namespace Doji.AI.Fusion {
         /// <param name="layers">The layers of the group, in the order of the model.</param>
         /// <param name="outputs">The tensors the group writes.</param>
         /// <param name="scalarConstant">The value of a scalar float constant, or null.</param>
+        /// <param name="reduction">The closing reduction of the group, or null. Its input is the first sink; its scale
+        /// and bias are read at the position of each value along the row.</param>
         /// <exception cref="NotSupportedException">The group needs what the kernels cannot do: a Concat inside a
-        /// Concat, more than <see cref="FusedProgram.MaxConcats"/> Concats, or an output inside a Concat input.</exception>
-        public static FusedProgram Build(IReadOnlyList<Layer> layers, IReadOnlyList<int> outputs, Func<int, float?> scalarConstant, out FusedGraph graph) {
-            var b = new Builder(layers, scalarConstant);
+        /// Concat, more than <see cref="FusedProgram.MaxConcats"/> Concats, an output inside a Concat input, a reduction
+        /// the kernels do not have, or a layer after the reduction.</exception>
+        public static FusedProgram Build(IReadOnlyList<Layer> layers, IReadOnlyList<int> outputs, Func<int, float?> scalarConstant, out FusedGraph graph,
+            Layer reduction = null) {
+            var b = new Builder(layers, scalarConstant, reduction);
             var program = b.Run(outputs);
             graph = b.Graph;
             return program;
@@ -85,12 +95,14 @@ namespace Doji.AI.Fusion {
             private readonly Dictionary<string, int> _memo = new();
             private readonly Dictionary<int, int> _constants = new();
             private readonly Dictionary<int, (int register, int node, int guard)> _first = new();
+            private readonly Layer _reduction;
             private int _concats;
 
             public FusedGraph Graph { get; private set; }
 
-            public Builder(IReadOnlyList<Layer> layers, Func<int, float?> scalarConstant) {
+            public Builder(IReadOnlyList<Layer> layers, Func<int, float?> scalarConstant, Layer reduction) {
                 _scalarConstant = scalarConstant;
+                _reduction = reduction;
                 foreach (var layer in layers) {
                     foreach (int t in layer.outputs) {
                         if (t >= 0) {
@@ -107,8 +119,30 @@ namespace Doji.AI.Fusion {
 
             public FusedProgram Run(IReadOnlyList<int> outputs) {
                 var sinks = new List<int>();
+                var row = default(FusedRow);
+                int reductionOutput = -1;
+                if (_reduction != null) {
+                    if (!FusedProgram.TryGetReduction(_reduction, out var kind, out float epsilon)) {
+                        throw new NotSupportedException($"No fused kernel for the reduction {_reduction.GetType().Name}.");
+                    }
+                    reductionOutput = _reduction.outputs[0];
+                    if (_readInGroup.Contains(reductionOutput)) {
+                        throw new NotSupportedException("A layer of the group reads the reduction.");
+                    }
+                    int root = _nodes.Count;
+                    sinks.Add(root);
+                    int input = Visit(_reduction.inputs[0], -1, null, 0, "", -1);
+                    int scale = -1, bias = -1;
+                    if (kind is FusedReduction.RMSNorm or FusedReduction.LayerNorm) {
+                        scale = Visit(_reduction.inputs[1], root, _reduction, 1, "", -1);
+                    }
+                    if (kind == FusedReduction.LayerNorm) {
+                        bias = Visit(_reduction.inputs[2], root, _reduction, 2, "", -1);
+                    }
+                    row = new FusedRow(kind, input, scale, bias, epsilon);
+                }
                 foreach (int t in outputs) {
-                    if (!_readInGroup.Contains(t)) {
+                    if (!_readInGroup.Contains(t) && t != reductionOutput) {
                         sinks.Add(_nodes.Count);
                         Visit(t, -1, null, 0, "", -1);
                     }
@@ -119,6 +153,11 @@ namespace Doji.AI.Fusion {
                 var outputNodes = new List<int>();
                 var outputRegisters = new List<int>();
                 foreach (int t in outputs) {
+                    if (t == reductionOutput) {
+                        outputNodes.Add(-1);
+                        outputRegisters.Add(int.MaxValue);
+                        continue;
+                    }
                     var (register, node, guard) = _first[t];
                     if (guard >= 0) {
                         throw new NotSupportedException("An output of the group is inside a Concat input.");
@@ -127,6 +166,15 @@ namespace Doji.AI.Fusion {
                     outputRegisters.Add(Final(register));
                 }
                 var instructions = _instructions.Select(i => i.WithOperands(Final(i.A), Final(i.B), Final(i.C))).ToList();
+                int reductionRegister = _readNodes.Count + instructions.Count;
+                for (int j = 0; j < outputRegisters.Count; j++) {
+                    if (outputRegisters[j] == int.MaxValue) {
+                        outputRegisters[j] = reductionRegister;
+                    }
+                }
+                if (_reduction != null) {
+                    row = new FusedRow(row.Kind, Final(row.Input), Final(row.Scale), Final(row.Bias), row.Epsilon);
+                }
                 Graph = new FusedGraph {
                     Nodes = _nodes.ToArray(),
                     ReadNodes = _readNodes.ToArray(),
@@ -134,8 +182,9 @@ namespace Doji.AI.Fusion {
                     ConcatNodes = Enumerable.Range(0, _concats).Select(q => _concatNodes[q]).ToArray(),
                     ConcatLayers = Enumerable.Range(0, _concats).Select(q => _concatLayers[q]).ToArray(),
                     Sinks = sinks.ToArray(),
+                    Reduction = _reduction,
                 };
-                return new FusedProgram(_readNodes.Count, _guards.ToArray(), instructions, outputRegisters);
+                return new FusedProgram(_readNodes.Count, _guards.ToArray(), instructions, outputRegisters, row);
             }
 
             /// <summary>Reads are registers 0 to R - 1; instructions follow.</summary>
@@ -179,6 +228,8 @@ namespace Doji.AI.Fusion {
                         b = Visit(layer.inputs[1], node, layer, 1, path, guard);
                     }
                     register = Emit(new FusedInstruction(op, a, b, c, p0, p1));
+                } else if (layer == _reduction) {
+                    throw new NotSupportedException("A layer of the group reads the reduction.");
                 } else if (layer is L.Concat) {
                     if (guard >= 0) {
                         throw new NotSupportedException("A Concat inside a Concat input.");

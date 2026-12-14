@@ -11,8 +11,8 @@ using UnityEngine;
 namespace Doji.AI.Fusion {
 
     /// <summary>
-    /// A group of elementwise and layout layers that runs as one generated kernel: one pass over memory instead of
-    /// one per layer, and no copies for the layout layers.
+    /// A group of elementwise and layout layers, optionally closed by a row reduction, that runs as one generated
+    /// kernel: one pass over memory instead of one per layer, and no copies for the layout layers.
     /// </summary>
     /// <remarks>
     /// <para>The layer holds the layers it replaces. At each run it computes the shapes and the offsets of its reads
@@ -22,6 +22,8 @@ namespace Doji.AI.Fusion {
     /// <para>Each read and output has a mode: F (full) uses value i; S (scalar) uses one value; B (strided) uses a
     /// base plus strides over the collapsed output shape. The modes are part of the key, the sizes, strides and bases
     /// are kernel parameters, so a new size needs no new kernel.</para>
+    /// <para>A group closed by a reduction over the last axis runs one row per GPU thread group (256 threads) or CPU
+    /// job iteration, and computes the group's values again in each pass over the row.</para>
     /// <para>The layer is written by hand, without Inference Engine's source generator, and cannot be saved.</para>
     /// </remarks>
     internal sealed class FusedElementwise : Layer {
@@ -38,6 +40,9 @@ namespace Doji.AI.Fusion {
         private static readonly int s_DimsID = Shader.PropertyToID("Dims");
         private static readonly int s_TileAxisID = Shader.PropertyToID("TileAxis");
         private static readonly int s_TilesID = Shader.PropertyToID("Tiles");
+        private static readonly int s_RowLengthID = Shader.PropertyToID("RowLength");
+        private static readonly int s_RowsID = Shader.PropertyToID("Rows");
+        private static readonly int s_EpsilonID = Shader.PropertyToID("Epsilon");
         private static readonly int[] s_InputIDs = Ids("X", FusedArgs.MaxInputs);
         private static readonly int[] s_StrideIDs = Ids("S", FusedArgs.MaxInputs);
         private static readonly int[] s_BaseIDs = Ids("B", FusedArgs.MaxInputs);
@@ -268,7 +273,8 @@ namespace Doji.AI.Fusion {
         private void Dispatch(GPUComputeBackend backend, ComputeFunction fn, Tensor<float>[] reads, Tensor<float>[] outputTensors, FusedIndexing.Launch launch) {
             var cb = backend.GetCommandBuffer();
             bool tiled = launch.TileAxis >= 0;
-            int groups = tiled ? FusedIndexing.Tiles(launch, GpuTile) : (launch.Length + GpuThreads - 1) / GpuThreads;
+            bool rows = program.HasRow;
+            int groups = rows ? launch.Rows : tiled ? FusedIndexing.Tiles(launch, GpuTile) : (launch.Length + GpuThreads - 1) / GpuThreads;
             int groupsX = Math.Min(groups, GpuGroupsX);
             cb.SetComputeIntParam(fn.shader, s_LengthID, launch.Length);
             cb.SetComputeIntParam(fn.shader, s_GroupsXID, groupsX);
@@ -276,6 +282,11 @@ namespace Doji.AI.Fusion {
             if (tiled) {
                 cb.SetComputeIntParam(fn.shader, s_TileAxisID, launch.TileAxis);
                 cb.SetComputeIntParam(fn.shader, s_TilesID, groups);
+            }
+            if (rows) {
+                cb.SetComputeIntParam(fn.shader, s_RowLengthID, launch.RowLength);
+                cb.SetComputeIntParam(fn.shader, s_RowsID, launch.Rows);
+                cb.SetComputeFloatParam(fn.shader, s_EpsilonID, program.Row.Epsilon);
             }
             cb.SetInt8(fn, s_DimsID, launch.Dims);
             for (int k = 0; k < reads.Length; k++) {
@@ -303,8 +314,11 @@ namespace Doji.AI.Fusion {
             cb.Dispatch(fn, groupsX * GpuThreads, (groups + groupsX - 1) / groupsX, 1);
         }
 
-        private static unsafe void Schedule(FusedCpuKernel kernel, Tensor<float>[] reads, Tensor<float>[] outputTensors, FusedIndexing.Launch launch) {
-            var args = new FusedArgs { Length = launch.Length, Rank = launch.Rank, TileAxis = launch.TileAxis };
+        private unsafe void Schedule(FusedCpuKernel kernel, Tensor<float>[] reads, Tensor<float>[] outputTensors, FusedIndexing.Launch launch) {
+            var args = new FusedArgs {
+                Length = launch.Length, Rank = launch.Rank, TileAxis = launch.TileAxis,
+                RowLength = launch.RowLength, Rows = launch.Rows, Epsilon = program.Row.Epsilon,
+            };
             if (launch.TileAxis >= 0) {
                 args.Tiles = FusedIndexing.Tiles(launch, FusedArgs.Tile);
             }
