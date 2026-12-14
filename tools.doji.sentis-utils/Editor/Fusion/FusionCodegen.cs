@@ -567,6 +567,11 @@ namespace Doji.AI.Fusion {
             var row = program.Row;
             int jr = RowOutput(program);
             string x = $"r{row.Input}";
+            if (program.ShortRows) {
+                sb.Append($"    if (RowLength <= {FusedProgram.ShortRow})\n    {{\n");
+                AppendIndented(sb, ShortRowHlsl(k), "        ");
+                sb.Append("    }\n");
+            }
             if (program.SplitsRows) {
                 sb.Append("    if (Chunks > 1)\n    {\n");
                 AppendIndented(sb, SplitRowHlsl(k), "        ");
@@ -718,6 +723,48 @@ namespace Doji.AI.Fusion {
             sb.Append($"    float v = {x};\n");
             AppendIndented(sb, tail, "    ");
             sb.Append("}\nreturn;\n");
+            return sb.ToString();
+        }
+
+        /// <summary>
+        /// HLSL of a per-row reduction (ReduceSum, ReduceMean, ReduceMax, ReduceMin) over rows of up to
+        /// <see cref="FusedProgram.ShortRow"/> values: one thread per row, which reduces its row alone. A group of 256
+        /// threads for a window of 16 values would leave most of them idle.
+        /// </summary>
+        private static string ShortRowHlsl((string key, string hash, FusedProgram program, string modes) k) {
+            var program = k.program;
+            var row = program.Row;
+            int jr = RowOutput(program);
+            var sb = new StringBuilder();
+            // No return on the thread's own condition: the compiler would reject the group syncs of the long-row code after it.
+            sb.Append("uint row = (group.y * GroupsX + group.x) * 256 + thread.x;\nif (row < Rows)\n{\n");
+            var inner = new StringBuilder();
+            inner.Append("uint start = row * RowLength;\nfloat n = (float)RowLength;\n");
+            inner.Append(HlslRowStart(k));
+            string init = row.Kind switch {
+                FusedReduction.Max => "asfloat(0xff800000u)",
+                FusedReduction.Min => "asfloat(0x7f800000u)",
+                _ => "0.0f",
+            };
+            string step = row.Kind switch {
+                FusedReduction.Max => "acc = max(acc, v);",
+                FusedReduction.Min => "acc = min(acc, v);",
+                _ => "acc += v;",
+            };
+            inner.Append($"float acc = {init};\n");
+            inner.Append("for (uint c = 0; c < RowLength; c++)\n{\n    uint i = start + c;\n");
+            AppendIndented(inner, HlslPosition(k), "    ");
+            for (int j = 0; j < program.Outputs.Count; j++) {
+                if (j != jr && program.Outputs[j] < program.ReductionRegister) {
+                    string index = OutputMode(k, j) == 'F' ? "i" : $"w{j}";
+                    inner.Append($"    O{j}[{index}] = r{program.Outputs[j]};\n");
+                }
+            }
+            inner.Append($"    float v = r{row.Input};\n    {step}\n}}\n");
+            inner.Append(row.Kind == FusedReduction.Mean ? $"O{jr}[row] = acc / n;\n" : $"O{jr}[row] = acc;\n");
+            AppendIndented(sb, inner.ToString(), "    ");
+            sb.Append("}\n");
+            sb.Append("return;\n");
             return sb.ToString();
         }
 

@@ -342,7 +342,10 @@ namespace Doji.AI.Fusion {
                 if (!OpClasses.IsReduce(layer) || layer.inputs.Length < 2 || !_sizes.TryGetInts(layer.inputs[1], out var axes)) {
                     return false;
                 }
-                return axes.Length == 1 && IsLastAxis(axes[0], layer.inputs[0]);
+                // Any set of axes: the kernel walks the reduced axes innermost, so each output value is one row.
+                int rank = _sizes.Rank(layer.inputs[0]);
+                return axes.Length >= 1 && rank > 0 && axes.All(a => a >= -rank && a < rank) &&
+                    axes.Select(a => a < 0 ? a + rank : a).Distinct().Count() == axes.Length;
             }
 
             private bool IsLastAxis(int axis, int tensor) {

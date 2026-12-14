@@ -19,44 +19,48 @@ namespace Doji.AI.Editor.Tests {
 #endif
         [UnityEngine.RuntimeInitializeOnLoadMethod(UnityEngine.RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void Register() {
-            FusionKernels.Register("e5|14|1.0&2.0,1.0&2.0,0.0&1.0&2.0,0.1&1.0&2.0,1.0&2.0,1.1&2.0,2.1,4.0&5.0,4.0&5.0,3.0&4.0&5.0,3.1&4.0&5.0,4.0&5.0,4.1&5.0,5.1|Mul 0 1;Neg 2;Concat2 15 3;Mul 16 4;Add 14 17;Concat2 18 5;Concat2 19 6;ScalarMad 7 40000000 00000000;Mul 21 8;ScalarMad 9 40000000 00000000;Neg 23;ScalarMad 10 40000000 00000000;Concat2 24 25;Mul 26 11;Add 22 27;ScalarMad 12 40000000 00000000;Concat2 28 29;Concat2 30 13|-|20,31|BBBBBBBBBBBBBB/FF", Shader, "K_450ee1151b1945da", Schedule_450ee1151b1945da);
-            FusionKernels.Register("e5|1|-|Exp 0|Sum 1 -1 -1 00000000|2|F/R", Shader, "K_5c4acb1c3f23914d", Schedule_5c4acb1c3f23914d);
-            FusionKernels.Register("e5|1|-|RowValue;Exp 1;ScalarMad 2 bf800000 00000000|LogSoftmax 0 -1 -1 00000000|3|F/F", Shader, "K_276a729e82142d9a", Schedule_276a729e82142d9a);
-            FusionKernels.Register("e5|1|-|ScalarMad 0 3f800000 be800000;Abs 1|Min 2 -1 -1 00000000|3|F/R", Shader, "K_f6401b145f47dc51", Schedule_f6401b145f47dc51);
-            FusionKernels.Register("e5|1|-|ScalarMad 0 3f800000 bf000000;Square 1|Mean 2 -1 -1 00000000|3|F/R", Shader, "K_2b99b1a77f093dc0", Schedule_2b99b1a77f093dc0);
-            FusionKernels.Register("e5|1|-|ScalarMad 0 40000000 00000000|LogSoftmax 1 -1 -1 00000000|2|F/R", Shader, "K_dfd4d998fec5ee11", Schedule_dfd4d998fec5ee11);
-            FusionKernels.Register("e5|1|-|ScalarMad 0 40400000 00000000|Softmax 1 -1 -1 00000000|2|F/R", Shader, "K_74ed98c5ea98760d", Schedule_74ed98c5ea98760d);
-            FusionKernels.Register("e5|1|-|Tanh 0;ScalarMad 1 40000000 00000000|Max 2 -1 -1 00000000|3|F/R", Shader, "K_57db9a0d394cb87c", Schedule_57db9a0d394cb87c);
-            FusionKernels.Register("e5|2|-,-|Add 0 1;ScalarMad 2 3f000000 00000000;Const 40400000 00000000;Pow 2 4;ScalarMad 5 3d372713 00000000;Add 2 6;ScalarMad 7 3f4c422a 00000000;Tanh 8;ScalarMad 9 3f800000 3f800000;Mul 3 10|-|11|FB/F", Shader, "K_745fe9c8bb7ae072", Schedule_745fe9c8bb7ae072);
-            FusionKernels.Register("e5|2|-,-|Add 0 1;Sigmoid 2|-|3|BF/F", Shader, "K_0bab32bb7a272897", Schedule_0bab32bb7a272897);
-            FusionKernels.Register("e5|2|-,-|Exp 0;Add 2 1|-|3|BB/F/T", Shader, "K_1b98bc8c2e7e4551", Schedule_1b98bc8c2e7e4551);
-            FusionKernels.Register("e5|2|-,-|Gelu 1;Mul 0 2|-|3|BB/F", Shader, "K_f3a661bba5b88573", Schedule_f3a661bba5b88573);
-            FusionKernels.Register("e5|2|-,-|RowValue;Mul 2 1|Softmax 0 -1 -1 00000000|3|FB/F", Shader, "K_3b5778804bd30786", Schedule_3b5778804bd30786);
-            FusionKernels.Register("e5|2|-,-|ScalarMad 0 3e000000 00000000;Add 2 1|Softmax 3 -1 -1 00000000|4|FB/R", Shader, "K_5e3073279e885368", Schedule_5e3073279e885368);
-            FusionKernels.Register("e5|2|-,-|ScalarMad 0 3f000000 00000000;Add 2 1|LogSoftmax 3 -1 -1 00000000|4|FB/R", Shader, "K_73c8c207435a58db", Schedule_73c8c207435a58db);
-            FusionKernels.Register("e5|2|-,-|Sigmoid 0;Mul 2 1|-|3|BB/F", Shader, "K_688c42226f554610", Schedule_688c42226f554610);
-            FusionKernels.Register("e5|2|-,-|Sigmoid 0;Tanh 0;Add 2 3;Gelu 0;Add 4 5;Erf 0;Add 6 7;Softplus 0;Add 8 9;Mish 0;Add 10 11;HardSwish 0;Add 12 13;LeakyRelu 0 3dcccccd 00000000;Add 14 15;Elu 0 3f333333 00000000;Add 16 17;Selu 0 3fd62d7d 3f867d5f;Add 18 19;Celu 0 3fa66666 00000000;Add 20 21;Softsign 0;Add 22 23;HardSigmoid 0 3e2aaaab 3f000000;Add 24 25;Sin 0;Cos 1;Mul 27 28;Add 26 29;Neg 0;Add 30 31;Square 1;Add 32 33;Abs 0;ScalarMad 35 3f800000 3f800000;Sqrt 36;Add 34 37;Rsqrt 36;Add 38 39;Log 36;Add 40 41;Exp 1;Add 42 43;Reciprocal 36;Add 44 45;ScalarMad 0 40400000 00000000;Floor 47;Add 46 48;ScalarMad 1 40400000 00000000;Ceil 50;Add 49 51;Round 47;Add 52 53;Sign 1;Add 54 55;Const bf000000 00000000;Const 3f333333 00000000;Clip 0 57 58;Add 56 59;Max 0 1;Add 60 61;Min 0 1;Add 62 63;Pow 36 1;Add 64 65;Abs 1;ScalarMad 67 3f800000 3f800000;Div 0 68;Add 66 69;Relu 1;Sub 71 0;Add 70 72;Swish 1 3f800000 00000000;Add 73 74|-|75|FF/F", Shader, "K_7df101486079ec46", Schedule_7df101486079ec46);
-            FusionKernels.Register("e5|2|-,-|Sigmoid 0|RMSNorm 2 1 -1 3727c5ac|3|BB/R", Shader, "K_0781da28d02ae97b", Schedule_0781da28d02ae97b);
-            FusionKernels.Register("e5|2|0.0,0.1|Concat2 0 1|-|2|BB/F", Shader, "K_1a5960fe070c1a0b", Schedule_1a5960fe070c1a0b);
-            FusionKernels.Register("e5|3|-,-,-|Add 0 1;Gelu 3|RMSNorm 4 2 -1 3727c5ac|3,5|FFB/FR", Shader, "K_14d8153eb402bfba", Schedule_14d8153eb402bfba);
-            FusionKernels.Register("e5|3|-,-,-|Add 0 1;Mul 3 2;Relu 4|-|5|FFF/F", Shader, "K_5c3b07f34b665d6d", Schedule_5c3b07f34b665d6d);
-            FusionKernels.Register("e5|3|-,-,-|Add 0 1;Mul 3 2|-|3,4|FFF/FF", Shader, "K_c47a713c8518c088", Schedule_c47a713c8518c088);
-            FusionKernels.Register("e5|3|-,-,-|Mul 0 1;Add 3 2;Relu 4|-|5|BBF/F/T", Shader, "K_48e311ff4b99b916", Schedule_48e311ff4b99b916);
-            FusionKernels.Register("e5|3|-,-,-|Mul 0 1;Sigmoid 3;Exp 4;Sub 5 2|-|4,6|FBB/FF", Shader, "K_36a7c1ba97b3769e", Schedule_36a7c1ba97b3769e);
-            FusionKernels.Register("e5|3|-,-,-|RowValue;ScalarMad 3 40400000 00000000;Add 4 2|RMSNorm 0 1 -1 358637bd|5|FBF/F", Shader, "K_84bdde3a103e16e3", Schedule_84bdde3a103e16e3);
-            FusionKernels.Register("e5|3|-,-,-|ScalarMad 0 40000000 00000000;RowValue;Mul 2 4;Add 0 5|RMSNorm 3 1 -1 358637bd|6|FBB/F", Shader, "K_e55472973443afb2", Schedule_e55472973443afb2);
-            FusionKernels.Register("e5|3|-,-,-|ScalarMad 0 40000000 3f800000|InstanceNorm 3 1 2 3727c5ac|4|FBB/R", Shader, "K_cc742f96f9b8d48b", Schedule_cc742f96f9b8d48b);
-            FusionKernels.Register("e5|3|-,-,-|Sub 0 1;Tanh 3;Mul 4 2|-|5|BFB/F", Shader, "K_b3189085691d8875", Schedule_b3189085691d8875);
-            FusionKernels.Register("e5|4|-,-,-,-|Add 0 1;RowValue;Swish 5 3f800000 00000000|InstanceNorm 4 2 3 358637bd|6|FFBB/F", Shader, "K_869b1b49181d6f43", Schedule_869b1b49181d6f43);
-            FusionKernels.Register("e5|4|-,-,-,-|Add 0 1|LayerNorm 4 2 3 3727c5ac|5|BBBB/R", Shader, "K_dbae11b60ec91c78", Schedule_dbae11b60ec91c78);
-            FusionKernels.Register("e5|4|-,-,-,-|Mul 0 1|LayerNorm 4 2 3 3727c5ac|5|FFBB/R", Shader, "K_374c127fd1127e45", Schedule_374c127fd1127e45);
-            FusionKernels.Register("e5|4|-,-,-,-|RowValue;Gelu 4;Add 5 3|LayerNorm 0 1 2 3727c5ac|6|BBBB/F", Shader, "K_b36164c68b7c370a", Schedule_b36164c68b7c370a);
-            FusionKernels.Register("e5|4|-,-,-,-|RowValue;Mul 4 3|InstanceNorm 0 1 2 358637bd|5|FBBB/F", Shader, "K_06566fa2c2b905c6", Schedule_06566fa2c2b905c6);
-            FusionKernels.Register("e5|5|-,-,-,-,-|RowValue;Mul 5 3;Add 6 4;Swish 7 3f800000 00000000|InstanceNorm 0 1 2 358637bd|8|FBBBB/F", Shader, "K_401a75c2ecb4c3d7", Schedule_401a75c2ecb4c3d7);
-            FusionKernels.Register("e5|5|-,-,-,-,-|RowValue;Mul 5 3;Add 6 4|LayerNorm 0 1 2 3727c5ac|5,7|FBBBB/FF", Shader, "K_f06c143811f898a1", Schedule_f06c143811f898a1);
-            FusionKernels.Register("e5|5|-,-,0.0,0.1,-|Mul 0 1;Neg 2;Concat2 6 3;Mul 7 4;Add 5 8|-|9|FBBBB/F", Shader, "K_80aeeaf848e03cd8", Schedule_80aeeaf848e03cd8);
-            FusionKernels.Register("e5|6|1.0,1.0,0.0&1.0,0.1&1.0,1.0,1.1|Mul 0 1;Neg 2;Concat2 7 3;Mul 8 4;Add 6 9;Concat2 10 5|-|11|FBBBBF/F", Shader, "K_2cd7f0f10cdf8bef", Schedule_2cd7f0f10cdf8bef);
-            FusionKernels.Register("e5|7|1.0&2.0,1.0&2.0,0.0&1.0&2.0,0.1&1.0&2.0,1.0&2.0,1.1&2.0,2.1|Mul 0 1;Neg 2;Concat2 8 3;Mul 9 4;Add 7 10;Concat2 11 5;Concat2 12 6|-|13|BBBBBBB/F", Shader, "K_6b072749c4efb4ed", Schedule_6b072749c4efb4ed);
+            FusionKernels.Register("e6|14|1.0&2.0,1.0&2.0,0.0&1.0&2.0,0.1&1.0&2.0,1.0&2.0,1.1&2.0,2.1,4.0&5.0,4.0&5.0,3.0&4.0&5.0,3.1&4.0&5.0,4.0&5.0,4.1&5.0,5.1|Mul 0 1;Neg 2;Concat2 15 3;Mul 16 4;Add 14 17;Concat2 18 5;Concat2 19 6;ScalarMad 7 40000000 00000000;Mul 21 8;ScalarMad 9 40000000 00000000;Neg 23;ScalarMad 10 40000000 00000000;Concat2 24 25;Mul 26 11;Add 22 27;ScalarMad 12 40000000 00000000;Concat2 28 29;Concat2 30 13|-|20,31|BBBBBBBBBBBBBB/FF", Shader, "K_fa9092c23cd8e821", Schedule_fa9092c23cd8e821);
+            FusionKernels.Register("e6|1|-|Exp 0|Sum 1 -1 -1 00000000|2|F/R", Shader, "K_1d4d8330a577aba2", Schedule_1d4d8330a577aba2);
+            FusionKernels.Register("e6|1|-|Mul 0 0|Sum 1 -1 -1 00000000|2|B/R", Shader, "K_a62c39c97a3905f1", Schedule_a62c39c97a3905f1);
+            FusionKernels.Register("e6|1|-|RowValue;Exp 1;ScalarMad 2 bf800000 00000000|LogSoftmax 0 -1 -1 00000000|3|F/F", Shader, "K_0848bbf6eefbe721", Schedule_0848bbf6eefbe721);
+            FusionKernels.Register("e6|1|-|ScalarMad 0 3f800000 be800000;Abs 1|Min 2 -1 -1 00000000|3|F/R", Shader, "K_8713be41f03dc226", Schedule_8713be41f03dc226);
+            FusionKernels.Register("e6|1|-|ScalarMad 0 3f800000 bf000000;Square 1|Mean 2 -1 -1 00000000|3|F/R", Shader, "K_68f0d52ab90f92cb", Schedule_68f0d52ab90f92cb);
+            FusionKernels.Register("e6|1|-|ScalarMad 0 40000000 00000000|LogSoftmax 1 -1 -1 00000000|2|F/R", Shader, "K_bfab27460310aaa0", Schedule_bfab27460310aaa0);
+            FusionKernels.Register("e6|1|-|ScalarMad 0 40000000 00000000|Mean 1 -1 -1 00000000|2|B/R", Shader, "K_557d572115aa490b", Schedule_557d572115aa490b);
+            FusionKernels.Register("e6|1|-|ScalarMad 0 40400000 00000000|Softmax 1 -1 -1 00000000|2|F/R", Shader, "K_70290d13d7265816", Schedule_70290d13d7265816);
+            FusionKernels.Register("e6|1|-|Tanh 0;ScalarMad 1 40000000 00000000|Max 2 -1 -1 00000000|3|F/R", Shader, "K_39faf39a018117e1", Schedule_39faf39a018117e1);
+            FusionKernels.Register("e6|1|-|Tanh 0|Max 1 -1 -1 00000000|2|B/R", Shader, "K_766d2c4a5a5c51c7", Schedule_766d2c4a5a5c51c7);
+            FusionKernels.Register("e6|2|-,-|Add 0 1;ScalarMad 2 3f000000 00000000;Const 40400000 00000000;Pow 2 4;ScalarMad 5 3d372713 00000000;Add 2 6;ScalarMad 7 3f4c422a 00000000;Tanh 8;ScalarMad 9 3f800000 3f800000;Mul 3 10|-|11|FB/F", Shader, "K_a76f676e494c54b3", Schedule_a76f676e494c54b3);
+            FusionKernels.Register("e6|2|-,-|Add 0 1;Sigmoid 2|-|3|BF/F", Shader, "K_87cd42b227fad1e0", Schedule_87cd42b227fad1e0);
+            FusionKernels.Register("e6|2|-,-|Exp 0;Add 2 1|-|3|BB/F/T", Shader, "K_347bcee61521119e", Schedule_347bcee61521119e);
+            FusionKernels.Register("e6|2|-,-|Gelu 1;Mul 0 2|-|3|BB/F", Shader, "K_c88b28a29e02b4e6", Schedule_c88b28a29e02b4e6);
+            FusionKernels.Register("e6|2|-,-|RowValue;Mul 2 1|Softmax 0 -1 -1 00000000|3|FB/F", Shader, "K_776ecac250ae6b89", Schedule_776ecac250ae6b89);
+            FusionKernels.Register("e6|2|-,-|ScalarMad 0 3e000000 00000000;Add 2 1|Softmax 3 -1 -1 00000000|4|FB/R", Shader, "K_3e3cf994a2051ce9", Schedule_3e3cf994a2051ce9);
+            FusionKernels.Register("e6|2|-,-|ScalarMad 0 3f000000 00000000;Add 2 1|LogSoftmax 3 -1 -1 00000000|4|FB/R", Shader, "K_e3112fc3a5c2da30", Schedule_e3112fc3a5c2da30);
+            FusionKernels.Register("e6|2|-,-|Sigmoid 0;Mul 2 1|-|3|BB/F", Shader, "K_a71e17c698e47067", Schedule_a71e17c698e47067);
+            FusionKernels.Register("e6|2|-,-|Sigmoid 0;Tanh 0;Add 2 3;Gelu 0;Add 4 5;Erf 0;Add 6 7;Softplus 0;Add 8 9;Mish 0;Add 10 11;HardSwish 0;Add 12 13;LeakyRelu 0 3dcccccd 00000000;Add 14 15;Elu 0 3f333333 00000000;Add 16 17;Selu 0 3fd62d7d 3f867d5f;Add 18 19;Celu 0 3fa66666 00000000;Add 20 21;Softsign 0;Add 22 23;HardSigmoid 0 3e2aaaab 3f000000;Add 24 25;Sin 0;Cos 1;Mul 27 28;Add 26 29;Neg 0;Add 30 31;Square 1;Add 32 33;Abs 0;ScalarMad 35 3f800000 3f800000;Sqrt 36;Add 34 37;Rsqrt 36;Add 38 39;Log 36;Add 40 41;Exp 1;Add 42 43;Reciprocal 36;Add 44 45;ScalarMad 0 40400000 00000000;Floor 47;Add 46 48;ScalarMad 1 40400000 00000000;Ceil 50;Add 49 51;Round 47;Add 52 53;Sign 1;Add 54 55;Const bf000000 00000000;Const 3f333333 00000000;Clip 0 57 58;Add 56 59;Max 0 1;Add 60 61;Min 0 1;Add 62 63;Pow 36 1;Add 64 65;Abs 1;ScalarMad 67 3f800000 3f800000;Div 0 68;Add 66 69;Relu 1;Sub 71 0;Add 70 72;Swish 1 3f800000 00000000;Add 73 74|-|75|FF/F", Shader, "K_7c080db39c72359f", Schedule_7c080db39c72359f);
+            FusionKernels.Register("e6|2|-,-|Sigmoid 0|RMSNorm 2 1 -1 3727c5ac|3|BB/R", Shader, "K_421bfbf3c502366c", Schedule_421bfbf3c502366c);
+            FusionKernels.Register("e6|2|0.0,0.1|Concat2 0 1|-|2|BB/F", Shader, "K_3b77a2a9101b14a0", Schedule_3b77a2a9101b14a0);
+            FusionKernels.Register("e6|3|-,-,-|Add 0 1;Gelu 3|RMSNorm 4 2 -1 3727c5ac|3,5|FFB/FR", Shader, "K_c1df2ee765432893", Schedule_c1df2ee765432893);
+            FusionKernels.Register("e6|3|-,-,-|Add 0 1;Mul 3 2;Relu 4|-|5|FFF/F", Shader, "K_e46c98f60bd178d2", Schedule_e46c98f60bd178d2);
+            FusionKernels.Register("e6|3|-,-,-|Add 0 1;Mul 3 2|-|3,4|FFF/FF", Shader, "K_a29ece2534d5c263", Schedule_a29ece2534d5c263);
+            FusionKernels.Register("e6|3|-,-,-|Mul 0 1;Add 3 2;Relu 4|-|5|BBF/F/T", Shader, "K_46a44bf469829d71", Schedule_46a44bf469829d71);
+            FusionKernels.Register("e6|3|-,-,-|Mul 0 1;Sigmoid 3;Exp 4;Sub 5 2|-|4,6|FBB/FF", Shader, "K_a962db25bc889805", Schedule_a962db25bc889805);
+            FusionKernels.Register("e6|3|-,-,-|RowValue;ScalarMad 3 40400000 00000000;Add 4 2|RMSNorm 0 1 -1 358637bd|5|FBF/F", Shader, "K_433f209f9fcf71cc", Schedule_433f209f9fcf71cc);
+            FusionKernels.Register("e6|3|-,-,-|ScalarMad 0 40000000 00000000;RowValue;Mul 2 4;Add 0 5|RMSNorm 3 1 -1 358637bd|6|FBB/F", Shader, "K_c387c87044388009", Schedule_c387c87044388009);
+            FusionKernels.Register("e6|3|-,-,-|ScalarMad 0 40000000 3f800000|InstanceNorm 3 1 2 3727c5ac|4|FBB/R", Shader, "K_76144a6d90cf061a", Schedule_76144a6d90cf061a);
+            FusionKernels.Register("e6|3|-,-,-|Sub 0 1;Mul 3 2|-|4|FFB/F", Shader, "K_a92696f943e8f7ff", Schedule_a92696f943e8f7ff);
+            FusionKernels.Register("e6|3|-,-,-|Sub 0 1;Tanh 3;Mul 4 2|-|5|BFB/F", Shader, "K_5167585383922ab6", Schedule_5167585383922ab6);
+            FusionKernels.Register("e6|4|-,-,-,-|Add 0 1;RowValue;Swish 5 3f800000 00000000|InstanceNorm 4 2 3 358637bd|6|FFBB/F", Shader, "K_d5d984f92102581a", Schedule_d5d984f92102581a);
+            FusionKernels.Register("e6|4|-,-,-,-|Add 0 1|LayerNorm 4 2 3 3727c5ac|5|BBBB/R", Shader, "K_7874891e1462b761", Schedule_7874891e1462b761);
+            FusionKernels.Register("e6|4|-,-,-,-|Mul 0 1|LayerNorm 4 2 3 3727c5ac|5|FFBB/R", Shader, "K_e33c4cfef2159ee4", Schedule_e33c4cfef2159ee4);
+            FusionKernels.Register("e6|4|-,-,-,-|RowValue;Gelu 4;Add 5 3|LayerNorm 0 1 2 3727c5ac|6|BBBB/F", Shader, "K_304f3ea95872a0ab", Schedule_304f3ea95872a0ab);
+            FusionKernels.Register("e6|4|-,-,-,-|RowValue;Mul 4 3|InstanceNorm 0 1 2 358637bd|5|FBBB/F", Shader, "K_4c549806a393f823", Schedule_4c549806a393f823);
+            FusionKernels.Register("e6|5|-,-,-,-,-|RowValue;Mul 5 3;Add 6 4;Swish 7 3f800000 00000000|InstanceNorm 0 1 2 358637bd|8|FBBBB/F", Shader, "K_354541efc14f0dd0", Schedule_354541efc14f0dd0);
+            FusionKernels.Register("e6|5|-,-,-,-,-|RowValue;Mul 5 3;Add 6 4|LayerNorm 0 1 2 3727c5ac|5,7|FBBBB/FF", Shader, "K_cbe1ea20d390739a", Schedule_cbe1ea20d390739a);
+            FusionKernels.Register("e6|5|-,-,0.0,0.1,-|Mul 0 1;Neg 2;Concat2 6 3;Mul 7 4;Add 5 8|-|9|FBBBB/F", Shader, "K_6d41d7b820062a7d", Schedule_6d41d7b820062a7d);
+            FusionKernels.Register("e6|6|1.0,1.0,0.0&1.0,0.1&1.0,1.0,1.1|Mul 0 1;Neg 2;Concat2 7 3;Mul 8 4;Add 6 9;Concat2 10 5|-|11|FBBBBF/F", Shader, "K_4ad4fab24ed1ecb0", Schedule_4ad4fab24ed1ecb0);
+            FusionKernels.Register("e6|7|1.0&2.0,1.0&2.0,0.0&1.0&2.0,0.1&1.0&2.0,1.0&2.0,1.1&2.0,2.1|Mul 0 1;Neg 2;Concat2 8 3;Mul 9 4;Add 7 10;Concat2 11 5;Concat2 12 6|-|13|BBBBBBB/F", Shader, "K_61da9a8a4826a340", Schedule_61da9a8a4826a340);
         }
 
         private static float FusedErf(float v) {
@@ -148,14 +152,14 @@ namespace Doji.AI.Editor.Tests {
             return s;
         }
 
-        // e5|14|1.0&2.0,1.0&2.0,0.0&1.0&2.0,0.1&1.0&2.0,1.0&2.0,1.1&2.0,2.1,4.0&5.0,4.0&5.0,3.0&4.0&5.0,3.1&4.0&5.0,4.0&5.0,4.1&5.0,5.1|Mul 0 1;Neg 2;Concat2 15 3;Mul 16 4;Add 14 17;Concat2 18 5;Concat2 19 6;ScalarMad 7 40000000 00000000;Mul 21 8;ScalarMad 9 40000000 00000000;Neg 23;ScalarMad 10 40000000 00000000;Concat2 24 25;Mul 26 11;Add 22 27;ScalarMad 12 40000000 00000000;Concat2 28 29;Concat2 30 13|-|20,31|BBBBBBBBBBBBBB/FF
-        private static JobHandle Schedule_450ee1151b1945da(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_450ee1151b1945da { a = args };
+        // e6|14|1.0&2.0,1.0&2.0,0.0&1.0&2.0,0.1&1.0&2.0,1.0&2.0,1.1&2.0,2.1,4.0&5.0,4.0&5.0,3.0&4.0&5.0,3.1&4.0&5.0,4.0&5.0,4.1&5.0,5.1|Mul 0 1;Neg 2;Concat2 15 3;Mul 16 4;Add 14 17;Concat2 18 5;Concat2 19 6;ScalarMad 7 40000000 00000000;Mul 21 8;ScalarMad 9 40000000 00000000;Neg 23;ScalarMad 10 40000000 00000000;Concat2 24 25;Mul 26 11;Add 22 27;ScalarMad 12 40000000 00000000;Concat2 28 29;Concat2 30 13|-|20,31|BBBBBBBBBBBBBB/FF
+        private static JobHandle Schedule_fa9092c23cd8e821(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_fa9092c23cd8e821 { a = args };
             return job.Schedule(args.Blocks, 1, dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_450ee1151b1945da : IJobParallelFor {
+        private struct Job_fa9092c23cd8e821 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -274,14 +278,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|1|-|Exp 0|Sum 1 -1 -1 00000000|2|F/R
-        private static JobHandle Schedule_5c4acb1c3f23914d(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_5c4acb1c3f23914d { a = args };
+        // e6|1|-|Exp 0|Sum 1 -1 -1 00000000|2|F/R
+        private static JobHandle Schedule_1d4d8330a577aba2(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_1d4d8330a577aba2 { a = args };
             return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_5c4acb1c3f23914d : IJobParallelFor {
+        private struct Job_1d4d8330a577aba2 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -310,14 +314,64 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|1|-|RowValue;Exp 1;ScalarMad 2 bf800000 00000000|LogSoftmax 0 -1 -1 00000000|3|F/F
-        private static JobHandle Schedule_276a729e82142d9a(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_276a729e82142d9a { a = args };
+        // e6|1|-|Mul 0 0|Sum 1 -1 -1 00000000|2|B/R
+        private static JobHandle Schedule_a62c39c97a3905f1(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_a62c39c97a3905f1 { a = args };
             return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_276a729e82142d9a : IJobParallelFor {
+        private struct Job_a62c39c97a3905f1 : IJobParallelFor {
+            public FusedArgs a;
+
+            public void Execute(int block) {
+                float* x0 = (float*)a.Ptr[0];
+                float* y0 = (float*)a.Ptr[FusedArgs.MaxInputs + 0];
+                int start = block * a.RowLength;
+                int end = start + a.RowLength;
+                float n = a.RowLength;
+                int inner = a.Rank > 0 ? a.Dims[a.Rank - 1] : 1;
+                int t0 = a.Rank > 0 ? a.Strides[0 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                if (a.RowLength <= 4096) {
+                    float* row = stackalloc float[4096];
+                    for (int span = start; span < end;) {
+                        int spanEnd = min(end, span + inner - span % inner);
+                        float* p0 = x0 + a.Offset(0, span);
+                        for (int i = span; i < spanEnd; i++) {
+                            int t = i - span;
+                            float r0 = p0[t * t0];
+                            float r1 = r0 * r0;
+                            row[i - start] = r1;
+                        }
+                        span = spanEnd;
+                    }
+                    y0[block] = FusedRowSum(row, a.RowLength);
+                } else {
+                    float acc = 0.0f;
+                    for (int span = start; span < end;) {
+                        int spanEnd = min(end, span + inner - span % inner);
+                        float* p0 = x0 + a.Offset(0, span);
+                        for (int i = span; i < spanEnd; i++) {
+                            int t = i - span;
+                            float r0 = p0[t * t0];
+                            float r1 = r0 * r0;
+                            acc += r1;
+                        }
+                        span = spanEnd;
+                    }
+                    y0[block] = acc;
+                }
+            }
+        }
+
+        // e6|1|-|RowValue;Exp 1;ScalarMad 2 bf800000 00000000|LogSoftmax 0 -1 -1 00000000|3|F/F
+        private static JobHandle Schedule_0848bbf6eefbe721(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_0848bbf6eefbe721 { a = args };
+            return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
+        }
+
+        [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
+        private struct Job_0848bbf6eefbe721 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -369,14 +423,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|1|-|ScalarMad 0 3f800000 be800000;Abs 1|Min 2 -1 -1 00000000|3|F/R
-        private static JobHandle Schedule_f6401b145f47dc51(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_f6401b145f47dc51 { a = args };
+        // e6|1|-|ScalarMad 0 3f800000 be800000;Abs 1|Min 2 -1 -1 00000000|3|F/R
+        private static JobHandle Schedule_8713be41f03dc226(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_8713be41f03dc226 { a = args };
             return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_f6401b145f47dc51 : IJobParallelFor {
+        private struct Job_8713be41f03dc226 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -407,14 +461,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|1|-|ScalarMad 0 3f800000 bf000000;Square 1|Mean 2 -1 -1 00000000|3|F/R
-        private static JobHandle Schedule_2b99b1a77f093dc0(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_2b99b1a77f093dc0 { a = args };
+        // e6|1|-|ScalarMad 0 3f800000 bf000000;Square 1|Mean 2 -1 -1 00000000|3|F/R
+        private static JobHandle Schedule_68f0d52ab90f92cb(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_68f0d52ab90f92cb { a = args };
             return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_2b99b1a77f093dc0 : IJobParallelFor {
+        private struct Job_68f0d52ab90f92cb : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -445,14 +499,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|1|-|ScalarMad 0 40000000 00000000|LogSoftmax 1 -1 -1 00000000|2|F/R
-        private static JobHandle Schedule_dfd4d998fec5ee11(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_dfd4d998fec5ee11 { a = args };
+        // e6|1|-|ScalarMad 0 40000000 00000000|LogSoftmax 1 -1 -1 00000000|2|F/R
+        private static JobHandle Schedule_bfab27460310aaa0(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_bfab27460310aaa0 { a = args };
             return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_dfd4d998fec5ee11 : IJobParallelFor {
+        private struct Job_bfab27460310aaa0 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -501,14 +555,64 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|1|-|ScalarMad 0 40400000 00000000|Softmax 1 -1 -1 00000000|2|F/R
-        private static JobHandle Schedule_74ed98c5ea98760d(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_74ed98c5ea98760d { a = args };
+        // e6|1|-|ScalarMad 0 40000000 00000000|Mean 1 -1 -1 00000000|2|B/R
+        private static JobHandle Schedule_557d572115aa490b(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_557d572115aa490b { a = args };
             return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_74ed98c5ea98760d : IJobParallelFor {
+        private struct Job_557d572115aa490b : IJobParallelFor {
+            public FusedArgs a;
+
+            public void Execute(int block) {
+                float* x0 = (float*)a.Ptr[0];
+                float* y0 = (float*)a.Ptr[FusedArgs.MaxInputs + 0];
+                int start = block * a.RowLength;
+                int end = start + a.RowLength;
+                float n = a.RowLength;
+                int inner = a.Rank > 0 ? a.Dims[a.Rank - 1] : 1;
+                int t0 = a.Rank > 0 ? a.Strides[0 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                if (a.RowLength <= 4096) {
+                    float* row = stackalloc float[4096];
+                    for (int span = start; span < end;) {
+                        int spanEnd = min(end, span + inner - span % inner);
+                        float* p0 = x0 + a.Offset(0, span);
+                        for (int i = span; i < spanEnd; i++) {
+                            int t = i - span;
+                            float r0 = p0[t * t0];
+                            float r1 = asfloat(0x40000000u) * r0 + asfloat(0x00000000u);
+                            row[i - start] = r1;
+                        }
+                        span = spanEnd;
+                    }
+                    y0[block] = FusedRowSum(row, a.RowLength) / n;
+                } else {
+                    float acc = 0.0f;
+                    for (int span = start; span < end;) {
+                        int spanEnd = min(end, span + inner - span % inner);
+                        float* p0 = x0 + a.Offset(0, span);
+                        for (int i = span; i < spanEnd; i++) {
+                            int t = i - span;
+                            float r0 = p0[t * t0];
+                            float r1 = asfloat(0x40000000u) * r0 + asfloat(0x00000000u);
+                            acc += r1;
+                        }
+                        span = spanEnd;
+                    }
+                    y0[block] = acc / n;
+                }
+            }
+        }
+
+        // e6|1|-|ScalarMad 0 40400000 00000000|Softmax 1 -1 -1 00000000|2|F/R
+        private static JobHandle Schedule_70290d13d7265816(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_70290d13d7265816 { a = args };
+            return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
+        }
+
+        [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
+        private struct Job_70290d13d7265816 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -553,14 +657,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|1|-|Tanh 0;ScalarMad 1 40000000 00000000|Max 2 -1 -1 00000000|3|F/R
-        private static JobHandle Schedule_57db9a0d394cb87c(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_57db9a0d394cb87c { a = args };
+        // e6|1|-|Tanh 0;ScalarMad 1 40000000 00000000|Max 2 -1 -1 00000000|3|F/R
+        private static JobHandle Schedule_39faf39a018117e1(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_39faf39a018117e1 { a = args };
             return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_57db9a0d394cb87c : IJobParallelFor {
+        private struct Job_39faf39a018117e1 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -591,14 +695,64 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|2|-,-|Add 0 1;ScalarMad 2 3f000000 00000000;Const 40400000 00000000;Pow 2 4;ScalarMad 5 3d372713 00000000;Add 2 6;ScalarMad 7 3f4c422a 00000000;Tanh 8;ScalarMad 9 3f800000 3f800000;Mul 3 10|-|11|FB/F
-        private static JobHandle Schedule_745fe9c8bb7ae072(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_745fe9c8bb7ae072 { a = args };
+        // e6|1|-|Tanh 0|Max 1 -1 -1 00000000|2|B/R
+        private static JobHandle Schedule_766d2c4a5a5c51c7(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_766d2c4a5a5c51c7 { a = args };
+            return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
+        }
+
+        [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
+        private struct Job_766d2c4a5a5c51c7 : IJobParallelFor {
+            public FusedArgs a;
+
+            public void Execute(int block) {
+                float* x0 = (float*)a.Ptr[0];
+                float* y0 = (float*)a.Ptr[FusedArgs.MaxInputs + 0];
+                int start = block * a.RowLength;
+                int end = start + a.RowLength;
+                float n = a.RowLength;
+                int inner = a.Rank > 0 ? a.Dims[a.Rank - 1] : 1;
+                int t0 = a.Rank > 0 ? a.Strides[0 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                if (a.RowLength <= 4096) {
+                    float* row = stackalloc float[4096];
+                    for (int span = start; span < end;) {
+                        int spanEnd = min(end, span + inner - span % inner);
+                        float* p0 = x0 + a.Offset(0, span);
+                        for (int i = span; i < spanEnd; i++) {
+                            int t = i - span;
+                            float r0 = p0[t * t0];
+                            float r1 = tanh(clamp(r0, -16.0f, 16.0f));
+                            row[i - start] = r1;
+                        }
+                        span = spanEnd;
+                    }
+                    y0[block] = FusedRowMax(row, a.RowLength);
+                } else {
+                    float acc = float.NegativeInfinity;
+                    for (int span = start; span < end;) {
+                        int spanEnd = min(end, span + inner - span % inner);
+                        float* p0 = x0 + a.Offset(0, span);
+                        for (int i = span; i < spanEnd; i++) {
+                            int t = i - span;
+                            float r0 = p0[t * t0];
+                            float r1 = tanh(clamp(r0, -16.0f, 16.0f));
+                            acc = max(acc, r1);
+                        }
+                        span = spanEnd;
+                    }
+                    y0[block] = acc;
+                }
+            }
+        }
+
+        // e6|2|-,-|Add 0 1;ScalarMad 2 3f000000 00000000;Const 40400000 00000000;Pow 2 4;ScalarMad 5 3d372713 00000000;Add 2 6;ScalarMad 7 3f4c422a 00000000;Tanh 8;ScalarMad 9 3f800000 3f800000;Mul 3 10|-|11|FB/F
+        private static JobHandle Schedule_a76f676e494c54b3(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_a76f676e494c54b3 { a = args };
             return job.Schedule(args.Blocks, 1, dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_745fe9c8bb7ae072 : IJobParallelFor {
+        private struct Job_a76f676e494c54b3 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -633,14 +787,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|2|-,-|Add 0 1;Sigmoid 2|-|3|BF/F
-        private static JobHandle Schedule_0bab32bb7a272897(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_0bab32bb7a272897 { a = args };
+        // e6|2|-,-|Add 0 1;Sigmoid 2|-|3|BF/F
+        private static JobHandle Schedule_87cd42b227fad1e0(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_87cd42b227fad1e0 { a = args };
             return job.Schedule(args.Blocks, 1, dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_0bab32bb7a272897 : IJobParallelFor {
+        private struct Job_87cd42b227fad1e0 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -667,14 +821,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|2|-,-|Exp 0;Add 2 1|-|3|BB/F/T
-        private static JobHandle Schedule_1b98bc8c2e7e4551(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_1b98bc8c2e7e4551 { a = args };
+        // e6|2|-,-|Exp 0;Add 2 1|-|3|BB/F/T
+        private static JobHandle Schedule_347bcee61521119e(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_347bcee61521119e { a = args };
             return job.Schedule(args.Tiles, 1, dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_1b98bc8c2e7e4551 : IJobParallelFor {
+        private struct Job_347bcee61521119e : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -750,14 +904,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|2|-,-|Gelu 1;Mul 0 2|-|3|BB/F
-        private static JobHandle Schedule_f3a661bba5b88573(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_f3a661bba5b88573 { a = args };
+        // e6|2|-,-|Gelu 1;Mul 0 2|-|3|BB/F
+        private static JobHandle Schedule_c88b28a29e02b4e6(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_c88b28a29e02b4e6 { a = args };
             return job.Schedule(args.Blocks, 1, dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_f3a661bba5b88573 : IJobParallelFor {
+        private struct Job_c88b28a29e02b4e6 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -786,14 +940,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|2|-,-|RowValue;Mul 2 1|Softmax 0 -1 -1 00000000|3|FB/F
-        private static JobHandle Schedule_3b5778804bd30786(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_3b5778804bd30786 { a = args };
+        // e6|2|-,-|RowValue;Mul 2 1|Softmax 0 -1 -1 00000000|3|FB/F
+        private static JobHandle Schedule_776ecac250ae6b89(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_776ecac250ae6b89 { a = args };
             return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_3b5778804bd30786 : IJobParallelFor {
+        private struct Job_776ecac250ae6b89 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -877,14 +1031,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|2|-,-|ScalarMad 0 3e000000 00000000;Add 2 1|Softmax 3 -1 -1 00000000|4|FB/R
-        private static JobHandle Schedule_5e3073279e885368(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_5e3073279e885368 { a = args };
+        // e6|2|-,-|ScalarMad 0 3e000000 00000000;Add 2 1|Softmax 3 -1 -1 00000000|4|FB/R
+        private static JobHandle Schedule_3e3cf994a2051ce9(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_3e3cf994a2051ce9 { a = args };
             return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_5e3073279e885368 : IJobParallelFor {
+        private struct Job_3e3cf994a2051ce9 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -964,14 +1118,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|2|-,-|ScalarMad 0 3f000000 00000000;Add 2 1|LogSoftmax 3 -1 -1 00000000|4|FB/R
-        private static JobHandle Schedule_73c8c207435a58db(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_73c8c207435a58db { a = args };
+        // e6|2|-,-|ScalarMad 0 3f000000 00000000;Add 2 1|LogSoftmax 3 -1 -1 00000000|4|FB/R
+        private static JobHandle Schedule_e3112fc3a5c2da30(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_e3112fc3a5c2da30 { a = args };
             return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_73c8c207435a58db : IJobParallelFor {
+        private struct Job_e3112fc3a5c2da30 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -1055,14 +1209,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|2|-,-|Sigmoid 0;Mul 2 1|-|3|BB/F
-        private static JobHandle Schedule_688c42226f554610(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_688c42226f554610 { a = args };
+        // e6|2|-,-|Sigmoid 0;Mul 2 1|-|3|BB/F
+        private static JobHandle Schedule_a71e17c698e47067(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_a71e17c698e47067 { a = args };
             return job.Schedule(args.Blocks, 1, dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_688c42226f554610 : IJobParallelFor {
+        private struct Job_a71e17c698e47067 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -1091,14 +1245,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|2|-,-|Sigmoid 0;Tanh 0;Add 2 3;Gelu 0;Add 4 5;Erf 0;Add 6 7;Softplus 0;Add 8 9;Mish 0;Add 10 11;HardSwish 0;Add 12 13;LeakyRelu 0 3dcccccd 00000000;Add 14 15;Elu 0 3f333333 00000000;Add 16 17;Selu 0 3fd62d7d 3f867d5f;Add 18 19;Celu 0 3fa66666 00000000;Add 20 21;Softsign 0;Add 22 23;HardSigmoid 0 3e2aaaab 3f000000;Add 24 25;Sin 0;Cos 1;Mul 27 28;Add 26 29;Neg 0;Add 30 31;Square 1;Add 32 33;Abs 0;ScalarMad 35 3f800000 3f800000;Sqrt 36;Add 34 37;Rsqrt 36;Add 38 39;Log 36;Add 40 41;Exp 1;Add 42 43;Reciprocal 36;Add 44 45;ScalarMad 0 40400000 00000000;Floor 47;Add 46 48;ScalarMad 1 40400000 00000000;Ceil 50;Add 49 51;Round 47;Add 52 53;Sign 1;Add 54 55;Const bf000000 00000000;Const 3f333333 00000000;Clip 0 57 58;Add 56 59;Max 0 1;Add 60 61;Min 0 1;Add 62 63;Pow 36 1;Add 64 65;Abs 1;ScalarMad 67 3f800000 3f800000;Div 0 68;Add 66 69;Relu 1;Sub 71 0;Add 70 72;Swish 1 3f800000 00000000;Add 73 74|-|75|FF/F
-        private static JobHandle Schedule_7df101486079ec46(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_7df101486079ec46 { a = args };
+        // e6|2|-,-|Sigmoid 0;Tanh 0;Add 2 3;Gelu 0;Add 4 5;Erf 0;Add 6 7;Softplus 0;Add 8 9;Mish 0;Add 10 11;HardSwish 0;Add 12 13;LeakyRelu 0 3dcccccd 00000000;Add 14 15;Elu 0 3f333333 00000000;Add 16 17;Selu 0 3fd62d7d 3f867d5f;Add 18 19;Celu 0 3fa66666 00000000;Add 20 21;Softsign 0;Add 22 23;HardSigmoid 0 3e2aaaab 3f000000;Add 24 25;Sin 0;Cos 1;Mul 27 28;Add 26 29;Neg 0;Add 30 31;Square 1;Add 32 33;Abs 0;ScalarMad 35 3f800000 3f800000;Sqrt 36;Add 34 37;Rsqrt 36;Add 38 39;Log 36;Add 40 41;Exp 1;Add 42 43;Reciprocal 36;Add 44 45;ScalarMad 0 40400000 00000000;Floor 47;Add 46 48;ScalarMad 1 40400000 00000000;Ceil 50;Add 49 51;Round 47;Add 52 53;Sign 1;Add 54 55;Const bf000000 00000000;Const 3f333333 00000000;Clip 0 57 58;Add 56 59;Max 0 1;Add 60 61;Min 0 1;Add 62 63;Pow 36 1;Add 64 65;Abs 1;ScalarMad 67 3f800000 3f800000;Div 0 68;Add 66 69;Relu 1;Sub 71 0;Add 70 72;Swish 1 3f800000 00000000;Add 73 74|-|75|FF/F
+        private static JobHandle Schedule_7c080db39c72359f(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_7c080db39c72359f { a = args };
             return job.Schedule(args.Blocks, 1, dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_7df101486079ec46 : IJobParallelFor {
+        private struct Job_7c080db39c72359f : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -1189,14 +1343,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|2|-,-|Sigmoid 0|RMSNorm 2 1 -1 3727c5ac|3|BB/R
-        private static JobHandle Schedule_0781da28d02ae97b(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_0781da28d02ae97b { a = args };
+        // e6|2|-,-|Sigmoid 0|RMSNorm 2 1 -1 3727c5ac|3|BB/R
+        private static JobHandle Schedule_421bfbf3c502366c(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_421bfbf3c502366c { a = args };
             return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_0781da28d02ae97b : IJobParallelFor {
+        private struct Job_421bfbf3c502366c : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -1271,14 +1425,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|2|0.0,0.1|Concat2 0 1|-|2|BB/F
-        private static JobHandle Schedule_1a5960fe070c1a0b(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_1a5960fe070c1a0b { a = args };
+        // e6|2|0.0,0.1|Concat2 0 1|-|2|BB/F
+        private static JobHandle Schedule_3b77a2a9101b14a0(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_3b77a2a9101b14a0 { a = args };
             return job.Schedule(args.Blocks, 1, dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_1a5960fe070c1a0b : IJobParallelFor {
+        private struct Job_3b77a2a9101b14a0 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -1310,14 +1464,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|3|-,-,-|Add 0 1;Gelu 3|RMSNorm 4 2 -1 3727c5ac|3,5|FFB/FR
-        private static JobHandle Schedule_14d8153eb402bfba(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_14d8153eb402bfba { a = args };
+        // e6|3|-,-,-|Add 0 1;Gelu 3|RMSNorm 4 2 -1 3727c5ac|3,5|FFB/FR
+        private static JobHandle Schedule_c1df2ee765432893(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_c1df2ee765432893 { a = args };
             return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_14d8153eb402bfba : IJobParallelFor {
+        private struct Job_c1df2ee765432893 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -1399,14 +1553,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|3|-,-,-|Add 0 1;Mul 3 2;Relu 4|-|5|FFF/F
-        private static JobHandle Schedule_5c3b07f34b665d6d(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_5c3b07f34b665d6d { a = args };
+        // e6|3|-,-,-|Add 0 1;Mul 3 2;Relu 4|-|5|FFF/F
+        private static JobHandle Schedule_e46c98f60bd178d2(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_e46c98f60bd178d2 { a = args };
             return job.Schedule(args.Blocks, 1, dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_5c3b07f34b665d6d : IJobParallelFor {
+        private struct Job_e46c98f60bd178d2 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -1428,14 +1582,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|3|-,-,-|Add 0 1;Mul 3 2|-|3,4|FFF/FF
-        private static JobHandle Schedule_c47a713c8518c088(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_c47a713c8518c088 { a = args };
+        // e6|3|-,-,-|Add 0 1;Mul 3 2|-|3,4|FFF/FF
+        private static JobHandle Schedule_a29ece2534d5c263(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_a29ece2534d5c263 { a = args };
             return job.Schedule(args.Blocks, 1, dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_c47a713c8518c088 : IJobParallelFor {
+        private struct Job_a29ece2534d5c263 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -1458,14 +1612,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|3|-,-,-|Mul 0 1;Add 3 2;Relu 4|-|5|BBF/F/T
-        private static JobHandle Schedule_48e311ff4b99b916(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_48e311ff4b99b916 { a = args };
+        // e6|3|-,-,-|Mul 0 1;Add 3 2;Relu 4|-|5|BBF/F/T
+        private static JobHandle Schedule_46a44bf469829d71(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_46a44bf469829d71 { a = args };
             return job.Schedule(args.Tiles, 1, dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_48e311ff4b99b916 : IJobParallelFor {
+        private struct Job_46a44bf469829d71 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -1544,14 +1698,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|3|-,-,-|Mul 0 1;Sigmoid 3;Exp 4;Sub 5 2|-|4,6|FBB/FF
-        private static JobHandle Schedule_36a7c1ba97b3769e(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_36a7c1ba97b3769e { a = args };
+        // e6|3|-,-,-|Mul 0 1;Sigmoid 3;Exp 4;Sub 5 2|-|4,6|FBB/FF
+        private static JobHandle Schedule_a962db25bc889805(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_a962db25bc889805 { a = args };
             return job.Schedule(args.Blocks, 1, dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_36a7c1ba97b3769e : IJobParallelFor {
+        private struct Job_a962db25bc889805 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -1586,14 +1740,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|3|-,-,-|RowValue;ScalarMad 3 40400000 00000000;Add 4 2|RMSNorm 0 1 -1 358637bd|5|FBF/F
-        private static JobHandle Schedule_84bdde3a103e16e3(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_84bdde3a103e16e3 { a = args };
+        // e6|3|-,-,-|RowValue;ScalarMad 3 40400000 00000000;Add 4 2|RMSNorm 0 1 -1 358637bd|5|FBF/F
+        private static JobHandle Schedule_433f209f9fcf71cc(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_433f209f9fcf71cc { a = args };
             return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_84bdde3a103e16e3 : IJobParallelFor {
+        private struct Job_433f209f9fcf71cc : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -1670,14 +1824,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|3|-,-,-|ScalarMad 0 40000000 00000000;RowValue;Mul 2 4;Add 0 5|RMSNorm 3 1 -1 358637bd|6|FBB/F
-        private static JobHandle Schedule_e55472973443afb2(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_e55472973443afb2 { a = args };
+        // e6|3|-,-,-|ScalarMad 0 40000000 00000000;RowValue;Mul 2 4;Add 0 5|RMSNorm 3 1 -1 358637bd|6|FBB/F
+        private static JobHandle Schedule_c387c87044388009(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_c387c87044388009 { a = args };
             return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_e55472973443afb2 : IJobParallelFor {
+        private struct Job_c387c87044388009 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -1763,14 +1917,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|3|-,-,-|ScalarMad 0 40000000 3f800000|InstanceNorm 3 1 2 3727c5ac|4|FBB/R
-        private static JobHandle Schedule_cc742f96f9b8d48b(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_cc742f96f9b8d48b { a = args };
+        // e6|3|-,-,-|ScalarMad 0 40000000 3f800000|InstanceNorm 3 1 2 3727c5ac|4|FBB/R
+        private static JobHandle Schedule_76144a6d90cf061a(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_76144a6d90cf061a { a = args };
             return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_cc742f96f9b8d48b : IJobParallelFor {
+        private struct Job_76144a6d90cf061a : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -1855,14 +2009,50 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|3|-,-,-|Sub 0 1;Tanh 3;Mul 4 2|-|5|BFB/F
-        private static JobHandle Schedule_b3189085691d8875(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_b3189085691d8875 { a = args };
+        // e6|3|-,-,-|Sub 0 1;Mul 3 2|-|4|FFB/F
+        private static JobHandle Schedule_a92696f943e8f7ff(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_a92696f943e8f7ff { a = args };
             return job.Schedule(args.Blocks, 1, dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_b3189085691d8875 : IJobParallelFor {
+        private struct Job_a92696f943e8f7ff : IJobParallelFor {
+            public FusedArgs a;
+
+            public void Execute(int block) {
+                int start = block * FusedArgs.Block;
+                int end = min(start + FusedArgs.Block, a.Length);
+                float* x0 = (float*)a.Ptr[0];
+                float* x1 = (float*)a.Ptr[1];
+                float* x2 = (float*)a.Ptr[2];
+                float* y0 = (float*)a.Ptr[FusedArgs.MaxInputs + 0];
+                int inner = a.Rank > 0 ? a.Dims[a.Rank - 1] : 1;
+                int t2 = a.Rank > 0 ? a.Strides[2 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                for (int span = start; span < end;) {
+                    int spanEnd = min(end, span + inner - span % inner);
+                    float* p2 = x2 + a.Offset(2, span);
+                    for (int i = span; i < spanEnd; i++) {
+                        int t = i - span;
+                        float r0 = x0[i];
+                        float r1 = x1[i];
+                        float r2 = p2[t * t2];
+                        float r3 = r0 - r1;
+                        float r4 = r3 * r2;
+                        y0[i] = r4;
+                    }
+                    span = spanEnd;
+                }
+            }
+        }
+
+        // e6|3|-,-,-|Sub 0 1;Tanh 3;Mul 4 2|-|5|BFB/F
+        private static JobHandle Schedule_5167585383922ab6(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_5167585383922ab6 { a = args };
+            return job.Schedule(args.Blocks, 1, dependency);
+        }
+
+        [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
+        private struct Job_5167585383922ab6 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -1894,14 +2084,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|4|-,-,-,-|Add 0 1;RowValue;Swish 5 3f800000 00000000|InstanceNorm 4 2 3 358637bd|6|FFBB/F
-        private static JobHandle Schedule_869b1b49181d6f43(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_869b1b49181d6f43 { a = args };
+        // e6|4|-,-,-,-|Add 0 1;RowValue;Swish 5 3f800000 00000000|InstanceNorm 4 2 3 358637bd|6|FFBB/F
+        private static JobHandle Schedule_d5d984f92102581a(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_d5d984f92102581a { a = args };
             return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_869b1b49181d6f43 : IJobParallelFor {
+        private struct Job_d5d984f92102581a : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -1995,14 +2185,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|4|-,-,-,-|Add 0 1|LayerNorm 4 2 3 3727c5ac|5|BBBB/R
-        private static JobHandle Schedule_dbae11b60ec91c78(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_dbae11b60ec91c78 { a = args };
+        // e6|4|-,-,-,-|Add 0 1|LayerNorm 4 2 3 3727c5ac|5|BBBB/R
+        private static JobHandle Schedule_7874891e1462b761(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_7874891e1462b761 { a = args };
             return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_dbae11b60ec91c78 : IJobParallelFor {
+        private struct Job_7874891e1462b761 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -2102,14 +2292,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|4|-,-,-,-|Mul 0 1|LayerNorm 4 2 3 3727c5ac|5|FFBB/R
-        private static JobHandle Schedule_374c127fd1127e45(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_374c127fd1127e45 { a = args };
+        // e6|4|-,-,-,-|Mul 0 1|LayerNorm 4 2 3 3727c5ac|5|FFBB/R
+        private static JobHandle Schedule_e33c4cfef2159ee4(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_e33c4cfef2159ee4 { a = args };
             return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_374c127fd1127e45 : IJobParallelFor {
+        private struct Job_e33c4cfef2159ee4 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -2199,14 +2389,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|4|-,-,-,-|RowValue;Gelu 4;Add 5 3|LayerNorm 0 1 2 3727c5ac|6|BBBB/F
-        private static JobHandle Schedule_b36164c68b7c370a(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_b36164c68b7c370a { a = args };
+        // e6|4|-,-,-,-|RowValue;Gelu 4;Add 5 3|LayerNorm 0 1 2 3727c5ac|6|BBBB/F
+        private static JobHandle Schedule_304f3ea95872a0ab(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_304f3ea95872a0ab { a = args };
             return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_b36164c68b7c370a : IJobParallelFor {
+        private struct Job_304f3ea95872a0ab : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -2308,14 +2498,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|4|-,-,-,-|RowValue;Mul 4 3|InstanceNorm 0 1 2 358637bd|5|FBBB/F
-        private static JobHandle Schedule_06566fa2c2b905c6(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_06566fa2c2b905c6 { a = args };
+        // e6|4|-,-,-,-|RowValue;Mul 4 3|InstanceNorm 0 1 2 358637bd|5|FBBB/F
+        private static JobHandle Schedule_4c549806a393f823(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_4c549806a393f823 { a = args };
             return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_06566fa2c2b905c6 : IJobParallelFor {
+        private struct Job_4c549806a393f823 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -2410,14 +2600,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|5|-,-,-,-,-|RowValue;Mul 5 3;Add 6 4;Swish 7 3f800000 00000000|InstanceNorm 0 1 2 358637bd|8|FBBBB/F
-        private static JobHandle Schedule_401a75c2ecb4c3d7(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_401a75c2ecb4c3d7 { a = args };
+        // e6|5|-,-,-,-,-|RowValue;Mul 5 3;Add 6 4;Swish 7 3f800000 00000000|InstanceNorm 0 1 2 358637bd|8|FBBBB/F
+        private static JobHandle Schedule_354541efc14f0dd0(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_354541efc14f0dd0 { a = args };
             return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_401a75c2ecb4c3d7 : IJobParallelFor {
+        private struct Job_354541efc14f0dd0 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -2526,14 +2716,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|5|-,-,-,-,-|RowValue;Mul 5 3;Add 6 4|LayerNorm 0 1 2 3727c5ac|5,7|FBBBB/FF
-        private static JobHandle Schedule_f06c143811f898a1(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_f06c143811f898a1 { a = args };
+        // e6|5|-,-,-,-,-|RowValue;Mul 5 3;Add 6 4|LayerNorm 0 1 2 3727c5ac|5,7|FBBBB/FF
+        private static JobHandle Schedule_cbe1ea20d390739a(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_cbe1ea20d390739a { a = args };
             return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_f06c143811f898a1 : IJobParallelFor {
+        private struct Job_cbe1ea20d390739a : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -2643,14 +2833,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|5|-,-,0.0,0.1,-|Mul 0 1;Neg 2;Concat2 6 3;Mul 7 4;Add 5 8|-|9|FBBBB/F
-        private static JobHandle Schedule_80aeeaf848e03cd8(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_80aeeaf848e03cd8 { a = args };
+        // e6|5|-,-,0.0,0.1,-|Mul 0 1;Neg 2;Concat2 6 3;Mul 7 4;Add 5 8|-|9|FBBBB/F
+        private static JobHandle Schedule_6d41d7b820062a7d(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_6d41d7b820062a7d { a = args };
             return job.Schedule(args.Blocks, 1, dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_80aeeaf848e03cd8 : IJobParallelFor {
+        private struct Job_6d41d7b820062a7d : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -2696,14 +2886,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|6|1.0,1.0,0.0&1.0,0.1&1.0,1.0,1.1|Mul 0 1;Neg 2;Concat2 7 3;Mul 8 4;Add 6 9;Concat2 10 5|-|11|FBBBBF/F
-        private static JobHandle Schedule_2cd7f0f10cdf8bef(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_2cd7f0f10cdf8bef { a = args };
+        // e6|6|1.0,1.0,0.0&1.0,0.1&1.0,1.0,1.1|Mul 0 1;Neg 2;Concat2 7 3;Mul 8 4;Add 6 9;Concat2 10 5|-|11|FBBBBF/F
+        private static JobHandle Schedule_4ad4fab24ed1ecb0(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_4ad4fab24ed1ecb0 { a = args };
             return job.Schedule(args.Blocks, 1, dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_2cd7f0f10cdf8bef : IJobParallelFor {
+        private struct Job_4ad4fab24ed1ecb0 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {
@@ -2756,14 +2946,14 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
-        // e5|7|1.0&2.0,1.0&2.0,0.0&1.0&2.0,0.1&1.0&2.0,1.0&2.0,1.1&2.0,2.1|Mul 0 1;Neg 2;Concat2 8 3;Mul 9 4;Add 7 10;Concat2 11 5;Concat2 12 6|-|13|BBBBBBB/F
-        private static JobHandle Schedule_6b072749c4efb4ed(in FusedArgs args, JobHandle dependency) {
-            var job = new Job_6b072749c4efb4ed { a = args };
+        // e6|7|1.0&2.0,1.0&2.0,0.0&1.0&2.0,0.1&1.0&2.0,1.0&2.0,1.1&2.0,2.1|Mul 0 1;Neg 2;Concat2 8 3;Mul 9 4;Add 7 10;Concat2 11 5;Concat2 12 6|-|13|BBBBBBB/F
+        private static JobHandle Schedule_61da9a8a4826a340(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_61da9a8a4826a340 { a = args };
             return job.Schedule(args.Blocks, 1, dependency);
         }
 
         [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
-        private struct Job_6b072749c4efb4ed : IJobParallelFor {
+        private struct Job_61da9a8a4826a340 : IJobParallelFor {
             public FusedArgs a;
 
             public void Execute(int block) {

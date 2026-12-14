@@ -51,12 +51,14 @@ namespace Doji.AI.Fusion {
             /// </summary>
             public string Modes;
             /// <summary>
-            /// For a program with a closing reduction: the length of a row, the last axis of the reduction's input. The
+            /// For a program with a closing reduction: the length of a row (the last axis of the reduction's input, or its reduced axes). The
             /// rows are the runs of <see cref="RowLength"/> output positions; there are <see cref="Length"/> /
             /// <see cref="RowLength"/> of them.
             /// </summary>
             public int RowLength;
             public int Rows => RowLength == 0 ? 0 : Length / RowLength;
+            /// <summary>Whether the rows run over other axes than the last: a reduction over inner axes.</summary>
+            public bool InnerRows;
             /// <summary>
             /// The axis that a tiled kernel tiles with the innermost axis, or -1. Tiles keep both the forms contiguous
             /// along the innermost axis and those contiguous along this one (a transposed read) in contiguous runs.
@@ -431,6 +433,7 @@ namespace Doji.AI.Fusion {
             }
             var domain = shapes[graph.Nodes[domainNode].Tensor];
             launch.Length = domain.length;
+            bool[] reduced = null; // the axes of a reduction over other axes than the last, walked innermost
             if (graph.Reduction != null) {
                 if (domain.rank == 0) {
                     return Fail("a reduction of a scalar");
@@ -440,6 +443,22 @@ namespace Doji.AI.Fusion {
                         return Fail("an InstanceNormalization of fewer than 3 axes");
                     }
                     launch.RowLength = domain.Length(2); // one row per channel
+                } else if (program.Row.PerRow) {
+                    // ReduceSum, ReduceMean, ReduceMax and ReduceMin over any axes: the kernel walks the kept axes in
+                    // order, then the reduced axes, so a row is the values of one output value.
+                    var axes = Ints(ints, graph.Reduction, 1, false);
+                    if (axes.Length == 0) {
+                        return Fail("a reduction without axes");
+                    }
+                    reduced = new bool[domain.rank];
+                    foreach (int axis in axes) {
+                        reduced[domain.Axis(axis)] = true;
+                    }
+                    launch.RowLength = 1;
+                    for (int a = 0; a < domain.rank; a++) {
+                        launch.RowLength *= reduced[a] ? domain[a] : 1;
+                        launch.InnerRows |= reduced[a] && a < domain.rank - 1 && domain[a] > 1;
+                    }
                 } else {
                     launch.RowLength = domain[-1];
                 }
@@ -452,13 +471,15 @@ namespace Doji.AI.Fusion {
             }
             var space = new Space();
             var root = space.NewMap(domain.rank);
+            var innermost = new List<int>();
             for (int a = 0; a < domain.rank; a++) {
                 if (domain[a] > 1) {
                     int id = space.AddAxis(domain[a]);
-                    space.Order.Add(id);
+                    (reduced != null && reduced[a] ? innermost : space.Order).Add(id);
                     root.Rows[a][id] = 1;
                 }
             }
+            space.Order.AddRange(innermost);
             var maps = new Map[graph.Nodes.Length];
             foreach (int n in graph.Sinks) {
                 var shape = shapes[graph.Nodes[n].Tensor];

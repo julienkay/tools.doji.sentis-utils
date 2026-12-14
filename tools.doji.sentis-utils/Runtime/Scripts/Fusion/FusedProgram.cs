@@ -134,7 +134,7 @@ namespace Doji.AI.Fusion {
     internal sealed class FusedProgram {
 
         /// <summary>The version of the text format. Change it when the meaning of an instruction changes.</summary>
-        public const string Version = "e5";
+        public const string Version = "e6";
 
         /// <summary>The most Concat instructions of one program.</summary>
         public const int MaxConcats = 8;
@@ -220,6 +220,15 @@ namespace Doji.AI.Fusion {
         /// then the values of each chunk.
         /// </summary>
         public bool SplitsRows => Row.Kind is FusedReduction.RMSNorm or FusedReduction.LayerNorm or FusedReduction.InstanceNorm;
+
+        /// <summary>
+        /// The longest row that a GPU kernel of a <see cref="FusedRow.PerRow"/> reduction gives one thread instead of
+        /// a group of 256: the small windows of a reduction over inner axes (a box downsample of 4 x 4 values).
+        /// </summary>
+        public const int ShortRow = 32;
+
+        /// <summary>Whether the GPU kernel runs rows of up to <see cref="ShortRow"/> values one thread each.</summary>
+        public bool ShortRows => Row.PerRow;
 
         /// <summary>The number of Concat instructions.</summary>
         public int ConcatCount => Instructions.Count(i => i.IsConcat);

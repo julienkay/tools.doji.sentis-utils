@@ -192,6 +192,10 @@ namespace Doji.AI.Fusion {
 
         internal override void Execute(ExecutionContext ctx) {
             if (!TryRunKernel(ctx, out string reason)) {
+                if (reason == LayersFaster) {
+                    RunSublayers(ctx);
+                    return;
+                }
                 FusionKernels.CountFallback($"{reason}: {string.Join(", ", sublayers.Select(l => l.GetType().Name).Distinct())}");
                 RunSublayers(ctx);
             }
@@ -232,6 +236,14 @@ namespace Doji.AI.Fusion {
             return signature.ToArray();
         }
 
+        /// <summary>
+        /// The reason for running the original layers where they are faster than the fused kernel, which is not a
+        /// fallback: a reduction over inner axes with short rows on the CPU (Crisp's box downsample), which the row
+        /// kernel runs one row per job iteration. A CPU kernel for short rows, one row after the other in a job of its
+        /// own, passed its tests without Burst but hung the test run with Burst 2.0.0 (Unity 6000.6.4f1).
+        /// </summary>
+        private const string LayersFaster = "the layers are faster";
+
         private bool TryRunKernel(ExecutionContext ctx, out string reason) {
             bool gpu = ctx.backend is GPUComputeBackend;
             bool cpu = ctx.backend is CPUBackend;
@@ -259,6 +271,10 @@ namespace Doji.AI.Fusion {
                 return false;
             }
             var launch = _lastLaunch;
+            if (cpu && launch.InnerRows && launch.RowLength <= FusedProgram.ShortRow) {
+                reason = LayersFaster;
+                return false;
+            }
             if (!_kernels.TryGetValue(launch.Modes, out var kernel)) {
                 kernel = (launch.Length == 0 ? null : FusionKernels.Find(program.Key(launch.Modes)), null);
                 _kernels[launch.Modes] = kernel;
@@ -313,7 +329,8 @@ namespace Doji.AI.Fusion {
             bool tiled = launch.TileAxis >= 0;
             bool rows = program.HasRow;
             int chunks = program.SplitsRows && launch.RowLength > SplitChunk ? (launch.RowLength + SplitChunk - 1) / SplitChunk : 1;
-            int groups = rows ? launch.Rows * chunks : tiled ? FusedIndexing.Tiles(launch, GpuTile) : (launch.Length + GpuThreads - 1) / GpuThreads;
+            bool shortRows = program.ShortRows && launch.RowLength <= FusedProgram.ShortRow;
+            int groups = shortRows ? (launch.Rows + GpuThreads - 1) / GpuThreads : rows ? launch.Rows * chunks : tiled ? FusedIndexing.Tiles(launch, GpuTile) : (launch.Length + GpuThreads - 1) / GpuThreads;
             int groupsX = Math.Min(groups, GpuGroupsX);
             cb.SetComputeIntParam(fn.shader, s_LengthID, launch.Length);
             cb.SetComputeIntParam(fn.shader, s_GroupsXID, groupsX);

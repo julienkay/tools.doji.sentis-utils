@@ -36,6 +36,8 @@ namespace Doji.AI.Editor.Tests {
             public bool Generated = true;
             /// <summary>The fused layers the rewrite should make.</summary>
             public int FusedLayers = 1;
+            /// <summary>The fused layers that run their layers on the CPU, where those are faster (short rows over inner axes).</summary>
+            public int CpuLayers;
             public override string ToString() => Name;
         }
 
@@ -524,6 +526,44 @@ namespace Doji.AI.Editor.Tests {
                 },
             },
             new() {
+                // Crisp's box downsample: a ReduceMean over axes 1 and 3 of a Reshape of a band, then the difference
+                // to the low image and a mask. Rows of 16 values, one thread each on the GPU; on the CPU the mean runs its
+                // layers.
+                Name = "BoxDownsample",
+                Shapes = new[] { new TensorShape(16, 64, 4), new TensorShape(64, 256, 4) },
+                FusedLayers = 2,
+                CpuLayers = 1,
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var low = graph.AddInput<float>(new TensorShape(16, 64, 4), "low");
+                    var high = graph.AddInput<float>(new TensorShape(64, 256, 4), "high");
+                    var mask = F.Constant(new Tensor<float>(new TensorShape(1, 1, 4), new[] { 1f, 0f, 1f, 1f }));
+                    var block = high.Narrow(0, 0, 32).Reshape(new[] { 8, 4, 64, 4, 4 });
+                    var mean = F.ReduceMean(block * 2f, new[] { 1, 3 }, keepdim: false);
+                    return graph.Compile((low.Narrow(0, 0, 8) - mean) * mask);
+                },
+            },
+            new() {
+                // A ReduceMax over the first and third axes, kept, of a transposed input.
+                Name = "MaxOverOuterAxes",
+                Shapes = new[] { new TensorShape(5, 6, 7, 3) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(5, 6, 7, 3), "x");
+                    return graph.Compile(F.ReduceMax(F.Tanh(x).Transpose(1, 3), new[] { 0, 2 }, keepdim: true));
+                },
+            },
+            new() {
+                // A ReduceSum over two inner axes with rows longer than one GPU thread takes (40 x 30 values).
+                Name = "LongWindowSum",
+                Shapes = new[] { new TensorShape(2, 40, 30, 3) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(2, 40, 30, 3), "x");
+                    return graph.Compile(F.ReduceSum(x * x, new[] { 1, 2 }, keepdim: false));
+                },
+            },
+            new() {
                 Name = "NotGenerated",
                 Generated = false,
                 Shapes = new[] { Matrix, Matrix },
@@ -622,7 +662,7 @@ namespace Doji.AI.Editor.Tests {
             } finally {
                 FusionKernels.PreferInterpreter = false;
             }
-            Assert.That(FusionKernels.Interpreted, Is.EqualTo(c.FusedLayers));
+            Assert.That(FusionKernels.Interpreted, Is.EqualTo(c.FusedLayers - c.CpuLayers));
             Assert.That(FusionKernels.Fallbacks, Is.EqualTo(0));
         }
 
