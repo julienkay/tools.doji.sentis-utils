@@ -61,10 +61,7 @@ namespace Doji.AI.Fusion {
         /// <summary>The stride of each lookup term: the read's offset adds it times the table value.</summary>
         public fixed int TermStride[FusedProgram.MaxTerms];
 
-        /// <summary>
-        /// The side of a tile of a tiled kernel, in values. Keep it at most <see cref="FusedInterpreterJob.Width"/>:
-        /// with tiles of 128 the interpreter's tiled path left part of a transpose's output unwritten (cause not found).
-        /// </summary>
+        /// <summary>The side of a tile of a tiled kernel, in values.</summary>
         public const int Tile = 64;
 
         /// <summary>
