@@ -8,7 +8,7 @@ using L = Unity.InferenceEngine.Layers;
 
 namespace Doji.AI.Fusion {
 
-    /// <summary>The operations of a fused elementwise kernel. Each one matches one Inference Engine layer on floats.</summary>
+    /// <summary>The operations of a fused kernel. Each one matches one Inference Engine layer on floats.</summary>
     internal enum FusedOp : byte {
         /// <summary>A constant value, <see cref="FusedInstruction.P0"/>: a scalar constant of the model.</summary>
         Const,
@@ -22,11 +22,15 @@ namespace Doji.AI.Fusion {
         HardTanh,
         /// <summary>min(max(a, b), c), as Clip with a min and a max tensor.</summary>
         Clip,
+        /// <summary>a or b, by the position along the axis of a Concat of two tensors.</summary>
+        Concat2,
+        /// <summary>a, b or c, by the position along the axis of a Concat of three tensors.</summary>
+        Concat3,
     }
 
     /// <summary>
-    /// One operation of a <see cref="FusedProgram"/>. Its operands are registers: the bound inputs first, then the
-    /// result of each instruction before it.
+    /// One operation of a <see cref="FusedProgram"/>. Its operands are registers: the reads first, then the result of
+    /// each instruction before it.
     /// </summary>
     internal readonly struct FusedInstruction {
         public readonly FusedOp Op;
@@ -45,27 +49,45 @@ namespace Doji.AI.Fusion {
         /// <summary>The number of register operands.</summary>
         public int Arity => Op switch {
             FusedOp.Const => 0,
-            FusedOp.Add or FusedOp.Sub or FusedOp.Mul or FusedOp.Div or FusedOp.Pow or FusedOp.Min or FusedOp.Max => 2,
-            FusedOp.Clip => 3,
+            FusedOp.Add or FusedOp.Sub or FusedOp.Mul or FusedOp.Div or FusedOp.Pow or FusedOp.Min or FusedOp.Max or FusedOp.Concat2 => 2,
+            FusedOp.Clip or FusedOp.Concat3 => 3,
             _ => 1,
         };
 
         /// <summary>The register of operand <paramref name="k"/>.</summary>
         public int Operand(int k) => k switch { 0 => A, 1 => B, _ => C };
+
+        public bool IsConcat => Op is FusedOp.Concat2 or FusedOp.Concat3;
+
+        public FusedInstruction WithOperands(int a, int b, int c) => new(Op, a, b, c, P0, P1);
     }
 
     /// <summary>
-    /// The computation of a group of elementwise layers as a list of instructions, with a canonical text that the
-    /// Editor code generator and the load-time rewrite compute the same way. The text is the kernel key without the
-    /// input modes.
+    /// The computation of a fused group as a list of instructions, with a canonical text that the Editor code
+    /// generator and the load-time rewrite compute the same way. The text is the kernel key without the modes.
     /// </summary>
+    /// <remarks>
+    /// Registers 0 to <see cref="InputCount"/> - 1 are reads: each one reads a tensor at an offset that the fused layer
+    /// computes at run time from the layout layers between the tensor and the output (see <c>FusedIndexing</c>). The
+    /// kernel does not know the layout layers; it only knows each read's mode (full, scalar or strided) and its guard: a
+    /// read inside one input of a Concat reads only where the output position falls in that input.
+    /// </remarks>
     internal sealed class FusedProgram {
 
         /// <summary>The version of the text format. Change it when the meaning of an instruction changes.</summary>
-        public const string Version = "e1";
+        public const string Version = "e2";
 
-        /// <summary>The number of inputs that a kernel binds as buffers: registers 0 to InputCount - 1.</summary>
+        /// <summary>The most Concat instructions of one program.</summary>
+        public const int MaxConcats = 4;
+
+        /// <summary>The number of reads: registers 0 to InputCount - 1.</summary>
         public int InputCount { get; }
+
+        /// <summary>
+        /// The guard of each read: -1 for none, or 4 * q + b when the read is in input b of the Concat instruction q
+        /// (the q-th Concat instruction of the program).
+        /// </summary>
+        public IReadOnlyList<int> Guards { get; }
 
         /// <summary>The instructions. Instruction k writes register InputCount + k.</summary>
         public IReadOnlyList<FusedInstruction> Instructions { get; }
@@ -73,11 +95,12 @@ namespace Doji.AI.Fusion {
         /// <summary>The register of each output, in the order of the fused layer's outputs.</summary>
         public IReadOnlyList<int> Outputs { get; }
 
-        /// <summary>The canonical text: the version, the instructions and the outputs.</summary>
+        /// <summary>The canonical text: the version, the reads, the instructions and the outputs.</summary>
         public string Text { get; }
 
-        public FusedProgram(int inputCount, IReadOnlyList<FusedInstruction> instructions, IReadOnlyList<int> outputs) {
+        public FusedProgram(int inputCount, IReadOnlyList<int> guards, IReadOnlyList<FusedInstruction> instructions, IReadOnlyList<int> outputs) {
             InputCount = inputCount;
+            Guards = guards;
             Instructions = instructions;
             Outputs = outputs;
             Text = BuildText();
@@ -85,9 +108,19 @@ namespace Doji.AI.Fusion {
 
         public int RegisterCount => InputCount + Instructions.Count;
 
+        /// <summary>The number of Concat instructions.</summary>
+        public int ConcatCount => Instructions.Count(i => i.IsConcat);
+
         private string BuildText() {
             var sb = new StringBuilder();
             sb.Append(Version).Append('|').Append(InputCount).Append('|');
+            for (int k = 0; k < Guards.Count; k++) {
+                if (k > 0) {
+                    sb.Append(',');
+                }
+                sb.Append(Guards[k] < 0 ? "-" : $"{Guards[k] / 4}.{Guards[k] % 4}");
+            }
+            sb.Append('|');
             for (int k = 0; k < Instructions.Count; k++) {
                 var ins = Instructions[k];
                 if (k > 0) {
@@ -118,20 +151,27 @@ namespace Doji.AI.Fusion {
         /// <summary>The bits of <paramref name="value"/> in hexadecimal, so the text keeps the exact value.</summary>
         public static string Hex(float value) => BitConverter.SingleToInt32Bits(value).ToString("x8", CultureInfo.InvariantCulture);
 
-        /// <summary>The key of a kernel: the program text and one mode letter per bound input.</summary>
+        /// <summary>
+        /// The key of a kernel: the program text and the modes, one letter per read, a slash, and one letter per
+        /// output: "FBS/F".
+        /// </summary>
         public string Key(string modes) => Text + "|" + modes;
 
         /// <summary>
-        /// Whether <paramref name="layer"/> can be an instruction: a layer type of <see cref="FusedOp"/> on floats, with
-        /// its data inputs and outputs float.
+        /// Whether <paramref name="layer"/> can join a fused group: an elementwise layer of <see cref="FusedOp"/> or a
+        /// layout layer that <c>FusedIndexing</c> maps, with its data inputs and outputs float.
         /// </summary>
         public static bool Supports(Layer layer, TensorSizes sizes) {
-            if (!TryGetOp(layer, out _, out _, out _)) {
+            bool layout = FusedIndexing.IsLayout(layer);
+            if (!layout && !TryGetOp(layer, out _, out _, out _)) {
                 return false;
             }
             for (int slot = 0; slot < layer.inputs.Length; slot++) {
                 int t = layer.inputs[slot];
-                if (t >= 0 && (layer.IsInputCPURead(slot) || sizes.DataTypeOf(t) != DataType.Float)) {
+                if (t < 0 || layout && layer.IsInputCPURead(slot)) {
+                    continue;
+                }
+                if (layer.IsInputCPURead(slot) || sizes.DataTypeOf(t) != DataType.Float) {
                     return false;
                 }
             }
@@ -140,10 +180,13 @@ namespace Doji.AI.Fusion {
                     return false;
                 }
             }
-            return layer.outputs.Length == 1;
+            if (layer is L.Concat concat && (concat.inputs.Length < 2 || concat.inputs.Length > 3)) {
+                return false;
+            }
+            return layout || layer.outputs.Length == 1;
         }
 
-        /// <summary>The operation of <paramref name="layer"/> and its parameters.</summary>
+        /// <summary>The operation of the elementwise <paramref name="layer"/> and its parameters.</summary>
         public static bool TryGetOp(Layer layer, out FusedOp op, out float p0, out float p1) {
             p0 = 0;
             p1 = 0;
@@ -194,93 +237,47 @@ namespace Doji.AI.Fusion {
         }
 
         /// <summary>
-        /// Builds the program of a group. <paramref name="inputs"/> are the tensors the group reads, in order; a scalar
-        /// float constant among them becomes a <see cref="FusedOp.Const"/> instruction, the others are bound inputs.
-        /// </summary>
-        /// <param name="bound">The tensors that the kernel binds, in register order.</param>
-        public static FusedProgram Build(IReadOnlyList<Layer> layers, IReadOnlyList<int> inputs, IReadOnlyList<int> outputs,
-            Func<int, float?> scalarConstant, out List<int> bound) {
-            var boundList = new List<int>();
-            bound = boundList;
-            var constants = new Dictionary<int, float>();
-            foreach (int t in inputs) {
-                if (scalarConstant(t) is { } value) {
-                    constants[t] = value;
-                } else {
-                    bound.Add(t);
-                }
-            }
-            var register = new Dictionary<int, int>();
-            for (int k = 0; k < bound.Count; k++) {
-                register[bound[k]] = k;
-            }
-            var instructions = new List<FusedInstruction>();
-            int Emit(FusedInstruction ins) {
-                instructions.Add(ins);
-                return boundList.Count + instructions.Count - 1;
-            }
-            int Operand(int tensor, float absent) {
-                if (tensor < 0) {
-                    return Emit(new FusedInstruction(FusedOp.Const, p0: absent));
-                }
-                if (register.TryGetValue(tensor, out int r)) {
-                    return r;
-                }
-                if (constants.TryGetValue(tensor, out float value)) {
-                    return register[tensor] = Emit(new FusedInstruction(FusedOp.Const, p0: value));
-                }
-                throw new InvalidOperationException($"Tensor {tensor} is read before the group computes it.");
-            }
-            foreach (var layer in layers) {
-                if (!TryGetOp(layer, out var op, out float p0, out float p1)) {
-                    throw new NotSupportedException($"{layer.opName} cannot be fused.");
-                }
-                int a = Operand(layer.inputs[0], 0);
-                int b = -1, c = -1;
-                if (op == FusedOp.Clip) {
-                    b = Operand(layer.inputs.Length > 1 ? layer.inputs[1] : -1, float.NegativeInfinity);
-                    c = Operand(layer.inputs.Length > 2 ? layer.inputs[2] : -1, float.PositiveInfinity);
-                } else if (new FusedInstruction(op).Arity == 2) {
-                    b = Operand(layer.inputs[1], 0);
-                }
-                register[layer.outputs[0]] = Emit(new FusedInstruction(op, a, b, c, p0, p1));
-            }
-            var outputRegisters = new List<int>();
-            foreach (int t in outputs) {
-                outputRegisters.Add(register[t]);
-            }
-            return new FusedProgram(bound.Count, instructions, outputRegisters);
-        }
-
-        /// <summary>
-        /// Reads a kernel key back: the program of its text and its input modes. The Editor code generator reads the
-        /// keys that a run looked up and did not find.
+        /// Reads a kernel key back: the program of its text and its modes. The Editor code generator reads the keys
+        /// that a run looked up and did not find.
         /// </summary>
         public static FusedProgram Parse(string key, out string modes) {
             var parts = key.Split('|');
-            if (parts.Length != 5 || parts[0] != Version) {
+            if (parts.Length != 6 || parts[0] != Version) {
                 throw new FormatException($"Not a fused kernel key of version {Version}: {key}");
             }
             int inputCount = int.Parse(parts[1], CultureInfo.InvariantCulture);
-            var instructions = new List<FusedInstruction>();
-            foreach (var text in parts[2].Split(';')) {
-                var f = text.Split(' ');
-                var op = (FusedOp)Enum.Parse(typeof(FusedOp), f[0]);
-                int arity = new FusedInstruction(op).Arity;
-                var operands = new int[3] { -1, -1, -1 };
-                for (int o = 0; o < arity; o++) {
-                    operands[o] = int.Parse(f[1 + o], CultureInfo.InvariantCulture);
+            var guards = new List<int>();
+            if (parts[2].Length > 0) {
+                foreach (var g in parts[2].Split(',')) {
+                    if (g == "-") {
+                        guards.Add(-1);
+                    } else {
+                        var qb = g.Split('.');
+                        guards.Add(4 * int.Parse(qb[0], CultureInfo.InvariantCulture) + int.Parse(qb[1], CultureInfo.InvariantCulture));
+                    }
                 }
-                float p0 = 0, p1 = 0;
-                if (HasParameters(op)) {
-                    p0 = FromHex(f[1 + arity]);
-                    p1 = FromHex(f[2 + arity]);
-                }
-                instructions.Add(new FusedInstruction(op, operands[0], operands[1], operands[2], p0, p1));
             }
-            var outputs = parts[3].Split(',').Select(o => int.Parse(o, CultureInfo.InvariantCulture)).ToList();
-            modes = parts[4];
-            var program = new FusedProgram(inputCount, instructions, outputs);
+            var instructions = new List<FusedInstruction>();
+            if (parts[3].Length > 0) {
+                foreach (var text in parts[3].Split(';')) {
+                    var f = text.Split(' ');
+                    var op = (FusedOp)Enum.Parse(typeof(FusedOp), f[0]);
+                    int arity = new FusedInstruction(op).Arity;
+                    var operands = new int[3] { -1, -1, -1 };
+                    for (int o = 0; o < arity; o++) {
+                        operands[o] = int.Parse(f[1 + o], CultureInfo.InvariantCulture);
+                    }
+                    float p0 = 0, p1 = 0;
+                    if (HasParameters(op)) {
+                        p0 = FromHex(f[1 + arity]);
+                        p1 = FromHex(f[2 + arity]);
+                    }
+                    instructions.Add(new FusedInstruction(op, operands[0], operands[1], operands[2], p0, p1));
+                }
+            }
+            var outputs = parts[4].Split(',').Select(o => int.Parse(o, CultureInfo.InvariantCulture)).ToList();
+            modes = parts[5];
+            var program = new FusedProgram(inputCount, guards, instructions, outputs);
             if (program.Key(modes) != key) {
                 throw new FormatException($"The key does not read back the same: {key}");
             }

@@ -11,31 +11,44 @@ using UnityEngine;
 namespace Doji.AI.Fusion {
 
     /// <summary>
-    /// A group of elementwise layers that runs as one generated kernel: one pass over memory instead of one per layer.
+    /// A group of elementwise and layout layers that runs as one generated kernel: one pass over memory instead of
+    /// one per layer, and no copies for the layout layers.
     /// </summary>
     /// <remarks>
-    /// <para>The layer holds the layers it replaces. At each run it computes the kernel key from its program and the
-    /// shapes of its inputs, and looks the key up in <see cref="FusionKernels"/>. With no kernel for the key or the
-    /// backend, or with shapes the program does not allow, it runs the original layers, so it never fails where they
-    /// would not.</para>
-    /// <para>Each bound input has a mode: F (full) has one value per output value and reads value i; S (scalar) has
-    /// one value; B (broadcast) reads at an offset from the collapsed output shape and its strides. The modes are part
-    /// of the key, the sizes and strides are kernel parameters, so a new size needs no new kernel.</para>
+    /// <para>The layer holds the layers it replaces. At each run it computes the shapes and the offsets of its reads
+    /// and outputs (<see cref="FusedIndexing"/>), then the kernel key from its program and the modes of the reads and
+    /// outputs, and looks the key up in <see cref="FusionKernels"/>. With no kernel for the key or the backend, or with
+    /// shapes the index math cannot write, it runs the original layers, so it never fails where they would not.</para>
+    /// <para>Each read and output has a mode: F (full) uses value i; S (scalar) uses one value; B (strided) uses a
+    /// base plus strides over the collapsed output shape. The modes are part of the key, the sizes, strides and bases
+    /// are kernel parameters, so a new size needs no new kernel.</para>
     /// <para>The layer is written by hand, without Inference Engine's source generator, and cannot be saved.</para>
     /// </remarks>
     internal sealed class FusedElementwise : Layer {
 
         private const int GpuThreads = 256;
         private const int GpuGroupsX = 32768;
+        /// <summary>The side of a tile of a tiled GPU kernel: 16 by 16 values, one per thread.</summary>
+        private const int GpuTile = 16;
 
         private static readonly Dictionary<string, ProfilerMarker> s_Markers = new();
         private static readonly int s_LengthID = Shader.PropertyToID("Length");
         private static readonly int s_GroupsXID = Shader.PropertyToID("GroupsX");
         private static readonly int s_RankID = Shader.PropertyToID("Rank");
         private static readonly int s_DimsID = Shader.PropertyToID("Dims");
-        private static readonly int[] s_InputIDs = Enumerable.Range(0, FusedArgs.MaxInputs).Select(k => Shader.PropertyToID("X" + k)).ToArray();
-        private static readonly int[] s_StrideIDs = Enumerable.Range(0, FusedArgs.MaxInputs).Select(k => Shader.PropertyToID("S" + k)).ToArray();
-        private static readonly int[] s_OutputIDs = Enumerable.Range(0, FusedArgs.MaxOutputs).Select(k => Shader.PropertyToID("O" + k)).ToArray();
+        private static readonly int s_TileAxisID = Shader.PropertyToID("TileAxis");
+        private static readonly int s_TilesID = Shader.PropertyToID("Tiles");
+        private static readonly int[] s_InputIDs = Ids("X", FusedArgs.MaxInputs);
+        private static readonly int[] s_StrideIDs = Ids("S", FusedArgs.MaxInputs);
+        private static readonly int[] s_BaseIDs = Ids("B", FusedArgs.MaxInputs);
+        private static readonly int[] s_OutputIDs = Ids("O", FusedArgs.MaxOutputs);
+        private static readonly int[] s_OutputStrideIDs = Ids("W", FusedArgs.MaxOutputs);
+        private static readonly int[] s_ConcatStrideIDs = Ids("C", FusedProgram.MaxConcats);
+        private static readonly int[] s_ConcatBaseIDs = Ids("CB", FusedProgram.MaxConcats);
+        private static readonly int[] s_ConcatSplit1IDs = Ids("CL", FusedProgram.MaxConcats);
+        private static readonly int[] s_ConcatSplit2IDs = Ids("CM", FusedProgram.MaxConcats);
+
+        private static int[] Ids(string prefix, int count) => Enumerable.Range(0, count).Select(k => Shader.PropertyToID(prefix + k)).ToArray();
 
         /// <summary>The layers this layer replaces, in the order of the model.</summary>
         public readonly Layer[] sublayers;
@@ -43,8 +56,11 @@ namespace Doji.AI.Fusion {
         /// <summary>What the kernel computes.</summary>
         public readonly FusedProgram program;
 
-        /// <summary>The number of <see cref="Layer.inputs"/> that the kernel binds; the rest are scalar constants it inlines.</summary>
-        public readonly int boundInputs;
+        /// <summary>How each register reaches its tensor.</summary>
+        public readonly FusedGraph graph;
+
+        /// <summary>The inputs from this index on are shape inputs of layout layers, read on the CPU.</summary>
+        private readonly int _cpuReadStart;
 
         /// <summary>The tensors to free after each sublayer when the sublayers run: those only the group reads.</summary>
         private readonly int[][] _freeAfter;
@@ -52,17 +68,22 @@ namespace Doji.AI.Fusion {
         private readonly ProfilerMarker _marker;
         private readonly Dictionary<string, (FusionKernels.Entry entry, ComputeFunction fn)> _kernels = new();
 
+        private int[] _lastSignature;
+        private FusedIndexing.Launch _lastLaunch;
+        private bool _lastOk;
+
         /// <param name="sublayers">The layers of the group, in order.</param>
         /// <param name="program">The program of the group.</param>
-        /// <param name="bound">The tensors the kernel binds, in register order.</param>
-        /// <param name="inlined">The scalar constants the program inlines. They stay inputs of the layer, so the
-        /// storage keeps them for the sublayers.</param>
+        /// <param name="graph">The graph of the program.</param>
+        /// <param name="groupInputs">The data tensors the group reads. Those the program does not read (the scalar
+        /// constants it inlines) stay inputs of the layer, so the storage keeps them for the sublayers.</param>
         /// <param name="outputs">The tensors the group writes, in the order of the program's outputs.</param>
-        public FusedElementwise(Layer[] sublayers, FusedProgram program, IReadOnlyList<int> bound, IReadOnlyList<int> inlined, int[] outputs)
-            : base(outputs, bound.Concat(inlined).ToArray()) {
+        public FusedElementwise(Layer[] sublayers, FusedProgram program, FusedGraph graph, IReadOnlyList<int> groupInputs, int[] outputs)
+            : base(outputs, Inputs(sublayers, graph, groupInputs, out int cpuReadStart)) {
             this.sublayers = sublayers;
             this.program = program;
-            boundInputs = bound.Count;
+            this.graph = graph;
+            _cpuReadStart = cpuReadStart;
             _freeAfter = FreePlan(sublayers, outputs);
             string signature = FusionGrouping.Signature(sublayers);
             lock (s_Markers) {
@@ -71,6 +92,32 @@ namespace Doji.AI.Fusion {
                     s_Markers[signature] = _marker;
                 }
             }
+        }
+
+        /// <summary>The inputs of the layer: the data inputs, then the shape inputs of the layout layers.</summary>
+        private static int[] Inputs(Layer[] sublayers, FusedGraph graph, IReadOnlyList<int> groupInputs, out int cpuReadStart) {
+            var inputs = new List<int>();
+            foreach (int node in graph.ReadNodes) {
+                int t = graph.Nodes[node].Tensor;
+                if (!inputs.Contains(t)) {
+                    inputs.Add(t);
+                }
+            }
+            foreach (int t in groupInputs) {
+                if (!inputs.Contains(t)) {
+                    inputs.Add(t);
+                }
+            }
+            cpuReadStart = inputs.Count;
+            foreach (var layer in sublayers) {
+                for (int slot = 0; slot < layer.inputs.Length; slot++) {
+                    int t = layer.inputs[slot];
+                    if (t >= 0 && layer.IsInputCPURead(slot) && !inputs.Contains(t)) {
+                        inputs.Add(t);
+                    }
+                }
+            }
+            return inputs.ToArray();
         }
 
         private static int[][] FreePlan(Layer[] sublayers, int[] outputs) {
@@ -103,6 +150,8 @@ namespace Doji.AI.Fusion {
         internal override string category => "Custom";
 
         internal override int OutputCount => outputs.Length;
+
+        internal override bool IsInputCPURead(int i) => i >= _cpuReadStart;
 
         internal override string[] GetInputNames() => Enumerable.Range(0, inputs.Length).Select(i => "input" + i).ToArray();
 
@@ -139,208 +188,152 @@ namespace Doji.AI.Fusion {
             }
         }
 
+        /// <summary>The shapes of the data inputs and the values of the shape inputs: what the index math depends on.</summary>
+        private int[] Signature(ExecutionContext ctx) {
+            var signature = new List<int>();
+            for (int i = 0; i < inputs.Length; i++) {
+                if (i < _cpuReadStart) {
+                    var shape = ctx.storage.GetTensorShape(inputs[i]);
+                    signature.Add(shape.rank);
+                    for (int a = 0; a < shape.rank; a++) {
+                        signature.Add(shape[a]);
+                    }
+                } else {
+                    var values = ctx.storage.GetInts(inputs[i]);
+                    signature.Add(values.Length);
+                    foreach (int v in values) {
+                        signature.Add(v);
+                    }
+                }
+            }
+            return signature.ToArray();
+        }
+
         private bool TryRunKernel(ExecutionContext ctx) {
             bool gpu = ctx.backend is GPUComputeBackend;
             bool cpu = ctx.backend is CPUBackend;
             if (!gpu && !cpu) {
                 return false;
             }
-            var tensors = new Tensor<float>[boundInputs];
-            var shapes = new TensorShape[program.RegisterCount];
-            for (int k = 0; k < boundInputs; k++) {
-                if (ctx.storage.GetTensor(inputs[k]) is not Tensor<float> t) {
+            var reads = new Tensor<float>[program.InputCount];
+            for (int k = 0; k < reads.Length; k++) {
+                if (ctx.storage.GetTensor(graph.Nodes[graph.ReadNodes[k]].Tensor) is not Tensor<float> t) {
                     return false;
                 }
-                tensors[k] = t;
-                shapes[k] = t.shape;
+                reads[k] = t;
             }
-            if (!TryGetShapes(program, shapes, out var domain)) {
+            var signature = Signature(ctx);
+            if (_lastSignature == null || !signature.AsSpan().SequenceEqual(_lastSignature)) {
+                _lastOk = FusedIndexing.TryPlan(program, graph, sublayers, t => ctx.storage.GetTensorShape(t), t => ctx.storage.GetInts(t).ToArray(), out _lastLaunch);
+                _lastSignature = signature;
+            }
+            if (!_lastOk) {
                 return false;
             }
-            string modes = Modes(program, shapes, domain);
-            if (!_kernels.TryGetValue(modes, out var kernel)) {
-                kernel = (FusionKernels.Find(program.Key(modes)), null);
-                _kernels[modes] = kernel;
+            var launch = _lastLaunch;
+            if (!_kernels.TryGetValue(launch.Modes, out var kernel)) {
+                kernel = (launch.Length == 0 ? null : FusionKernels.Find(program.Key(launch.Modes)), null);
+                _kernels[launch.Modes] = kernel;
             }
-            if (kernel.entry == null || cpu && kernel.entry.Cpu == null || gpu && kernel.entry.ShaderPath == null) {
-                return false;
-            }
-            if (gpu && kernel.fn == null) {
-                var shader = Resources.Load<ComputeShader>(kernel.entry.ShaderPath);
-                if (shader == null || !shader.HasKernel(kernel.entry.KernelName)) {
+            if (launch.Length > 0) {
+                if (kernel.entry == null || cpu && kernel.entry.Cpu == null || gpu && kernel.entry.ShaderPath == null) {
                     return false;
                 }
-                kernel.fn = new ComputeFunction(shader, kernel.entry.KernelName);
-                _kernels[modes] = kernel;
+                if (gpu && kernel.fn == null) {
+                    var shader = Resources.Load<ComputeShader>(kernel.entry.ShaderPath);
+                    if (shader == null || !shader.HasKernel(kernel.entry.KernelName)) {
+                        return false;
+                    }
+                    kernel.fn = new ComputeFunction(shader, kernel.entry.KernelName);
+                    _kernels[launch.Modes] = kernel;
+                }
             }
 
             var backendType = ctx.backend.backendType;
             var outputTensors = new Tensor<float>[outputs.Length];
             for (int j = 0; j < outputs.Length; j++) {
-                outputTensors[j] = ctx.storage.AllocateTensorAndStore(outputs[j], shapes[program.Outputs[j]], DataType.Float, backendType) as Tensor<float>;
+                outputTensors[j] = ctx.storage.AllocateTensorAndStore(outputs[j], launch.Shapes[outputs[j]], DataType.Float, backendType) as Tensor<float>;
             }
-            if (domain.length == 0) {
+            if (launch.Length == 0) {
                 return true;
             }
-            Span<int> dims = stackalloc int[FusedArgs.MaxRank];
-            var strides = new int[boundInputs][];
-            int rank = Collapse(domain, shapes, modes, dims, strides);
-
             if (gpu) {
-                Dispatch((GPUComputeBackend)ctx.backend, kernel.fn, tensors, outputTensors, domain.length, rank, dims, strides);
+                Dispatch((GPUComputeBackend)ctx.backend, kernel.fn, reads, outputTensors, launch);
             } else {
-                Schedule(kernel.entry.Cpu, tensors, outputTensors, domain.length, rank, dims, strides);
+                Schedule(kernel.entry.Cpu, reads, outputTensors, launch);
             }
             return true;
         }
 
-        /// <summary>
-        /// Computes the shape of each register from the input shapes, as the layers would broadcast, and checks that
-        /// every instruction has as many values as the output: otherwise a value would be computed more than once.
-        /// </summary>
-        internal static bool TryGetShapes(FusedProgram program, TensorShape[] shapes, out TensorShape domain) {
-            domain = default;
-            var scalar = new TensorShape();
-            try {
-                for (int k = 0; k < program.Instructions.Count; k++) {
-                    var ins = program.Instructions[k];
-                    var shape = scalar;
-                    for (int o = 0; o < ins.Arity; o++) {
-                        shape = o == 0 ? shapes[ins.A] : shape.Broadcast(shapes[ins.Operand(o)]);
-                    }
-                    shapes[program.InputCount + k] = shape;
-                }
-            } catch (Exception) {
-                return false;
-            }
-            domain = shapes[program.Outputs[0]];
-            foreach (int r in program.Outputs) {
-                if (shapes[r].rank > domain.rank) {
-                    domain = shapes[r];
-                }
-            }
-            for (int k = 0; k < program.Instructions.Count; k++) {
-                if (program.Instructions[k].Op != FusedOp.Const && shapes[program.InputCount + k].length != domain.length) {
-                    return false;
-                }
-            }
-            return true;
-        }
-
-        /// <summary>
-        /// The mode of each bound input: F when it has one value per output value, S when it has one value, B when it
-        /// broadcasts.
-        /// </summary>
-        internal static string Modes(FusedProgram program, TensorShape[] shapes, TensorShape domain) {
-            var modes = new char[program.InputCount];
-            for (int k = 0; k < modes.Length; k++) {
-                modes[k] = shapes[k].length == domain.length ? 'F' : shapes[k].length == 1 ? 'S' : 'B';
-            }
-            return new string(modes);
-        }
-
-        /// <summary>
-        /// Collapses the output shape for the broadcast inputs: drops axes of size 1 and merges neighbor axes that
-        /// every broadcast input reads contiguously or not at all. Fills the strides of each broadcast input.
-        /// </summary>
-        /// <returns>The rank of the collapsed shape.</returns>
-        private static int Collapse(TensorShape domain, TensorShape[] shapes, string modes, Span<int> dims, int[][] strides) {
-            int rank = domain.rank;
-            var broadcast = new List<int>();
-            var full = new int[modes.Length][];
-            for (int k = 0; k < modes.Length; k++) {
-                if (modes[k] != 'B') {
-                    continue;
-                }
-                broadcast.Add(k);
-                var s = shapes[k];
-                var e = new int[rank];
-                int stride = 1;
-                for (int a = rank - 1; a >= 0; a--) {
-                    int ia = a - (rank - s.rank);
-                    int size = ia >= 0 ? s[ia] : 1;
-                    e[a] = size == 1 ? 0 : stride;
-                    stride *= size;
-                }
-                full[k] = e;
-            }
-            // Inner axis first, then merge outward.
-            var axes = new List<(int size, int[] stride)>();
-            for (int a = rank - 1; a >= 0; a--) {
-                if (domain[a] == 1) {
-                    continue;
-                }
-                var st = broadcast.Select(k => full[k][a]).ToArray();
-                if (axes.Count > 0) {
-                    var (innerSize, innerStride) = axes[axes.Count - 1];
-                    bool merge = true;
-                    for (int j = 0; j < st.Length; j++) {
-                        merge &= st[j] == innerStride[j] * innerSize;
-                    }
-                    if (merge) {
-                        axes[axes.Count - 1] = (innerSize * domain[a], innerStride);
-                        continue;
-                    }
-                }
-                axes.Add((domain[a], st));
-            }
-            int collapsed = axes.Count;
-            for (int a = 0; a < collapsed; a++) {
-                dims[a] = axes[collapsed - 1 - a].size;
-            }
-            for (int j = 0; j < broadcast.Count; j++) {
-                var s = new int[FusedArgs.MaxRank];
-                for (int a = 0; a < collapsed; a++) {
-                    s[a] = axes[collapsed - 1 - a].stride[j];
-                }
-                strides[broadcast[j]] = s;
-            }
-            return collapsed;
-        }
-
-        private static void Dispatch(GPUComputeBackend backend, ComputeFunction fn, Tensor<float>[] inputs, Tensor<float>[] outputs,
-            int length, int rank, Span<int> dims, int[][] strides) {
+        private void Dispatch(GPUComputeBackend backend, ComputeFunction fn, Tensor<float>[] reads, Tensor<float>[] outputTensors, FusedIndexing.Launch launch) {
             var cb = backend.GetCommandBuffer();
-            int groups = (length + GpuThreads - 1) / GpuThreads;
+            bool tiled = launch.TileAxis >= 0;
+            int groups = tiled ? FusedIndexing.Tiles(launch, GpuTile) : (launch.Length + GpuThreads - 1) / GpuThreads;
             int groupsX = Math.Min(groups, GpuGroupsX);
-            cb.SetComputeIntParam(fn.shader, s_LengthID, length);
+            cb.SetComputeIntParam(fn.shader, s_LengthID, launch.Length);
             cb.SetComputeIntParam(fn.shader, s_GroupsXID, groupsX);
-            cb.SetComputeIntParam(fn.shader, s_RankID, rank);
-            cb.SetInt8(fn, s_DimsID, dims);
-            for (int k = 0; k < inputs.Length; k++) {
-                cb.SetTensorAsBuffer(fn, s_InputIDs[k], ComputeTensorData.Pin(inputs[k]));
-                if (strides[k] != null) {
-                    cb.SetInt8(fn, s_StrideIDs[k], strides[k]);
+            cb.SetComputeIntParam(fn.shader, s_RankID, launch.Rank);
+            if (tiled) {
+                cb.SetComputeIntParam(fn.shader, s_TileAxisID, launch.TileAxis);
+                cb.SetComputeIntParam(fn.shader, s_TilesID, groups);
+            }
+            cb.SetInt8(fn, s_DimsID, launch.Dims);
+            for (int k = 0; k < reads.Length; k++) {
+                cb.SetTensorAsBuffer(fn, s_InputIDs[k], ComputeTensorData.Pin(reads[k]));
+                char mode = launch.Modes[k];
+                if (mode == 'B') {
+                    cb.SetInt8(fn, s_StrideIDs[k], launch.Strides[k]);
+                }
+                if (mode != 'F') {
+                    cb.SetComputeIntParam(fn.shader, s_BaseIDs[k], launch.Base[k]);
                 }
             }
-            for (int j = 0; j < outputs.Length; j++) {
-                cb.SetTensorAsBuffer(fn, s_OutputIDs[j], ComputeTensorData.Pin(outputs[j], clearOnInit: false));
+            for (int j = 0; j < outputTensors.Length; j++) {
+                cb.SetTensorAsBuffer(fn, s_OutputIDs[j], ComputeTensorData.Pin(outputTensors[j], clearOnInit: false));
+                if (launch.Modes[program.InputCount + 1 + j] == 'B') {
+                    cb.SetInt8(fn, s_OutputStrideIDs[j], launch.Strides[FusedIndexing.OutputSlot + j]);
+                }
+            }
+            for (int q = 0; q < graph.ConcatNodes.Length; q++) {
+                cb.SetInt8(fn, s_ConcatStrideIDs[q], launch.Strides[FusedIndexing.ConcatSlot + q]);
+                cb.SetComputeIntParam(fn.shader, s_ConcatBaseIDs[q], launch.Base[FusedIndexing.ConcatSlot + q]);
+                cb.SetComputeIntParam(fn.shader, s_ConcatSplit1IDs[q], launch.Splits[2 * q]);
+                cb.SetComputeIntParam(fn.shader, s_ConcatSplit2IDs[q], launch.Splits[2 * q + 1]);
             }
             cb.Dispatch(fn, groupsX * GpuThreads, (groups + groupsX - 1) / groupsX, 1);
         }
 
-        private static unsafe void Schedule(FusedCpuKernel kernel, Tensor<float>[] inputs, Tensor<float>[] outputs,
-            int length, int rank, Span<int> dims, int[][] strides) {
-            var args = new FusedArgs { Length = length, Rank = rank };
-            for (int a = 0; a < rank; a++) {
-                args.Dims[a] = dims[a];
+        private static unsafe void Schedule(FusedCpuKernel kernel, Tensor<float>[] reads, Tensor<float>[] outputTensors, FusedIndexing.Launch launch) {
+            var args = new FusedArgs { Length = launch.Length, Rank = launch.Rank, TileAxis = launch.TileAxis };
+            if (launch.TileAxis >= 0) {
+                args.Tiles = FusedIndexing.Tiles(launch, FusedArgs.Tile);
             }
-            var inputData = new CPUTensorData[inputs.Length];
-            var outputData = new CPUTensorData[outputs.Length];
+            for (int a = 0; a < launch.Rank; a++) {
+                args.Dims[a] = launch.Dims[a];
+            }
+            for (int f = 0; f < FusedArgs.Forms; f++) {
+                args.Base[f] = launch.Base[f];
+                if (launch.Strides[f] == null) {
+                    continue;
+                }
+                for (int a = 0; a < launch.Rank; a++) {
+                    args.Strides[f * FusedArgs.MaxRank + a] = launch.Strides[f][a];
+                }
+            }
+            for (int s = 0; s < launch.Splits.Length; s++) {
+                args.Splits[s] = launch.Splits[s];
+            }
+            var inputData = new CPUTensorData[reads.Length];
+            var outputData = new CPUTensorData[outputTensors.Length];
             JobHandle dependency = default;
-            for (int k = 0; k < inputs.Length; k++) {
-                var data = CPUTensorData.Pin(inputs[k]);
+            for (int k = 0; k < reads.Length; k++) {
+                var data = CPUTensorData.Pin(reads[k]);
                 inputData[k] = data;
                 dependency = JobHandle.CombineDependencies(dependency, data.fence);
                 args.Ptr[k] = (long)data.rawPtr;
-                if (strides[k] != null) {
-                    for (int a = 0; a < rank; a++) {
-                        args.Strides[k * FusedArgs.MaxRank + a] = strides[k][a];
-                    }
-                }
             }
-            for (int j = 0; j < outputs.Length; j++) {
-                var data = CPUTensorData.Pin(outputs[j], clearOnInit: false);
+            for (int j = 0; j < outputTensors.Length; j++) {
+                var data = CPUTensorData.Pin(outputTensors[j], clearOnInit: false);
                 outputData[j] = data;
                 dependency = JobHandle.CombineDependencies(dependency, data.reuse);
                 args.Ptr[FusedArgs.MaxInputs + j] = (long)data.rawPtr;

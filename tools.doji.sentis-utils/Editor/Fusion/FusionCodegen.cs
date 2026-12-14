@@ -9,7 +9,7 @@ using Unity.InferenceEngine;
 namespace Doji.AI.Fusion {
 
     /// <summary>
-    /// Generates the kernels of fused elementwise groups ahead of time: one compute shader with a kernel per key, and
+    /// Generates the kernels of fused groups ahead of time: one compute shader with a kernel per key, and
     /// one C# file with a Burst job per key and the code that registers both with <see cref="FusionKernels"/>.
     /// </summary>
     /// <remarks>
@@ -34,13 +34,11 @@ namespace Doji.AI.Fusion {
             var sizes = new TensorSizes(model, inputShapes);
             var keys = new List<string>();
             foreach (var f in fused) {
-                var shapes = new TensorShape[f.program.RegisterCount];
-                bool known = true;
-                for (int k = 0; k < f.boundInputs; k++) {
-                    known &= sizes.TryGetShape(f.inputs[k], out shapes[k]);
-                }
-                if (known && FusedElementwise.TryGetShapes(f.program, shapes, out var domain)) {
-                    keys.Add(f.program.Key(FusedElementwise.Modes(f.program, shapes, domain)));
+                bool ok = FusedIndexing.TryPlan(f.program, f.graph, f.sublayers,
+                    t => sizes.TryGetShape(t, out var s) ? s : (TensorShape?)null,
+                    t => sizes.TryGetInts(t, out var v) ? v : null, out var launch);
+                if (ok && launch.Length > 0) {
+                    keys.Add(f.program.Key(launch.Modes));
                 }
             }
             return keys.Distinct().ToList();
@@ -87,56 +85,132 @@ namespace Doji.AI.Fusion {
                 sb.Append("#pragma kernel K_").Append(k.hash).Append('\n');
             }
             sb.Append('\n');
-            int inputs = kernels.Count == 0 ? 0 : kernels.Max(k => k.program.InputCount);
+            int reads = kernels.Count == 0 ? 0 : kernels.Max(k => k.program.InputCount);
             int outputs = kernels.Count == 0 ? 0 : kernels.Max(k => k.program.Outputs.Count);
-            for (int i = 0; i < inputs; i++) {
-                sb.Append($"StructuredBuffer<float> X{i};\n");
+            int concats = kernels.Count == 0 ? 0 : kernels.Max(k => k.program.ConcatCount);
+            for (int m = 0; m < reads; m++) {
+                sb.Append($"StructuredBuffer<float> X{m};\n");
             }
-            for (int i = 0; i < inputs; i++) {
-                if (kernels.Any(k => i < k.modes.Length && k.modes[i] == 'B')) {
-                    sb.Append($"uint S{i}[8];\n");
+            for (int m = 0; m < reads; m++) {
+                if (kernels.Any(k => m < k.program.InputCount && ReadMode(k, m) == 'B')) {
+                    sb.Append($"int S{m}[8];\n");
+                }
+                if (kernels.Any(k => m < k.program.InputCount && ReadMode(k, m) != 'F')) {
+                    sb.Append($"int B{m};\n");
                 }
             }
             for (int j = 0; j < outputs; j++) {
                 sb.Append($"RWStructuredBuffer<float> O{j};\n");
+                if (kernels.Any(k => j < k.program.Outputs.Count && OutputMode(k, j) == 'B')) {
+                    sb.Append($"int W{j}[8];\n");
+                }
+            }
+            for (int q = 0; q < concats; q++) {
+                sb.Append($"int C{q}[8];\nint CB{q}, CL{q}, CM{q};\n");
             }
             sb.Append("uint Dims[8];\nuint Length, GroupsX, Rank;\n\n");
+            if (kernels.Any(Tiled)) {
+                sb.Append("uint TileAxis, Tiles;\n\n");
+            }
             sb.Append(HlslHelpers);
             foreach (var k in kernels) {
+                var program = k.program;
                 sb.Append("\n// ").Append(k.key).Append('\n');
                 sb.Append("[numthreads(256, 1, 1)]\n");
                 sb.Append($"void K_{k.hash}(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)\n{{\n");
-                sb.Append("    uint i = (group.y * GroupsX + group.x) * 256 + thread.x;\n");
-                sb.Append("    if (i >= Length)\n        return;\n");
-                var broadcast = Enumerable.Range(0, k.modes.Length).Where(m => k.modes[m] == 'B').ToList();
-                if (broadcast.Count > 0) {
-                    sb.Append("    uint ").Append(string.Join(", ", broadcast.Select(m => $"o{m} = 0"))).Append(";\n");
-                    sb.Append("    uint rest = i;\n");
-                    sb.Append("    for (int a = (int)Rank - 1; a >= 0; a--)\n    {\n");
-                    sb.Append("        uint d = Dims[a];\n        uint c = rest % d;\n        rest /= d;\n");
-                    foreach (int m in broadcast) {
-                        sb.Append($"        o{m} += c * S{m}[a];\n");
+                var stridedReads = Enumerable.Range(0, program.InputCount).Where(m => ReadMode(k, m) == 'B').ToList();
+                var stridedOutputs = Enumerable.Range(0, program.Outputs.Count).Where(j => OutputMode(k, j) == 'B').ToList();
+                int concatCount = program.ConcatCount;
+                var init = stridedReads.Select(m => $"o{m} = B{m}").Concat(stridedOutputs.Select(j => $"w{j} = 0"))
+                    .Concat(Enumerable.Range(0, concatCount).Select(q => $"q{q} = CB{q}")).ToList();
+                if (Tiled(k)) {
+                    // One group per tile of 16 x 16 values over the innermost axis and TileAxis: rows of 16 along the
+                    // innermost axis, columns of 16 along TileAxis, so forms contiguous along either stay in runs.
+                    sb.Append("    uint rest = group.y * GroupsX + group.x;\n");
+                    sb.Append("    if (rest >= Tiles)\n        return;\n");
+                    sb.Append("    uint last = Rank - 1;\n");
+                    sb.Append("    uint tilesA = (Dims[last] + 15) / 16, tilesB = (Dims[TileAxis] + 15) / 16;\n");
+                    sb.Append("    uint xA = rest % tilesA * 16 + thread.x % 16;\n    rest /= tilesA;\n");
+                    sb.Append("    uint xB = rest % tilesB * 16 + thread.x / 16;\n    rest /= tilesB;\n");
+                    sb.Append("    if (xA >= Dims[last] || xB >= Dims[TileAxis])\n        return;\n");
+                    init.Insert(0, "i = 0");
+                    sb.Append("    int ").Append(string.Join(", ", init)).Append(";\n");
+                    sb.Append("    uint c = 1;\n");
+                    sb.Append("    for (int a = (int)last; a >= 0; a--)\n    {\n");
+                    sb.Append("        uint d = Dims[a];\n");
+                    sb.Append("        int x;\n");
+                    sb.Append("        if (a == (int)last)\n            x = (int)xA;\n");
+                    sb.Append("        else if (a == (int)TileAxis)\n            x = (int)xB;\n");
+                    sb.Append("        else\n        {\n            x = (int)(rest % d);\n            rest /= d;\n        }\n");
+                    sb.Append("        i += x * (int)c;\n        c *= d;\n");
+                } else {
+                    sb.Append("    uint i = (group.y * GroupsX + group.x) * 256 + thread.x;\n");
+                    sb.Append("    if (i >= Length)\n        return;\n");
+                    if (init.Count > 0) {
+                        sb.Append("    int ").Append(string.Join(", ", init)).Append(";\n");
+                        sb.Append("    uint rest = i;\n");
+                        sb.Append("    for (int a = (int)Rank - 1; a >= 0; a--)\n    {\n");
+                        sb.Append("        uint d = Dims[a];\n        int x = (int)(rest % d);\n        rest /= d;\n");
+                    }
+                }
+                if (Tiled(k) || init.Count > 0) {
+                    foreach (int m in stridedReads) {
+                        sb.Append($"        o{m} += x * S{m}[a];\n");
+                    }
+                    foreach (int j in stridedOutputs) {
+                        sb.Append($"        w{j} += x * W{j}[a];\n");
+                    }
+                    for (int q = 0; q < concatCount; q++) {
+                        sb.Append($"        q{q} += x * C{q}[a];\n");
                     }
                     sb.Append("    }\n");
                 }
-                for (int m = 0; m < k.modes.Length; m++) {
-                    string index = k.modes[m] switch { 'F' => "i", 'S' => "0", _ => $"o{m}" };
-                    sb.Append($"    float r{m} = X{m}[{index}];\n");
+                for (int m = 0; m < program.InputCount; m++) {
+                    string index = ReadMode(k, m) switch { 'F' => "i", 'S' => $"B{m}", _ => $"o{m}" };
+                    string value = $"X{m}[{index}]";
+                    string guard = Guard(program, m);
+                    sb.Append(guard == null ? $"    float r{m} = {value};\n" : $"    float r{m} = ({guard}) ? {value} : 0.0f;\n");
                 }
-                AppendInstructions(sb, k.program, Hlsl);
-                for (int j = 0; j < k.program.Outputs.Count; j++) {
-                    sb.Append($"    O{j}[i] = r{k.program.Outputs[j]};\n");
+                AppendInstructions(sb, program, hlsl: true);
+                for (int j = 0; j < program.Outputs.Count; j++) {
+                    string index = OutputMode(k, j) == 'F' ? "i" : $"w{j}";
+                    sb.Append($"    O{j}[{index}] = r{program.Outputs[j]};\n");
                 }
                 sb.Append("}\n");
             }
             return sb.ToString();
         }
 
+        /// <summary>Whether the kernel of <paramref name="k"/> is tiled: its modes end with "/T".</summary>
+        private static bool Tiled((string key, string hash, FusedProgram program, string modes) k) => k.modes.EndsWith("/T", StringComparison.Ordinal);
+
+        private static char ReadMode((string key, string hash, FusedProgram program, string modes) k, int m) => k.modes[m];
+
+        private static char OutputMode((string key, string hash, FusedProgram program, string modes) k, int j) => k.modes[k.program.InputCount + 1 + j];
+
+        /// <summary>The number of inputs of each Concat instruction, in order.</summary>
+        private static List<int> ConcatArities(FusedProgram program) => program.Instructions.Where(i => i.IsConcat).Select(i => i.Arity).ToList();
+
+        /// <summary>The condition under which read <paramref name="m"/> is in its Concat input, or null for a read outside Concats.</summary>
+        private static string Guard(FusedProgram program, int m) {
+            int g = program.Guards[m];
+            if (g < 0) {
+                return null;
+            }
+            int q = g / 4, b = g % 4, n = ConcatArities(program)[q];
+            return b switch {
+                0 => $"q{q} < CL{q}",
+                1 when n == 2 => $"q{q} >= CL{q}",
+                1 => $"q{q} >= CL{q} && q{q} < CM{q}",
+                _ => $"q{q} >= CM{q}",
+            };
+        }
+
         private static string EmitCSharp(List<(string key, string hash, FusedProgram program, string modes)> kernels, string name, string ns) {
             var sb = new StringBuilder(Header);
             sb.Append("using Doji.AI.Fusion;\nusing Unity.Burst;\nusing Unity.Jobs;\nusing static Unity.Mathematics.math;\n\n");
             sb.Append($"namespace {ns} {{\n\n");
-            sb.Append($"    /// <summary>The fused elementwise kernels of the set {name}. Generated: do not edit.</summary>\n");
+            sb.Append($"    /// <summary>The fused kernels of the set {name}. Generated: do not edit.</summary>\n");
             sb.Append($"    internal static unsafe class {name}FusedKernels {{\n\n");
             sb.Append($"        private const string Shader = \"Fusion/{name}\";\n\n");
             sb.Append("#if UNITY_EDITOR\n        [UnityEditor.InitializeOnLoadMethod]\n#endif\n");
@@ -148,60 +222,143 @@ namespace Doji.AI.Fusion {
             sb.Append("        }\n");
             sb.Append(CSharpHelpers);
             foreach (var k in kernels) {
+                var program = k.program;
                 sb.Append($"\n        // {k.key}\n");
                 sb.Append($"        private static JobHandle Schedule_{k.hash}(in FusedArgs args, JobHandle dependency) {{\n");
                 sb.Append($"            var job = new Job_{k.hash} {{ a = args }};\n");
-                sb.Append("            return job.Schedule(args.Blocks, 1, dependency);\n        }\n\n");
+                sb.Append(Tiled(k) ? "            return job.Schedule(args.Tiles, 1, dependency);\n        }\n\n" : "            return job.Schedule(args.Blocks, 1, dependency);\n        }\n\n");
                 sb.Append("        [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]\n");
                 sb.Append($"        private struct Job_{k.hash} : IJobParallelFor {{\n");
                 sb.Append("            public FusedArgs a;\n\n");
                 sb.Append("            public void Execute(int block) {\n");
-                sb.Append("                int start = block * FusedArgs.Block;\n");
-                sb.Append("                int end = min(start + FusedArgs.Block, a.Length);\n");
-                for (int m = 0; m < k.modes.Length; m++) {
+                if (!Tiled(k)) {
+                    sb.Append("                int start = block * FusedArgs.Block;\n");
+                    sb.Append("                int end = min(start + FusedArgs.Block, a.Length);\n");
+                }
+                for (int m = 0; m < program.InputCount; m++) {
                     sb.Append($"                float* x{m} = (float*)a.Ptr[{m}];\n");
                 }
-                for (int j = 0; j < k.program.Outputs.Count; j++) {
+                for (int j = 0; j < program.Outputs.Count; j++) {
                     sb.Append($"                float* y{j} = (float*)a.Ptr[FusedArgs.MaxInputs + {j}];\n");
                 }
-                for (int m = 0; m < k.modes.Length; m++) {
-                    if (k.modes[m] == 'S') {
-                        sb.Append($"                float s{m} = x{m}[0];\n");
+                for (int m = 0; m < program.InputCount; m++) {
+                    if (ReadMode(k, m) == 'S' && program.Guards[m] < 0) {
+                        sb.Append($"                float s{m} = x{m}[a.Base[{m}]];\n");
                     }
                 }
-                var broadcast = Enumerable.Range(0, k.modes.Length).Where(m => k.modes[m] == 'B').ToList();
+                var stridedReads = Enumerable.Range(0, program.InputCount).Where(m => ReadMode(k, m) == 'B').ToList();
+                var stridedOutputs = Enumerable.Range(0, program.Outputs.Count).Where(j => OutputMode(k, j) == 'B').ToList();
+                int concatCount = program.ConcatCount;
+                bool tiled = Tiled(k);
+                bool spans = !tiled && stridedReads.Count + stridedOutputs.Count + concatCount > 0;
                 string indent = "                    ";
-                if (broadcast.Count == 0) {
+                if (tiled) {
+                    // One tile of Tile x Tile values over the innermost axis and TileAxis: rows along the innermost
+                    // axis, so forms contiguous along TileAxis (a transposed read) stay in cache across the rows.
+                    sb.Append("                int last = a.Rank - 1, tb = a.TileAxis;\n");
+                    sb.Append("                int dA = a.Dims[last], dB = a.Dims[tb];\n");
+                    sb.Append("                int tilesA = (dA + FusedArgs.Tile - 1) / FusedArgs.Tile, tilesB = (dB + FusedArgs.Tile - 1) / FusedArgs.Tile;\n");
+                    sb.Append("                int rest = block;\n");
+                    sb.Append("                int xA0 = rest % tilesA * FusedArgs.Tile;\n                rest /= tilesA;\n");
+                    sb.Append("                int xB0 = rest % tilesB * FusedArgs.Tile;\n                rest /= tilesB;\n");
+                    sb.Append("                int nA = min(FusedArgs.Tile, dA - xA0), nB = min(FusedArgs.Tile, dB - xB0);\n");
+                    sb.Append("                int i0 = 0, cB = 0, c = 1;\n");
+                    var forms = stridedReads.Select(m => ($"o{m}", $"t{m}", $"u{m}", m))
+                        .Concat(stridedOutputs.Select(j => ($"ow{j}", $"tw{j}", $"uw{j}", FusedIndexing.OutputSlot + j)))
+                        .Concat(Enumerable.Range(0, concatCount).Select(q => ($"oq{q}", $"tq{q}", $"uq{q}", FusedIndexing.ConcatSlot + q))).ToList();
+                    foreach (var (o, _, _, slot) in forms) {
+                        sb.Append($"                int {o} = a.Base[{slot}];\n");
+                    }
+                    sb.Append("                for (int ax = last; ax >= 0; ax--) {\n");
+                    sb.Append("                    int d = a.Dims[ax];\n                    int x;\n");
+                    sb.Append("                    if (ax == last) {\n                        x = xA0;\n");
+                    sb.Append("                    } else if (ax == tb) {\n                        x = xB0;\n                        cB = c;\n");
+                    sb.Append("                    } else {\n                        x = rest % d;\n                        rest /= d;\n                    }\n");
+                    sb.Append("                    i0 += x * c;\n                    c *= d;\n");
+                    foreach (var (o, _, _, slot) in forms) {
+                        sb.Append($"                    {o} += x * a.Strides[{slot} * FusedArgs.MaxRank + ax];\n");
+                    }
+                    sb.Append("                }\n");
+                    foreach (var (_, t, u, slot) in forms) {
+                        sb.Append($"                int {t} = a.Strides[{slot} * FusedArgs.MaxRank + last], {u} = a.Strides[{slot} * FusedArgs.MaxRank + tb];\n");
+                    }
+                    for (int q = 0; q < concatCount; q++) {
+                        sb.Append($"                int CL{q} = a.Splits[{2 * q}], CM{q} = a.Splits[{2 * q + 1}];\n");
+                    }
+                    sb.Append("                for (int b = 0; b < nB; b++) {\n");
+                    sb.Append("                    int ib = i0 + b * cB;\n");
+                    foreach (int m in stridedReads) {
+                        sb.Append($"                    float* p{m} = x{m} + o{m} + b * u{m};\n");
+                    }
+                    foreach (int j in stridedOutputs) {
+                        sb.Append($"                    float* pw{j} = y{j} + ow{j} + b * uw{j};\n");
+                    }
+                    for (int q = 0; q < concatCount; q++) {
+                        sb.Append($"                    int qs{q} = oq{q} + b * uq{q};\n");
+                    }
+                    sb.Append("                    for (int t = 0; t < nA; t++) {\n");
+                    indent += "    ";
+                    sb.Append($"{indent}int i = ib + t;\n");
+                    for (int q = 0; q < concatCount; q++) {
+                        sb.Append($"{indent}int q{q} = qs{q} + t * tq{q};\n");
+                    }
+                } else if (!spans) {
                     sb.Append("                for (int i = start; i < end; i++) {\n");
                 } else {
-                    // Spans along the innermost axis: each broadcast input steps by its innermost stride, so the inner
+                    // Spans along the innermost axis: each strided form steps by its innermost stride, so the inner
                     // loop has no division and Burst can vectorize it.
                     sb.Append("                int inner = a.Rank > 0 ? a.Dims[a.Rank - 1] : 1;\n");
-                    foreach (int m in broadcast) {
-                        sb.Append($"                int t{m} = a.Rank > 0 ? a.Strides[{m} * FusedArgs.MaxRank + a.Rank - 1] : 0;\n");
+                    string Innermost(int slot) => $"a.Rank > 0 ? a.Strides[{slot} * FusedArgs.MaxRank + a.Rank - 1] : 0";
+                    foreach (int m in stridedReads) {
+                        sb.Append($"                int t{m} = {Innermost(m)};\n");
+                    }
+                    foreach (int j in stridedOutputs) {
+                        sb.Append($"                int tw{j} = {Innermost(FusedIndexing.OutputSlot + j)};\n");
+                    }
+                    for (int q = 0; q < concatCount; q++) {
+                        sb.Append($"                int tq{q} = {Innermost(FusedIndexing.ConcatSlot + q)};\n");
+                        sb.Append($"                int CL{q} = a.Splits[{2 * q}], CM{q} = a.Splits[{2 * q + 1}];\n");
                     }
                     sb.Append("                for (int span = start; span < end;) {\n");
                     sb.Append("                    int spanEnd = min(end, span + inner - span % inner);\n");
-                    foreach (int m in broadcast) {
+                    foreach (int m in stridedReads) {
                         sb.Append($"                    float* p{m} = x{m} + a.Offset({m}, span);\n");
+                    }
+                    foreach (int j in stridedOutputs) {
+                        sb.Append($"                    float* pw{j} = y{j} + a.Offset({FusedIndexing.OutputSlot + j}, span);\n");
+                    }
+                    for (int q = 0; q < concatCount; q++) {
+                        sb.Append($"                    int qs{q} = a.Offset({FusedIndexing.ConcatSlot + q}, span);\n");
                     }
                     sb.Append("                    for (int i = span; i < spanEnd; i++) {\n");
                     indent += "    ";
+                    sb.Append($"{indent}int t = i - span;\n");
+                    for (int q = 0; q < concatCount; q++) {
+                        sb.Append($"{indent}int q{q} = qs{q} + t * tq{q};\n");
+                    }
                 }
-                for (int m = 0; m < k.modes.Length; m++) {
-                    string value = k.modes[m] switch { 'F' => $"x{m}[i]", 'S' => $"s{m}", _ => $"p{m}[(i - span) * t{m}]" };
-                    sb.Append($"{indent}float r{m} = {value};\n");
+                for (int m = 0; m < program.InputCount; m++) {
+                    string guard = Guard(program, m);
+                    string value = ReadMode(k, m) switch {
+                        'F' => $"x{m}[i]",
+                        'S' => guard == null ? $"s{m}" : $"x{m}[a.Base[{m}]]",
+                        _ => $"p{m}[t * t{m}]",
+                    };
+                    sb.Append(guard == null ? $"{indent}float r{m} = {value};\n" : $"{indent}float r{m} = ({guard}) ? {value} : 0.0f;\n");
                 }
                 var body = new StringBuilder();
-                AppendInstructions(body, k.program, CSharp);
+                AppendInstructions(body, program, hlsl: false);
                 foreach (var line in body.ToString().Split('\n').Where(l => l.Length > 0)) {
                     sb.Append(indent).Append(line.TrimStart()).Append('\n');
                 }
-                for (int j = 0; j < k.program.Outputs.Count; j++) {
-                    sb.Append($"{indent}y{j}[i] = r{k.program.Outputs[j]};\n");
+                for (int j = 0; j < program.Outputs.Count; j++) {
+                    string target = OutputMode(k, j) == 'F' ? $"y{j}[i]" : $"pw{j}[t * tw{j}]";
+                    sb.Append($"{indent}{target} = r{program.Outputs[j]};\n");
                 }
-                if (broadcast.Count > 0) {
+                if (spans) {
                     sb.Append("                    }\n                    span = spanEnd;\n");
+                } else if (tiled) {
+                    sb.Append("                    }\n");
                 }
                 sb.Append("                }\n            }\n        }\n");
             }
@@ -209,21 +366,19 @@ namespace Doji.AI.Fusion {
             return sb.ToString();
         }
 
-        private static void AppendInstructions(StringBuilder sb, FusedProgram program, Func<FusedInstruction, string> expression) {
+        private static void AppendInstructions(StringBuilder sb, FusedProgram program, bool hlsl) {
+            int concat = 0;
             for (int k = 0; k < program.Instructions.Count; k++) {
-                sb.Append($"    float r{program.InputCount + k} = {expression(program.Instructions[k])};\n");
+                var ins = program.Instructions[k];
+                sb.Append($"    float r{program.InputCount + k} = {Expression(ins, hlsl, ins.IsConcat ? concat++ : -1)};\n");
             }
         }
 
         /// <summary>A float literal with the exact bits of <paramref name="value"/>, in HLSL and in C# with Unity.Mathematics.</summary>
         private static string F(float value) => $"asfloat(0x{BitConverter.SingleToInt32Bits(value):x8}u)";
 
-        private static string Hlsl(FusedInstruction ins) => Expression(ins, hlsl: true);
-
-        private static string CSharp(FusedInstruction ins) => Expression(ins, hlsl: false);
-
         /// <summary>The expression of one instruction, with the formula of Inference Engine's kernel for its layer.</summary>
-        private static string Expression(FusedInstruction ins, bool hlsl) {
+        private static string Expression(FusedInstruction ins, bool hlsl, int concat) {
             string a = $"r{ins.A}", b = $"r{ins.B}", c = $"r{ins.C}";
             string p0 = F(ins.P0), p1 = F(ins.P1);
             return ins.Op switch {
@@ -269,6 +424,8 @@ namespace Doji.AI.Fusion {
                 FusedOp.ScalarMad => $"{p0} * {a} + {p1}",
                 FusedOp.HardTanh => $"min({p1}, max({a}, {p0}))",
                 FusedOp.Clip => $"min(max({a}, {b}), {c})",
+                FusedOp.Concat2 => $"q{concat} < CL{concat} ? {a} : {b}",
+                FusedOp.Concat3 => $"q{concat} < CL{concat} ? {a} : (q{concat} < CM{concat} ? {b} : {c})",
                 _ => throw new NotSupportedException(ins.Op.ToString()),
             };
         }

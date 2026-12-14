@@ -6,14 +6,15 @@ using Unity.InferenceEngine;
 namespace Doji.AI.Fusion {
 
     /// <summary>
-    /// Replaces groups of elementwise layers of a model with one <c>FusedElementwise</c> layer each: phase 2 of the
-    /// fusion compiler. The layer runs a kernel generated in the Editor when one is registered for it, and its
-    /// original layers otherwise.
+    /// Replaces groups of elementwise and layout layers of a model with one <c>FusedElementwise</c> layer each:
+    /// phases 2 and 3 of the fusion compiler. The layer runs a kernel generated in the Editor when one is registered
+    /// for it, and its original layers otherwise.
     /// </summary>
     /// <remarks>
-    /// Only elementwise layers on floats join (see <c>FusedOp</c>); layout layers and reductions do not yet. Inputs
-    /// may broadcast. A model with fused layers cannot be saved with <c>ModelWriter</c>. Run it before a worker is
-    /// created.
+    /// Elementwise layers on floats join (see <c>FusedOp</c>), and layout layers on floats (Reshape, Flatten, Squeeze,
+    /// Unsqueeze, Identity, Transpose, MoveDim, Slice, Narrow, Select, Split, Expand, Concat of two or three tensors),
+    /// which become index math in the kernel (see <c>FusedIndexing</c>). Reductions do not join yet. Inputs may
+    /// broadcast. A model with fused layers cannot be saved with <c>ModelWriter</c>. Run it before a worker is created.
     /// </remarks>
     public static class ElementwiseFusion {
 
@@ -24,7 +25,7 @@ namespace Doji.AI.Fusion {
         };
 
         /// <summary>
-        /// Replaces each group of two or more elementwise layers of <paramref name="model"/> with one fused layer.
+        /// Replaces each group of two or more elementwise and layout layers of <paramref name="model"/> with one fused layer.
         /// </summary>
         /// <param name="model">The model to change.</param>
         /// <param name="inputShapes">Concrete input shapes by name, if the model has dynamic ones. Without them, a layer
@@ -57,15 +58,20 @@ namespace Doji.AI.Fusion {
             }
             var result = new List<FusedElementwise>();
             foreach (var group in plan.Groups) {
-                if (group.Reduction != null || group.Layers.Any(l => !FusedProgram.TryGetOp(l, out _, out _, out _))) {
+                if (group.Reduction != null) {
                     continue;
                 }
-                var program = FusedProgram.Build(group.Layers, group.Inputs, group.Outputs, ScalarConstant, out var bound);
-                if (bound.Count > FusedArgs.MaxInputs || group.Outputs.Count > FusedArgs.MaxOutputs || program.Outputs.Count == 0) {
+                FusedProgram program;
+                FusedGraph graph;
+                try {
+                    program = FusedGraph.Build(group.Layers, group.Outputs, ScalarConstant, out graph);
+                } catch (NotSupportedException) {
                     continue;
                 }
-                var inlined = group.Inputs.Where(t => !bound.Contains(t)).ToList();
-                result.Add(new FusedElementwise(group.Layers.ToArray(), program, bound, inlined, group.Outputs.ToArray()));
+                if (program.InputCount > FusedArgs.MaxInputs || group.Outputs.Count > FusedArgs.MaxOutputs || program.Outputs.Count == 0) {
+                    continue;
+                }
+                result.Add(new FusedElementwise(group.Layers.ToArray(), program, graph, group.Inputs, group.Outputs.ToArray()));
             }
             return result;
         }
@@ -75,9 +81,11 @@ namespace Doji.AI.Fusion {
         /// its inputs. Among the layers that are ready, the one earliest in the old order runs first.
         /// </summary>
         private static void Replace(Model model, List<FusedElementwise> fused) {
+            // The groups hold layers unwrapped from ZeroCopyView, as the grouping sees them: match the model's layers
+            // by the layer they wrap.
             var order = new Dictionary<Layer, int>();
             for (int i = 0; i < model.layers.Count; i++) {
-                order[model.layers[i]] = i;
+                order[Unity.InferenceEngine.Layers.ZeroCopyView.Unwrap(model.layers[i])] = i;
             }
             var replaced = new HashSet<Layer>();
             var nodes = new List<(Layer layer, int key)>();
@@ -89,9 +97,9 @@ namespace Doji.AI.Fusion {
                 }
                 nodes.Add((f, first));
             }
-            foreach (var layer in model.layers) {
-                if (!replaced.Contains(layer)) {
-                    nodes.Add((layer, order[layer]));
+            for (int i = 0; i < model.layers.Count; i++) {
+                if (!replaced.Contains(Unity.InferenceEngine.Layers.ZeroCopyView.Unwrap(model.layers[i]))) {
+                    nodes.Add((model.layers[i], i));
                 }
             }
             // Kahn's algorithm with a priority on the old position.

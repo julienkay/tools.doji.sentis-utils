@@ -5,17 +5,18 @@ using Unity.Jobs;
 namespace Doji.AI.Fusion {
 
     /// <summary>
-    /// The arguments of a generated CPU kernel of a fused elementwise group: the buffers, the number of values, and
-    /// the shape and strides that broadcast inputs read with.
+    /// The arguments of a generated CPU kernel of a fused group: the buffers, the number of values, and the offsets
+    /// of the reads, the outputs and the Concat positions.
     /// </summary>
     /// <remarks>
-    /// Generated code reads it; do not fill it by hand. Slots 0 to 15 are the inputs in register order, slots 16 to
-    /// 23 the outputs. A full input (one value per output value) reads value i at i; a broadcast input reads at
+    /// Generated code reads it; do not fill it by hand. A form is a base plus strides over <see cref="Dims"/>: forms 0
+    /// to 15 are the reads in register order, 16 to 23 the outputs, 24 to 27 the positions along the axis of each
+    /// Concat. A full read or output (one value per output value, in order) uses value i; the others use
     /// <see cref="Offset"/>.
     /// </remarks>
     public unsafe struct FusedArgs {
 
-        /// <summary>The most inputs a kernel binds.</summary>
+        /// <summary>The most reads a kernel binds.</summary>
         public const int MaxInputs = 16;
 
         /// <summary>The most outputs a kernel writes.</summary>
@@ -24,10 +25,13 @@ namespace Doji.AI.Fusion {
         /// <summary>The most axes of the collapsed shape.</summary>
         public const int MaxRank = 8;
 
+        /// <summary>The number of forms: reads, outputs and Concat positions.</summary>
+        public const int Forms = MaxInputs + MaxOutputs + 4;
+
         /// <summary>The values that one job iteration computes.</summary>
         public const int Block = 4096;
 
-        /// <summary>The address of each buffer: inputs at 0 to 15, outputs at 16 to 23.</summary>
+        /// <summary>The address of each buffer: reads at 0 to 15, outputs at 16 to 23.</summary>
         public fixed long Ptr[MaxInputs + MaxOutputs];
 
         /// <summary>The number of output values.</summary>
@@ -39,15 +43,33 @@ namespace Doji.AI.Fusion {
         /// <summary>The collapsed output shape, outermost axis first.</summary>
         public fixed int Dims[MaxRank];
 
-        /// <summary>The stride of each broadcast input along each axis of <see cref="Dims"/>: 0 where it broadcasts.</summary>
-        public fixed int Strides[MaxInputs * MaxRank];
+        /// <summary>The stride of each form along each axis of <see cref="Dims"/>: 0 where it broadcasts.</summary>
+        public fixed int Strides[Forms * MaxRank];
+
+        /// <summary>The base offset of each form.</summary>
+        public fixed int Base[Forms];
+
+        /// <summary>Where inputs 1 and 2 of each Concat start along its axis.</summary>
+        public fixed int Splits[8];
+
+        /// <summary>The side of a tile of a tiled kernel, in values.</summary>
+        public const int Tile = 32;
+
+        /// <summary>
+        /// For a tiled kernel: the axis of <see cref="Dims"/> that tiles go along with the innermost axis. Each job
+        /// iteration computes one tile of <see cref="Tile"/> by <see cref="Tile"/> values.
+        /// </summary>
+        public int TileAxis;
+
+        /// <summary>For a tiled kernel: the number of tiles.</summary>
+        public int Tiles;
 
         /// <summary>The number of job iterations for <see cref="Length"/> values.</summary>
         public int Blocks => (Length + Block - 1) / Block;
 
-        /// <summary>The offset in broadcast input <paramref name="slot"/> of output value <paramref name="i"/>.</summary>
+        /// <summary>The value of form <paramref name="slot"/> at output value <paramref name="i"/>.</summary>
         public int Offset(int slot, int i) {
-            int offset = 0;
+            int offset = Base[slot];
             for (int axis = Rank - 1; axis >= 0; axis--) {
                 int d = Dims[axis];
                 offset += i % d * Strides[slot * MaxRank + axis];
@@ -61,7 +83,7 @@ namespace Doji.AI.Fusion {
     public delegate JobHandle FusedCpuKernel(in FusedArgs args, JobHandle dependency);
 
     /// <summary>
-    /// The registry of generated kernels for fused elementwise groups. Code generated in the Editor registers its
+    /// The registry of generated kernels for fused groups. Code generated in the Editor registers its
     /// kernels here at load; a fused layer looks up its key and runs the kernel, or falls back to its original layers.
     /// </summary>
     public static class FusionKernels {

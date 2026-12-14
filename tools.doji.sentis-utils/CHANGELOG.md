@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 - `Doji.AI.Fusion` (prototype): `FusionGrouping.Plan` finds the groups of elementwise and layout layers in a model that one kernel could run, and `FusionCensus` (Editor only) reports them with an estimate of the bytes fusion would save.
 
-- `ElementwiseFusion.Apply` replaces each group of elementwise layers on floats with one layer that runs a kernel generated in the Editor with `FusionCodegen`, on GPUCompute and CPU. Without a generated kernel for its inputs' shapes, the layer runs the layers it replaced. A model changed by it cannot be saved.
+- `ElementwiseFusion.Apply` replaces each group of elementwise and layout layers on floats with one layer that runs a kernel generated in the Editor with `FusionCodegen`, on GPUCompute and CPU. Reshape, Transpose, Slice, Narrow, Select, Split, Expand and Concat in a group cost no copy: the kernel reads through them. Without a generated kernel for its inputs' shapes, the layer runs the layers it replaced. A model changed by it cannot be saved.
 
 - `ModelFile.CreateWorkerAsync` loads weights across Unity updates and disposes a partial worker if the load is canceled.
 

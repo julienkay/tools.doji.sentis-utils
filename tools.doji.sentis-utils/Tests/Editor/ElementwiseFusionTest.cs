@@ -115,6 +115,75 @@ namespace Doji.AI.Editor.Tests {
                 },
             },
             new() {
+                Name = "TransposeInChain",
+                Shapes = new[] { new TensorShape(4, 16, 24), new TensorShape(16, 1), new TensorShape(4, 24, 16) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(4, 16, 24), "x");
+                    var s = graph.AddInput<float>(new TensorShape(16, 1), "s");
+                    var y = graph.AddInput<float>(new TensorShape(4, 24, 16), "y");
+                    return graph.Compile(F.Relu((x * s).Transpose(1, 2) + y));
+                },
+            },
+            new() {
+                // Attention heads back to channels: (B, H, S, D) to (B, S, H * D), a Transpose then a Reshape that
+                // merges two axes the Transpose separated.
+                Name = "MergeHeads",
+                Shapes = new[] { new TensorShape(2, 4, 6, 8), new TensorShape(32) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(2, 4, 6, 8), "x");
+                    var w = graph.AddInput<float>(new TensorShape(32), "w");
+                    return graph.Compile(F.Sigmoid(x).Transpose(1, 2).Reshape(new[] { 2, 6, 32 }) * w);
+                },
+            },
+            new() {
+                // A gated unit: the two halves of the last axis.
+                Name = "GatedHalves",
+                Shapes = new[] { new TensorShape(3, 7, 64) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(3, 7, 64), "x");
+                    return graph.Compile(x.Narrow(2, 0, 32) * F.Gelu(x.Narrow(2, 32, 32)));
+                },
+            },
+            new() {
+                // Rotary embedding with rotate_half: a Concat of the negated second half and the first half.
+                Name = "RotateHalf",
+                Shapes = new[] { new TensorShape(2, 5, 16), new TensorShape(5, 16), new TensorShape(5, 16) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(2, 5, 16), "x");
+                    var cos = graph.AddInput<float>(new TensorShape(5, 16), "cos");
+                    var sin = graph.AddInput<float>(new TensorShape(5, 16), "sin");
+                    var rotated = F.Concat(new[] { -x.Narrow(2, 8, 8), x.Narrow(2, 0, 8) }, 2);
+                    return graph.Compile(x * cos + rotated * sin);
+                },
+            },
+            new() {
+                // An output that the group also reads through a Transpose: written at strided offsets.
+                Name = "TransposedOutput",
+                Shapes = new[] { new TensorShape(12, 20), new TensorShape(12, 20), new TensorShape(1, 12) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(12, 20), "x");
+                    var y = graph.AddInput<float>(new TensorShape(12, 20), "y");
+                    var b = graph.AddInput<float>(new TensorShape(1, 12), "b");
+                    var a = x * y;
+                    return graph.Compile(a, F.Exp(a.Transpose(0, 1)) + b.BroadcastTo(new[] { 20, 12 }));
+                },
+            },
+            new() {
+                Name = "SelectUnsqueeze",
+                Shapes = new[] { new TensorShape(3, 4, 10), new TensorShape(3, 1, 10) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(3, 4, 10), "x");
+                    var y = graph.AddInput<float>(new TensorShape(3, 1, 10), "y");
+                    return graph.Compile(F.Tanh(x.Select(1, 2).Unsqueeze(1) - y) * x.Select(1, 3).Unsqueeze(1));
+                },
+            },
+            new() {
                 Name = "NotGenerated",
                 Generated = false,
                 Shapes = new[] { Matrix, Matrix },
@@ -217,6 +286,39 @@ namespace Doji.AI.Editor.Tests {
                     Assert.That(FusionKernels.Fallbacks, Is.EqualTo(0), $"{rows} rows");
                 }
             }
+        }
+
+        [Test]
+        public void FusesAfterZeroCopyReshape([ValueSource(nameof(Backends))] BackendType backend) {
+            // ZeroCopyReshape wraps the Reshape in a ZeroCopyView; the group holds the Reshape it wraps.
+            var c = Cases.Single(x => x.Name == "MergeHeads");
+            var expected = Run(c.Build(), backend, c.Shapes);
+            var model = c.Build();
+            Assert.That(ZeroCopyReshape.Apply(model), Is.GreaterThan(0));
+            Assert.That(ElementwiseFusion.Apply(model, ShapesByName(model, c.Shapes)), Is.EqualTo(1));
+            Assert.That(model.layers.Any(l => l is not null && l.GetType().Name == "ZeroCopyView"), Is.False);
+            FusionKernels.ResetCounters();
+            AssertClose(Run(model, backend, c.Shapes), expected);
+            Assert.That(FusionKernels.Fallbacks, Is.EqualTo(0));
+        }
+
+        [Test]
+        public void LayoutWithoutIndexMathRunsTheLayers([ValueSource(nameof(Backends))] BackendType backend) {
+            // (6, 4) transposed to (4, 6) and read as (3, 8): an output row of 8 crosses the rows of 6, and 8 is not a
+            // multiple of 6, so no strides read it. The fused layer runs its layers.
+            Model Build() {
+                var graph = new FunctionalGraph();
+                var x = graph.AddInput<float>(new TensorShape(6, 4), "x");
+                return graph.Compile(F.Exp(F.Sigmoid(x).Transpose(0, 1).Reshape(new[] { 3, 8 })));
+            }
+            var shapes = new[] { new TensorShape(6, 4) };
+            var model = Build();
+            Assert.That(ElementwiseFusion.Apply(model, ShapesByName(model, shapes)), Is.EqualTo(1));
+            Assert.That(FusionCodegen.Keys(Build(), ShapesByName(model, shapes)), Is.Empty);
+            FusionKernels.ResetCounters();
+            AssertClose(Run(model, backend, shapes), Run(Build(), backend, shapes));
+            Assert.That(FusionKernels.Fallbacks, Is.GreaterThan(0));
+            Assert.That(FusionKernels.MissingKeys, Is.Empty);
         }
 
         [Test]
