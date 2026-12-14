@@ -345,10 +345,33 @@ namespace Doji.AI.Editor.Tests {
             AssertClose(actual, expected);
             if (c.Generated) {
                 Assert.That(FusionKernels.Fallbacks, Is.EqualTo(0), "a generated kernel is missing: " + string.Join("\n", FusionKernels.MissingKeys));
+                Assert.That(FusionKernels.Interpreted, Is.EqualTo(0));
             } else {
-                Assert.That(FusionKernels.Fallbacks, Is.GreaterThan(0));
+                // No kernel: the CPU runs the interpreter, the GPU runs the layers.
                 Assert.That(FusionKernels.MissingKeys, Has.Count.GreaterThan(0));
+                if (backend == BackendType.CPU) {
+                    Assert.That(FusionKernels.Interpreted, Is.GreaterThan(0));
+                    Assert.That(FusionKernels.Fallbacks, Is.EqualTo(0));
+                } else {
+                    Assert.That(FusionKernels.Fallbacks, Is.GreaterThan(0));
+                }
             }
+        }
+
+        [Test]
+        public void InterpreterGivesTheValuesOfTheModel([ValueSource(nameof(Cases))] Case c) {
+            var expected = Run(c.Build(), BackendType.CPU, c.Shapes);
+            var model = c.Build();
+            ElementwiseFusion.Apply(model, ShapesByName(model, c.Shapes));
+            FusionKernels.ResetCounters();
+            FusionKernels.PreferInterpreter = true;
+            try {
+                AssertClose(Run(model, BackendType.CPU, c.Shapes), expected);
+            } finally {
+                FusionKernels.PreferInterpreter = false;
+            }
+            Assert.That(FusionKernels.Interpreted, Is.EqualTo(c.FusedLayers));
+            Assert.That(FusionKernels.Fallbacks, Is.EqualTo(0));
         }
 
         [Test]

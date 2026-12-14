@@ -1,0 +1,486 @@
+using Unity.Burst;
+using Unity.Collections;
+using Unity.Collections.LowLevel.Unsafe;
+using Unity.Jobs;
+using Unity.Mathematics;
+using static Unity.Mathematics.math;
+
+namespace Doji.AI.Fusion {
+
+    /// <summary>
+    /// A fused program as data for <see cref="FusedInterpreter"/>: the instructions, and the modes of one launch.
+    /// </summary>
+    internal unsafe struct FusedCode {
+
+        /// <summary>The most instructions the interpreter runs.</summary>
+        public const int MaxInstructions = 192;
+
+        /// <summary>The most registers: reads and instructions.</summary>
+        public const int MaxRegisters = 208;
+
+        public int InputCount, InstructionCount, OutputCount, ConcatCount;
+        public fixed byte Op[MaxInstructions];
+        public fixed int A[MaxInstructions];
+        public fixed int B[MaxInstructions];
+        public fixed int C[MaxInstructions];
+        public fixed float P0[MaxInstructions];
+        public fixed float P1[MaxInstructions];
+        /// <summary>The ordinal of each Concat instruction among the Concats.</summary>
+        public fixed int Concat[MaxInstructions];
+        /// <summary>The number of inputs of each Concat.</summary>
+        public fixed int ConcatArity[FusedProgram.MaxConcats];
+        /// <summary>The guard of each read: -1, or 4 * q + b.</summary>
+        public fixed int Guard[FusedArgs.MaxInputs];
+        /// <summary>The mode of each read: <see cref="Full"/>, <see cref="Scalar"/> or <see cref="Strided"/>.</summary>
+        public fixed byte ReadMode[FusedArgs.MaxInputs];
+        public fixed int Output[FusedArgs.MaxOutputs];
+        /// <summary>The mode of each output: <see cref="Full"/>, <see cref="Strided"/> or <see cref="Row"/>.</summary>
+        public fixed byte OutputMode[FusedArgs.MaxOutputs];
+        /// <summary>The closing reduction (<see cref="FusedReduction"/>) and its registers.</summary>
+        public int RowKind, RowInput, RowScale, RowBias;
+        /// <summary>1 for the registers that the scale and bias of a norm depend on: the last pass computes only those.</summary>
+        public fixed byte Need[MaxRegisters];
+
+        public const byte Full = 0, Scalar = 1, Strided = 2, Row = 3;
+
+        /// <summary>The program as code, without the modes; false when it is too large for the interpreter.</summary>
+        public static bool TryCreate(FusedProgram program, out FusedCode code) {
+            code = default;
+            if (program.InputCount > FusedArgs.MaxInputs || program.Outputs.Count > FusedArgs.MaxOutputs ||
+                program.Instructions.Count > MaxInstructions || program.RegisterCount > MaxRegisters) {
+                return false;
+            }
+            code.InputCount = program.InputCount;
+            code.InstructionCount = program.Instructions.Count;
+            code.OutputCount = program.Outputs.Count;
+            int concat = 0;
+            for (int k = 0; k < program.Instructions.Count; k++) {
+                var ins = program.Instructions[k];
+                code.Op[k] = (byte)ins.Op;
+                code.A[k] = ins.A;
+                code.B[k] = ins.B;
+                code.C[k] = ins.C;
+                code.P0[k] = ins.P0;
+                code.P1[k] = ins.P1;
+                if (ins.IsConcat) {
+                    code.ConcatArity[concat] = ins.Arity;
+                    code.Concat[k] = concat++;
+                }
+            }
+            code.ConcatCount = concat;
+            for (int m = 0; m < program.InputCount; m++) {
+                code.Guard[m] = program.Guards[m];
+            }
+            for (int j = 0; j < program.Outputs.Count; j++) {
+                code.Output[j] = program.Outputs[j];
+            }
+            code.RowKind = (int)program.Row.Kind;
+            code.RowInput = program.Row.Input;
+            code.RowScale = program.Row.Scale;
+            code.RowBias = program.Row.Bias;
+            // The registers the scale and bias read, through the instructions: a register's operands come before it.
+            if (program.Row.Scale >= 0) {
+                code.Need[program.Row.Scale] = 1;
+            }
+            if (program.Row.Bias >= 0) {
+                code.Need[program.Row.Bias] = 1;
+            }
+            for (int r = program.RegisterCount - 1; r >= program.InputCount; r--) {
+                if (code.Need[r] == 0) {
+                    continue;
+                }
+                var ins = program.Instructions[r - program.InputCount];
+                for (int o = 0; o < ins.Arity; o++) {
+                    code.Need[ins.Operand(o)] = 1;
+                }
+            }
+            return true;
+        }
+
+        /// <summary>Sets the modes of one launch from its mode string ("FBS/FR").</summary>
+        public void SetModes(string modes) {
+            for (int m = 0; m < InputCount; m++) {
+                ReadMode[m] = modes[m] switch { 'F' => Full, 'S' => Scalar, _ => Strided };
+            }
+            for (int j = 0; j < OutputCount; j++) {
+                OutputMode[j] = modes[InputCount + 1 + j] switch { 'F' => Full, 'R' => Row, _ => Strided };
+            }
+        }
+    }
+
+    /// <summary>
+    /// Runs a fused program on the CPU without generated code: the fallback when no kernel was generated for a key,
+    /// as in a player that runs a model nobody generated kernels for.
+    /// </summary>
+    /// <remarks>
+    /// The interpreter works on blocks of <see cref="FusedInterpreterJob.Width"/> positions: each instruction runs
+    /// over the whole block before the next one, so the dispatch on the operation costs once per block and the inner
+    /// loops vectorize. The formulas are those of the generated CPU kernels. A row reduction runs one row per job
+    /// iteration, with the passes of the generated row kernels.
+    /// </remarks>
+    internal static class FusedInterpreter {
+
+        public static JobHandle Schedule(in FusedCode code, in FusedArgs args, JobHandle dependency) {
+            var job = new FusedInterpreterJob { a = args, code = code };
+            if (code.RowKind != (int)FusedReduction.None) {
+                return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
+            }
+            return job.Schedule(args.Blocks, 1, dependency);
+        }
+    }
+
+    [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
+    internal unsafe struct FusedInterpreterJob : IJobParallelFor {
+
+        /// <summary>The positions of one block of the interpreter.</summary>
+        public const int Width = 64;
+
+        /// <summary>The longest row kept in memory between the passes of a row reduction.</summary>
+        private const int RowCache = 4096;
+
+        public FusedArgs a;
+        public FusedCode code;
+
+        public void Execute(int index) {
+            int registers = code.InputCount + code.InstructionCount;
+            var regs = (float*)UnsafeUtility.Malloc(registers * Width * sizeof(float), 16, Allocator.Persistent);
+            int* q = stackalloc int[FusedProgram.MaxConcats * Width];
+            int* off = stackalloc int[Width];
+            if (code.RowKind == (int)FusedReduction.None) {
+                int start = index * FusedArgs.Block;
+                int end = min(start + FusedArgs.Block, a.Length);
+                for (int s = start; s < end; s += Width) {
+                    int n = min(Width, end - s);
+                    Evaluate(s, n, regs, q, off);
+                    Write(s, n, regs, off);
+                }
+            } else {
+                Row(index, regs, q, off);
+            }
+            UnsafeUtility.Free(regs, Allocator.Persistent);
+        }
+
+        /// <summary>The offsets of form <paramref name="slot"/> at positions s to s + n - 1, stepping along the innermost axis.</summary>
+        private void Offsets(int slot, int s, int n, int* dst) {
+            int rank = a.Rank;
+            if (rank == 0) {
+                for (int j = 0; j < n; j++) {
+                    dst[j] = a.Base[slot];
+                }
+                return;
+            }
+            int inner = a.Dims[rank - 1];
+            int step = a.Strides[slot * FusedArgs.MaxRank + rank - 1];
+            int o = a.Offset(slot, s);
+            int x = s % inner;
+            for (int j = 0; j < n; j++) {
+                dst[j] = o;
+                o += step;
+                if (++x == inner) {
+                    x = 0;
+                    o = a.Offset(slot, s + j + 1);
+                }
+            }
+        }
+
+        /// <summary>The Concat positions where the guard <paramref name="g"/> (4 * q + b) holds: from lo to hi - 1.</summary>
+        private void Range(int g, out int lo, out int hi) {
+            int c = g / 4, b = g % 4;
+            int split1 = a.Splits[2 * c], split2 = a.Splits[2 * c + 1];
+            lo = b == 0 ? int.MinValue : b == 1 ? split1 : split2;
+            hi = b == 0 ? split1 : b == 1 && code.ConcatArity[c] == 3 ? split2 : int.MaxValue;
+        }
+
+        /// <summary>Computes every register at positions s to s + n - 1.</summary>
+        private void Evaluate(int s, int n, float* regs, int* q, int* off, bool neededOnly = false) {
+            for (int c = 0; c < code.ConcatCount; c++) {
+                Offsets(FusedIndexing.ConcatSlot + c, s, n, q + c * Width);
+            }
+            for (int m = 0; m < code.InputCount; m++) {
+                if (neededOnly && code.Need[m] == 0) {
+                    continue;
+                }
+                float* d = regs + m * Width;
+                float* x = (float*)a.Ptr[m];
+                int g = code.Guard[m];
+                byte mode = code.ReadMode[m];
+                if (mode == FusedCode.Strided) {
+                    Offsets(m, s, n, off);
+                }
+                if (g < 0) {
+                    if (mode == FusedCode.Full) {
+                        UnsafeUtility.MemCpy(d, x + s, n * sizeof(float));
+                    } else if (mode == FusedCode.Scalar) {
+                        float v = x[a.Base[m]];
+                        for (int j = 0; j < n; j++) {
+                            d[j] = v;
+                        }
+                    } else {
+                        for (int j = 0; j < n; j++) {
+                            d[j] = x[off[j]];
+                        }
+                    }
+                } else {
+                    int* qc = q + g / 4 * Width;
+                    Range(g, out int lo, out int hi);
+                    for (int j = 0; j < n; j++) {
+                        if (qc[j] < lo || qc[j] >= hi) {
+                            d[j] = 0;
+                        } else {
+                            d[j] = mode switch { FusedCode.Full => x[s + j], FusedCode.Scalar => x[a.Base[m]], _ => x[off[j]] };
+                        }
+                    }
+                }
+            }
+            for (int k = 0; k < code.InstructionCount; k++) {
+                if (!neededOnly || code.Need[code.InputCount + k] != 0) {
+                    Run(k, regs, q, n);
+                }
+            }
+        }
+
+        /// <summary>Writes the outputs other than a row reduction's result at positions s to s + n - 1.</summary>
+        private void Write(int s, int n, float* regs, int* off) {
+            for (int j = 0; j < code.OutputCount; j++) {
+                byte mode = code.OutputMode[j];
+                if (mode == FusedCode.Row) {
+                    continue;
+                }
+                float* v = regs + code.Output[j] * Width;
+                float* y = (float*)a.Ptr[FusedArgs.MaxInputs + j];
+                if (mode == FusedCode.Full) {
+                    UnsafeUtility.MemCpy(y + s, v, n * sizeof(float));
+                } else {
+                    Offsets(FusedIndexing.OutputSlot + j, s, n, off);
+                    for (int t = 0; t < n; t++) {
+                        y[off[t]] = v[t];
+                    }
+                }
+            }
+        }
+
+        private int RowOutput() {
+            for (int j = 0; j < code.OutputCount; j++) {
+                if (code.OutputMode[j] == FusedCode.Row) {
+                    return j;
+                }
+            }
+            return -1;
+        }
+
+        /// <summary>One row of a row reduction: the passes of the generated row kernels.</summary>
+        private void Row(int row, float* regs, int* q, int* off) {
+            int len = a.RowLength;
+            int start = row * len;
+            float n = len;
+            var kind = (FusedReduction)code.RowKind;
+            float* y = (float*)a.Ptr[FusedArgs.MaxInputs + RowOutput()];
+            float* xv = regs + code.RowInput * Width;
+            bool cached = len <= RowCache;
+            float* cache = stackalloc float[RowCache];
+
+            // The first pass: the values, the other outputs, the cache, the statistics.
+            float acc = kind == FusedReduction.Softmax ? float.NegativeInfinity : 0f, acc2 = 0f;
+            for (int c0 = 0; c0 < len; c0 += Width) {
+                int w = min(Width, len - c0);
+                Evaluate(start + c0, w, regs, q, off);
+                Write(start + c0, w, regs, off);
+                if (cached) {
+                    UnsafeUtility.MemCpy(cache + c0, xv, w * sizeof(float));
+                } else {
+                    Stats(kind, xv, w, ref acc, ref acc2);
+                }
+            }
+            if (cached) {
+                Stats(kind, cache, len, ref acc, ref acc2);
+            }
+
+            switch (kind) {
+                case FusedReduction.Sum:
+                    y[row] = acc;
+                    break;
+                case FusedReduction.Mean:
+                    y[row] = acc / n;
+                    break;
+                case FusedReduction.RMSNorm:
+                case FusedReduction.LayerNorm: {
+                    bool layer = kind == FusedReduction.LayerNorm;
+                    float mean = layer ? acc / n : 0f;
+                    float variance = acc2 / n - mean * mean;
+                    float den = layer ? sqrt(variance + a.Epsilon) : sqrt(acc / n + a.Epsilon);
+                    float* scale = regs + code.RowScale * Width;
+                    float* bias = layer ? regs + code.RowBias * Width : null;
+                    for (int c0 = 0; c0 < len; c0 += Width) {
+                        int w = min(Width, len - c0);
+                        Evaluate(start + c0, w, regs, q, off, neededOnly: cached);
+                        float* v = cached ? cache + c0 : xv;
+                        for (int j = 0; j < w; j++) {
+                            y[start + c0 + j] = layer ? scale[j] * ((v[j] - mean) / den) + bias[j] : scale[j] * (v[j] / den);
+                        }
+                    }
+                    break;
+                }
+                case FusedReduction.Softmax: {
+                    float m = acc;
+                    float sum = 0f;
+                    if (cached) {
+                        sum = ExpSum(cache, len, m);
+                        for (int j = 0; j < len; j++) {
+                            y[start + j] = cache[j] / sum;
+                        }
+                    } else {
+                        for (int c0 = 0; c0 < len; c0 += Width) {
+                            int w = min(Width, len - c0);
+                            Evaluate(start + c0, w, regs, q, off);
+                            sum += ExpSum(xv, w, m);
+                        }
+                        for (int c0 = 0; c0 < len; c0 += Width) {
+                            int w = min(Width, len - c0);
+                            Evaluate(start + c0, w, regs, q, off);
+                            for (int j = 0; j < w; j++) {
+                                y[start + c0 + j] = exp(xv[j] - m) / sum;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        /// <summary>Adds the statistics of <paramref name="n"/> values to the reduction's state, four values at a time.</summary>
+        private static void Stats(FusedReduction kind, float* p, int n, ref float acc, ref float acc2) {
+            float4 s1 = 0, s2 = 0, mx = float.NegativeInfinity;
+            int j = 0;
+            for (; j + 4 <= n; j += 4) {
+                float4 v = *(float4*)(p + j);
+                s1 += v;
+                s2 += v * v;
+                mx = max(mx, v);
+            }
+            float t1 = s1.x + s1.y + s1.z + s1.w, t2 = s2.x + s2.y + s2.z + s2.w, tm = cmax(mx);
+            for (; j < n; j++) {
+                t1 += p[j];
+                t2 += p[j] * p[j];
+                tm = max(tm, p[j]);
+            }
+            switch (kind) {
+                case FusedReduction.Softmax: acc = max(acc, tm); break;
+                case FusedReduction.RMSNorm: acc += t2; break;
+                case FusedReduction.LayerNorm: acc += t1; acc2 += t2; break;
+                default: acc += t1; break;
+            }
+        }
+
+        /// <summary>Replaces each value v with exp(v - m), four at a time, and returns their sum.</summary>
+        private static float ExpSum(float* p, int n, float m) {
+            float4 acc = 0;
+            int j = 0;
+            for (; j + 4 <= n; j += 4) {
+                float4 v = exp(*(float4*)(p + j) - m);
+                *(float4*)(p + j) = v;
+                acc += v;
+            }
+            float s = acc.x + acc.y + acc.z + acc.w;
+            for (; j < n; j++) {
+                float v = exp(p[j] - m);
+                p[j] = v;
+                s += v;
+            }
+            return s;
+        }
+
+        /// <summary>Instruction <paramref name="k"/> over the n positions of the block.</summary>
+        private void Run(int k, float* regs, int* q, int n) {
+            var op = (FusedOp)code.Op[k];
+            float* d = regs + (code.InputCount + k) * Width;
+            float* x = code.A[k] >= 0 ? regs + code.A[k] * Width : null;
+            float* y = code.B[k] >= 0 ? regs + code.B[k] * Width : null;
+            float* z = code.C[k] >= 0 ? regs + code.C[k] * Width : null;
+            float p0 = code.P0[k], p1 = code.P1[k];
+            int j;
+            switch (op) {
+                case FusedOp.Const: for (j = 0; j < n; j++) d[j] = p0; break;
+                case FusedOp.Add: for (j = 0; j < n; j++) d[j] = x[j] + y[j]; break;
+                case FusedOp.Sub: for (j = 0; j < n; j++) d[j] = x[j] - y[j]; break;
+                case FusedOp.Mul: for (j = 0; j < n; j++) d[j] = x[j] * y[j]; break;
+                case FusedOp.Div: for (j = 0; j < n; j++) d[j] = x[j] / y[j]; break;
+                case FusedOp.Pow: for (j = 0; j < n; j++) d[j] = pow(x[j], y[j]); break;
+                case FusedOp.Min: for (j = 0; j < n; j++) d[j] = min(x[j], y[j]); break;
+                case FusedOp.Max: for (j = 0; j < n; j++) d[j] = max(x[j], y[j]); break;
+                case FusedOp.Neg: for (j = 0; j < n; j++) d[j] = -x[j]; break;
+                case FusedOp.Abs: for (j = 0; j < n; j++) d[j] = abs(x[j]); break;
+                case FusedOp.Square: for (j = 0; j < n; j++) d[j] = x[j] * x[j]; break;
+                case FusedOp.Sqrt: for (j = 0; j < n; j++) d[j] = sqrt(x[j]); break;
+                case FusedOp.Rsqrt: for (j = 0; j < n; j++) d[j] = rsqrt(x[j]); break;
+                case FusedOp.Exp: for (j = 0; j < n; j++) d[j] = exp(x[j]); break;
+                case FusedOp.Log: for (j = 0; j < n; j++) d[j] = log(x[j]); break;
+                case FusedOp.Reciprocal: for (j = 0; j < n; j++) d[j] = 1.0f / x[j]; break;
+                case FusedOp.Relu: for (j = 0; j < n; j++) d[j] = 0.5f * (x[j] + abs(x[j])); break;
+                case FusedOp.Relu6: for (j = 0; j < n; j++) d[j] = 0.5f * (-abs(x[j] - 6.0f) + abs(x[j]) + 6.0f); break;
+                case FusedOp.LeakyRelu: {
+                    float u = 0.5f * (1f + p0), v = 0.5f * (1f - p0);
+                    for (j = 0; j < n; j++) d[j] = u * x[j] + v * abs(x[j]);
+                    break;
+                }
+                case FusedOp.Elu: for (j = 0; j < n; j++) d[j] = x[j] <= 0.0f ? p0 * (exp(x[j]) - 1.0f) : x[j]; break;
+                case FusedOp.Selu: for (j = 0; j < n; j++) d[j] = x[j] <= 0.0f ? p1 * (p0 * exp(x[j]) - p0) : p1 * x[j]; break;
+                case FusedOp.Celu: for (j = 0; j < n; j++) d[j] = max(0.0f, x[j]) + min(0.0f, p0 * (exp(x[j] / p0) - 1.0f)); break;
+                case FusedOp.Sigmoid: for (j = 0; j < n; j++) d[j] = 1.0f / (1.0f + exp(-x[j])); break;
+                case FusedOp.Tanh: for (j = 0; j < n; j++) d[j] = tanh(clamp(x[j], -16.0f, 16.0f)); break;
+                case FusedOp.Swish: for (j = 0; j < n; j++) d[j] = x[j] / (1.0f + exp(-(p0 * x[j]))); break;
+                case FusedOp.Gelu: for (j = 0; j < n; j++) d[j] = Gelu(x[j]); break;
+                case FusedOp.GeluFast:
+                    for (j = 0; j < n; j++) {
+                        float v = x[j];
+                        d[j] = (v * 0.5f) * (tanh(clamp((v + (pow(v, 3.0f) * 0.044714998453855515f)) * 0.7978845834732056f, -16.0f, 16.0f)) + 1);
+                    }
+                    break;
+                case FusedOp.Erf: for (j = 0; j < n; j++) d[j] = Erf(x[j]); break;
+                case FusedOp.Softplus: for (j = 0; j < n; j++) d[j] = log(1 + exp(-abs(x[j]))) + max(x[j], 0); break;
+                case FusedOp.Softsign: for (j = 0; j < n; j++) d[j] = x[j] / (1.0f + abs(x[j])); break;
+                case FusedOp.HardSigmoid: for (j = 0; j < n; j++) d[j] = max(0.0f, min(1.0f, p0 * x[j] + p1)); break;
+                case FusedOp.HardSwish: for (j = 0; j < n; j++) d[j] = x[j] * max(0, min(1, 0.16666667f * x[j] + 0.5f)); break;
+                case FusedOp.Mish: for (j = 0; j < n; j++) d[j] = x[j] * tanh(log(1 + exp(x[j]))); break;
+                case FusedOp.Sin: for (j = 0; j < n; j++) d[j] = sin(x[j]); break;
+                case FusedOp.Cos: for (j = 0; j < n; j++) d[j] = cos(x[j]); break;
+                case FusedOp.Floor: for (j = 0; j < n; j++) d[j] = floor(x[j]); break;
+                case FusedOp.Ceil: for (j = 0; j < n; j++) d[j] = ceil(x[j]); break;
+                case FusedOp.Round: for (j = 0; j < n; j++) d[j] = round(x[j]); break;
+                case FusedOp.Sign: for (j = 0; j < n; j++) d[j] = sign(x[j]); break;
+                case FusedOp.ScalarMad: for (j = 0; j < n; j++) d[j] = p0 * x[j] + p1; break;
+                case FusedOp.HardTanh: for (j = 0; j < n; j++) d[j] = min(p1, max(x[j], p0)); break;
+                case FusedOp.Clip: for (j = 0; j < n; j++) d[j] = min(max(x[j], y[j]), z[j]); break;
+                case FusedOp.Concat2:
+                case FusedOp.Concat3: {
+                    int c = code.Concat[k];
+                    int* qc = q + c * Width;
+                    int split1 = a.Splits[2 * c], split2 = a.Splits[2 * c + 1];
+                    if (op == FusedOp.Concat2) {
+                        for (j = 0; j < n; j++) d[j] = qc[j] < split1 ? x[j] : y[j];
+                    } else {
+                        for (j = 0; j < n; j++) d[j] = qc[j] < split1 ? x[j] : (qc[j] < split2 ? y[j] : z[j]);
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Inference Engine's Erf and Gelu (PointwiseUnary), as in the generated kernels.
+        private static float Erf(float v) {
+            float x = abs(v);
+            float p = 0.3275911f;
+            float a1 = 0.254829592f; float a2 = -0.284496736f; float a3 = 1.421413741f;
+            float a4 = -1.453152027f; float a5 = 1.061405429f;
+            float t = 1.0f / (1.0f + p * x);
+            float t2 = t * t;
+            float t3 = t2 * t;
+            float t4 = t3 * t;
+            float t5 = t4 * t;
+            return sign(v) * (1 - (a1 * t + a2 * t2 + a3 * t3 + a4 * t4 + a5 * t5) * exp(-x * x));
+        }
+
+        private static float Gelu(float v) {
+            return (Erf(v / sqrt(2)) + 1) * v * 0.5f;
+        }
+    }
+}

@@ -130,9 +130,18 @@ namespace Doji.AI.Fusion {
 
         /// <summary>
         /// The number of times a fused layer ran its original layers because no kernel was registered for its key, or
-        /// because the backend had no kernel.
+        /// because the backend had no kernel. On the CPU, a missing kernel runs the interpreter instead.
         /// </summary>
         public static int Fallbacks { get; private set; }
+
+        /// <summary>The number of times a fused layer ran its program in the CPU interpreter.</summary>
+        public static int Interpreted { get; private set; }
+
+        /// <summary>
+        /// Whether fused layers on the CPU run their program in the interpreter even when a generated kernel is
+        /// registered. For tests and benchmarks of the interpreter; false by default.
+        /// </summary>
+        public static bool PreferInterpreter { get; set; }
 
         /// <summary>The keys that fused layers looked up and did not find, so a test can list the kernels to generate.</summary>
         public static IReadOnlyCollection<string> MissingKeys {
@@ -143,10 +152,11 @@ namespace Doji.AI.Fusion {
             }
         }
 
-        /// <summary>Sets <see cref="Fallbacks"/> to 0 and clears <see cref="MissingKeys"/>.</summary>
+        /// <summary>Sets <see cref="Fallbacks"/> and <see cref="Interpreted"/> to 0 and clears <see cref="MissingKeys"/>.</summary>
         public static void ResetCounters() {
             lock (s_Entries) {
                 Fallbacks = 0;
+                Interpreted = 0;
                 s_Missing.Clear();
             }
         }
@@ -158,6 +168,12 @@ namespace Doji.AI.Fusion {
                 }
                 s_Missing.Add(key);
                 return null;
+            }
+        }
+
+        internal static void CountInterpreted() {
+            lock (s_Entries) {
+                Interpreted++;
             }
         }
 

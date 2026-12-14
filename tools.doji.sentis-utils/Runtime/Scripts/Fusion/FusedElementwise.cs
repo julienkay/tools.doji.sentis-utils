@@ -24,6 +24,8 @@ namespace Doji.AI.Fusion {
     /// are kernel parameters, so a new size needs no new kernel.</para>
     /// <para>A group closed by a reduction over the last axis runs one row per GPU thread group (256 threads) or CPU
     /// job iteration, and computes the group's values again in each pass over the row.</para>
+    /// <para>On the CPU, a key with no generated kernel runs in <see cref="FusedInterpreter"/>, a Burst job that runs
+    /// the program as data.</para>
     /// <para>The layer is written by hand, without Inference Engine's source generator, and cannot be saved.</para>
     /// </remarks>
     internal sealed class FusedElementwise : Layer {
@@ -73,6 +75,9 @@ namespace Doji.AI.Fusion {
         private readonly ProfilerMarker _marker;
         private readonly Dictionary<string, (FusionKernels.Entry entry, ComputeFunction fn)> _kernels = new();
 
+        /// <summary>The program for the CPU interpreter, or null when it is too large.</summary>
+        private readonly FusedCode? _code;
+
         private int[] _lastSignature;
         private FusedIndexing.Launch _lastLaunch;
         private bool _lastOk;
@@ -90,6 +95,7 @@ namespace Doji.AI.Fusion {
             this.graph = graph;
             _cpuReadStart = cpuReadStart;
             _freeAfter = FreePlan(sublayers, outputs);
+            _code = FusedCode.TryCreate(program, out var code) ? code : null;
             string signature = FusionGrouping.Signature(sublayers);
             lock (s_Markers) {
                 if (!s_Markers.TryGetValue(signature, out _marker)) {
@@ -240,7 +246,13 @@ namespace Doji.AI.Fusion {
                 kernel = (launch.Length == 0 ? null : FusionKernels.Find(program.Key(launch.Modes)), null);
                 _kernels[launch.Modes] = kernel;
             }
-            if (launch.Length > 0) {
+            bool interpret = false;
+            if (launch.Length > 0 && cpu && (kernel.entry?.Cpu == null || FusionKernels.PreferInterpreter)) {
+                if (_code == null) {
+                    return false;
+                }
+                interpret = true;
+            } else if (launch.Length > 0) {
                 if (kernel.entry == null || cpu && kernel.entry.Cpu == null || gpu && kernel.entry.ShaderPath == null) {
                     return false;
                 }
@@ -264,6 +276,11 @@ namespace Doji.AI.Fusion {
             }
             if (gpu) {
                 Dispatch((GPUComputeBackend)ctx.backend, kernel.fn, reads, outputTensors, launch);
+            } else if (interpret) {
+                var code = _code.Value;
+                code.SetModes(launch.Modes);
+                Schedule((in FusedArgs args, JobHandle dependency) => FusedInterpreter.Schedule(code, args, dependency), reads, outputTensors, launch);
+                FusionKernels.CountInterpreted();
             } else {
                 Schedule(kernel.entry.Cpu, reads, outputTensors, launch);
             }

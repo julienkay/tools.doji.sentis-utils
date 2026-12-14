@@ -1,6 +1,6 @@
-# Elementwise and layout fusion (op-fusion compiler, phases 2 to 4)
+# Elementwise and layout fusion (op-fusion compiler, phases 2 to 5)
 
-`ElementwiseFusion.Apply` replaces each group of elementwise and layout layers of a model, optionally closed by a reduction over the last axis, with one `FusedElementwise` layer. The layer runs a kernel that `FusionCodegen` generated in the Editor: one pass over memory for the whole group, on the GPU (HLSL) and on the CPU (Burst). When no kernel was generated for its key, it runs its original layers. Phase 1, the census that finds the groups, is in [fusion-census.md](fusion-census.md); the plan is in the vault: `wiki/syntheses/inference-engine-op-fusion-compiler.md`.
+`ElementwiseFusion.Apply` replaces each group of elementwise and layout layers of a model, optionally closed by a reduction over the last axis, with one `FusedElementwise` layer. The layer runs a kernel that `FusionCodegen` generated in the Editor: one pass over memory for the whole group, on the GPU (HLSL) and on the CPU (Burst). When no kernel was generated for its key, the CPU runs the group's program in a Burst interpreter, and the GPU runs the original layers. Phase 1, the census that finds the groups, is in [fusion-census.md](fusion-census.md); the plan is in the vault: `wiki/syntheses/inference-engine-op-fusion-compiler.md`.
 
 Status: prototype. Not in `ModelOptimizations`, not used by any package yet.
 
@@ -80,6 +80,38 @@ Microbenchmark, 2026-12-14: 4 binary ops with `y` on 16384 x 3072 floats, then a
 - **Offsets.** When the innermost collapsed axis holds whole rows, each strided form is computed once per row and stepped by the column; otherwise per value, as in an elementwise kernel. Row kernels are never tiled.
 - **Limits.** A row of length 0 runs the layers (the layers write what a reduction of nothing gives). LogSoftmax, ReduceMax and the other reductions stay opaque. A reduction over another axis than the last (`InstanceNormalization`, GroupNorm) ends no group.
 
+## Interpreter (phase 5)
+
+On the CPU, a key with no generated kernel runs in `FusedInterpreter`: one Burst job, compiled once into the package, that runs any program as data. A model nobody generated kernels for still gets one pass over memory per group, also in a player. The GPU has no interpreter: it runs the original layers (the plan leaves an HLSL interpreter out of the prototype).
+
+Same benchmark as above, CPU, median ms (unfused, generated kernel, interpreter), 2026-12-14. The row cases and "rotate" come from a later run, after the row passes of the interpreter were vectorized:
+
+| Case | Unfused | Generated | Interpreter |
+|---|---|---|---|
+| full, 2 ops | 113.0 | 52.3 | 56.8 |
+| full, 8 ops | 451.7 | 52.4 | 68.0 |
+| full, 16 ops | 823.5 | 49.8 | 71.2 |
+| bias, 4 ops | 197.3 | 52.6 | 66.3 |
+| bias, 16 ops | 783.2 | 50.2 | 99.4 |
+| layout: transpose | 718.2 | 123.4 | 592.1 |
+| layout: slice | 314.0 | 33.1 | 40.5 |
+| layout: heads | 479.2 | 83.8 | 115.9 |
+| layout: rotate | 490.8 | 63.8 | 172.3 |
+| row: rmsnorm | 244.4 | 49.6 | 112.5 |
+| row: layernorm | 239.3 | 47.6 | 130.0 |
+| row: softmax | 235.7 | 52.6 | 147.5 |
+| row: mean | 205.1 | 24.0 | 56.7 |
+
+The interpreter is faster than the unfused layers in every case. On plain chains it stays within 1.1x to 2x of the generated kernel, because each instruction still runs as a vectorized loop over a block. It is slowest where the generated kernel gains most from knowing the layout at compile time: the transpose (no tiling, so its strided reads miss the cache) and the row kernels (2 to 3x).
+
+### How the interpreter works
+
+- **Program as data.** `FusedCode` is the program in fixed arrays: one opcode, three operands and two parameters per instruction, the Concat guards, and the modes of the launch (`F`, `S`, `B` per read and output, `R` for a reduction's result). It holds up to 192 instructions and 208 registers; a larger program runs its original layers.
+- **Blocks.** The job runs over the same blocks of 4096 values as a generated kernel. Inside a block, it works on 64 positions at a time: it reads every input into a register buffer of 64 values, then runs each instruction over the 64 values before the next one. The switch on the opcode costs once per 64 values, and each loop vectorizes. Strided offsets are computed once per position, stepped along the innermost axis.
+- **Formulas.** The same as the generated CPU kernels (`math.pow` for Pow, Inference Engine's Erf and Gelu), so the interpreter and a generated kernel give the same values.
+- **Rows.** One job iteration per row, with the passes of the generated row kernels: the first pass caches the row (up to 4096 values, on the stack) and computes the statistics four values at a time; the last pass of a norm computes only the registers that the scale and bias depend on. Longer rows compute the values again in each pass.
+- **Switch.** `FusionKernels.PreferInterpreter` runs the interpreter even when a generated kernel exists, for tests and benchmarks. `FusionKernels.Interpreted` counts its runs. The tests run every case through it (`InterpreterGivesTheValuesOfTheModel`).
+
 ## How it works
 
 Code: `Runtime/Scripts/Fusion/` (namespace `Doji.AI.Fusion`, compiled into Inference Engine's assembly like the rest of `Runtime/`), and `Editor/Fusion/FusionCodegen.cs`. Tests: `Tests/Editor/ElementwiseFusionTest.cs`, with generated kernels in `Tests/Editor/Generated/`.
@@ -87,7 +119,7 @@ Code: `Runtime/Scripts/Fusion/` (namespace `Doji.AI.Fusion`, compiled into Infer
 - **Where it lives.** The grouping (`FusionGrouping`, `OpClasses`, `TensorSizes`) moved from `Editor/Fusion/` to `Runtime/Scripts/Fusion/`, because the rewrite runs when a model loads, also in a player. The census and the code generator stay Editor only. The seam for a split is unchanged: the namespace, the two folders, and the public API (`ElementwiseFusion.Apply`, `FusionCodegen`, `FusionKernels`, `FusedArgs`).
 - **Grouping.** `ElementwiseFusion` calls `FusionGrouping.Plan` with options that accept only layers a kernel can run (`FusedProgram.Supports`): the ops of `FusedOp` on floats (Add, Sub, Mul, Div, Pow, Min, Max, the unary math ops and activations, `ScalarMad`, `HardTanh`, `Clip`) and the layout layers of the layout section, at most 16 reads and 8 outputs (Direct3D 11 allows 8 writable buffers). The closing reductions of the row section join too. Other elementwise layers and reductions count as opaque. Without input shapes, a layer joins only where shape inference proves its input has its output's shape (same fixed or named dynamic sizes); pass concrete shapes for models with unnamed dynamic sizes.
 - **Program and key.** `FusedProgram` turns a group into instructions over registers: bound inputs first, then one register per instruction. A float constant with one value becomes a `Const` instruction, so the kernel binds no buffer for it. The canonical text holds the version (`e3`), the number of reads and their Concat guards, the instructions with their parameters as exact float bits, the closing reduction or `-`, and the output registers. The kernel key adds the modes (see the layout section): one letter per read, `F` (one value per output value, read at i), `S` (one value) or `B` (a base plus strides), then one per output (`R` for the reduction's result), and `/T` for a tiled kernel. Sizes and strides are kernel parameters, so a new size needs no new kernel, only a new mode pattern does. Codegen and the load-time rewrite compute the same key.
-- **The layer.** `FusedElementwise` holds its original layers, as `ZeroCopyView` does. At each run it computes the index plan (`FusedIndexing`, see the layout section), picks the modes, and looks the key up in `FusionKernels`. With no kernel, another backend (GPUPixel), or shapes it cannot run, it runs the original layers and frees their intermediate tensors after their last reader; `FusionKernels.Fallbacks` and `MissingKeys` count these. Strided reads and writes go through the output shape collapsed to the fewest axes: axes of size 1 drop, and neighbor axes merge where every form reads both contiguously or not at all. The layer cannot be saved.
+- **The layer.** `FusedElementwise` holds its original layers, as `ZeroCopyView` does. At each run it computes the index plan (`FusedIndexing`, see the layout section), picks the modes, and looks the key up in `FusionKernels`. With no kernel on the CPU, it runs the interpreter. With no kernel on the GPU, another backend (GPUPixel), or shapes it cannot run, it runs the original layers and frees their intermediate tensors after their last reader; `FusionKernels.Fallbacks` and `MissingKeys` count these. Strided reads and writes go through the output shape collapsed to the fewest axes: axes of size 1 drop, and neighbor axes merge where every form reads both contiguously or not at all. The layer cannot be saved.
 - **Kernels.** GPU: one thread per output value (one group per row for a row kernel), 256 per group, groups split over two axes, as the hand-fused elementwise layers do. CPU: an `IJobParallelFor` over blocks of 4096 values; it waits on the job fences of its inputs and outputs and sets its own, as Inference Engine's jobs do. The formulas are copied from Inference Engine 2.6.1's own kernels (`PointwiseUnary`, `Broadcast`, `Tensor.cginc`, `BurstCPU.Jobs.*`): Pow is `SignedPow` on the GPU and `math.pow` on the CPU, as there.
 - **Rewrite.** The fused layer replaces its group, and the layers are sorted again (Kahn's algorithm, ties by old position), because a group's output can be read by a layer between two members.
 
@@ -106,9 +138,16 @@ FusionCodegen.Write(keys, "Crisp", "Packages/tools.doji.crisp/Runtime/Fusion", "
 
 ## Next
 
-- A GroupNorm reduction for the VAE (rows that are not the last axis), and elementwise layers after a norm (the scale and shift of `GatedAddRMSNorm`, `NormEpilogue`).
-- The norms read their scale per value in the last pass; keeping it in groupshared memory may close the gap to Softmax.
-- Whole-model runs on the SeedVR2 DiT and VAE and Crisp's image ops, and generated kernels against `Fused.BiasGeluTanh` and the other hand-fused layers.
+- Phase 6: whole-model runs on the SeedVR2 DiT and VAE and Crisp's image ops, and generated kernels against `Fused.BiasGeluTanh` and the other hand-fused layers.
 - A model with unnamed dynamic sizes (`-1`) fuses only with input shapes: shape inference cannot prove two unknown sizes equal, and layout layers join only with known sizes.
-- The CPU transpose runs at about half the speed of a plain chain; a tile that stages the transposed reads in a small buffer may close the gap.
-- The grouping does not know which layouts the index math can write: a group that always fails the plan runs its layers every time. Count such groups in the census of the target models.
+
+## Open items
+
+Questions the measurements of phases 3 to 5 left open, to address after phase 6:
+
+- **GPU norms slower than Softmax.** On Direct3D 11 the RMSNorm and LayerNorm row kernels take 0.3 to 0.4 ms more than Softmax on the same rows. Suspected cause: the last pass reads the scale (and bias) per value; keeping them in groupshared memory, or reading them as a row of the scale tensor, may close the gap.
+- **LayerNorm on Direct3D 12.** It takes about 3.07 ms there against 2.47 ms on Direct3D 11, in every round, while the other row kernels differ by 0.1 to 0.3 ms. Not explained yet.
+- **CPU transpose.** The generated tiled transpose runs at about half the speed of a plain chain, and the interpreter (not tiled) at a fifth of the generated kernel. A tile that stages the transposed reads in a small buffer may close both gaps.
+- **Interpreter rows.** The interpreter's row kernels take 2 to 3x the generated ones. The statistics and the last pass are the cost; fusing the last pass's instructions per block may help.
+- **Missing reductions and epilogues.** GroupNorm (rows that are not the last axis, for the VAE), LogSoftmax and ReduceMax are not supported, nor elementwise layers after a norm (the scale and shift of `GatedAddRMSNorm`, `NormEpilogue`).
+- **Groups that always fail the plan.** The grouping does not know which layouts the index math can write: a group that always fails the plan runs its layers every time. Count such groups in the census of the target models.
