@@ -73,6 +73,33 @@ namespace Doji.AI.Fusion {
         /// <summary>For a tiled kernel: the number of tiles.</summary>
         public int Tiles;
 
+        /// <summary>
+        /// For a tiled kernel: 1 when the job iterations walk the tiles along <see cref="TileAxis"/> first, 0 when
+        /// along the innermost axis first. Consecutive tiles of a thread then continue the rows of the forms that are
+        /// contiguous along that axis, so the prefetcher sees streams: <see cref="ChooseTileOrder"/> picks the axis
+        /// more forms are contiguous along.
+        /// </summary>
+        public int TileOrder;
+
+        /// <summary>
+        /// The <see cref="TileOrder"/> for forms with <paramref name="strides"/> (null for a form not used): 1 when
+        /// more forms step by 1 along axis <paramref name="tileAxis"/> than along the innermost axis.
+        /// </summary>
+        public static int ChooseTileOrder(int[][] strides, int rank, int tileAxis) {
+            int inner = 0, across = 0;
+            foreach (var s in strides) {
+                if (s == null) {
+                    continue;
+                }
+                if (s[rank - 1] == 1) {
+                    inner++;
+                } else if (s[tileAxis] == 1) {
+                    across++;
+                }
+            }
+            return across > inner ? 1 : 0;
+        }
+
         /// <summary>For a row kernel: the values of one row, the last axis of the reduction's input.</summary>
         public int RowLength;
 

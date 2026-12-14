@@ -401,6 +401,7 @@ namespace Doji.AI.Fusion {
             };
             if (launch.TileAxis >= 0) {
                 args.Tiles = FusedIndexing.Tiles(launch, FusedArgs.Tile);
+                args.TileOrder = FusedArgs.ChooseTileOrder(launch.Strides, launch.Rank, launch.TileAxis);
             }
             for (int a = 0; a < launch.Rank; a++) {
                 args.Dims[a] = launch.Dims[a];

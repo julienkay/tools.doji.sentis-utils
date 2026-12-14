@@ -240,10 +240,18 @@ namespace Doji.AI.Fusion {
             int dA = a.Dims[last], dB = a.Dims[tb];
             int tilesA = (dA + FusedArgs.Tile - 1) / FusedArgs.Tile, tilesB = (dB + FusedArgs.Tile - 1) / FusedArgs.Tile;
             int rest = index;
-            int xA0 = rest % tilesA * FusedArgs.Tile;
-            rest /= tilesA;
-            int xB0 = rest % tilesB * FusedArgs.Tile;
-            rest /= tilesB;
+            int xA0, xB0;
+            if (a.TileOrder != 0) {
+                xB0 = rest % tilesB * FusedArgs.Tile;
+                rest /= tilesB;
+                xA0 = rest % tilesA * FusedArgs.Tile;
+                rest /= tilesA;
+            } else {
+                xA0 = rest % tilesA * FusedArgs.Tile;
+                rest /= tilesA;
+                xB0 = rest % tilesB * FusedArgs.Tile;
+                rest /= tilesB;
+            }
             int nA = min(FusedArgs.Tile, dA - xA0), nB = min(FusedArgs.Tile, dB - xB0);
             int i0 = 0, cB = 0, c = 1;
             for (int ax = last; ax >= 0; ax--) {

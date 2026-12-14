@@ -326,8 +326,14 @@ namespace Doji.AI.Fusion {
                     sb.Append("                int dA = a.Dims[last], dB = a.Dims[tb];\n");
                     sb.Append("                int tilesA = (dA + FusedArgs.Tile - 1) / FusedArgs.Tile, tilesB = (dB + FusedArgs.Tile - 1) / FusedArgs.Tile;\n");
                     sb.Append("                int rest = block;\n");
-                    sb.Append("                int xA0 = rest % tilesA * FusedArgs.Tile;\n                rest /= tilesA;\n");
-                    sb.Append("                int xB0 = rest % tilesB * FusedArgs.Tile;\n                rest /= tilesB;\n");
+                    sb.Append("                int xA0, xB0;\n");
+                    sb.Append("                if (a.TileOrder != 0) {\n");
+                    sb.Append("                    xB0 = rest % tilesB * FusedArgs.Tile;\n                    rest /= tilesB;\n");
+                    sb.Append("                    xA0 = rest % tilesA * FusedArgs.Tile;\n                    rest /= tilesA;\n");
+                    sb.Append("                } else {\n");
+                    sb.Append("                    xA0 = rest % tilesA * FusedArgs.Tile;\n                    rest /= tilesA;\n");
+                    sb.Append("                    xB0 = rest % tilesB * FusedArgs.Tile;\n                    rest /= tilesB;\n");
+                    sb.Append("                }\n");
                     sb.Append("                int nA = min(FusedArgs.Tile, dA - xA0), nB = min(FusedArgs.Tile, dB - xB0);\n");
                     sb.Append("                int i0 = 0, cB = 0, c = 1;\n");
                     var forms = stridedReads.Select(m => ($"o{m}", $"t{m}", $"u{m}", m))
