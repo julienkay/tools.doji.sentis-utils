@@ -708,14 +708,36 @@ namespace Doji.AI.Editor.Tests {
                 }
                 int t0 = a.Strides[0 * FusedArgs.MaxRank + last], u0 = a.Strides[0 * FusedArgs.MaxRank + tb];
                 int t1 = a.Strides[1 * FusedArgs.MaxRank + last], u1 = a.Strides[1 * FusedArgs.MaxRank + tb];
+                float* st0 = stackalloc float[FusedArgs.Tile * FusedArgs.Tile];
+                bool g0 = t0 != 1 && u0 == 1;
+                int k0 = g0 ? 1 : t0;
+                if (g0) {
+                    for (int t = 0; t < nA; t++) {
+                        float* src = x0 + o0 + t * t0;
+                        for (int b = 0; b < nB; b++) {
+                            st0[b * FusedArgs.Tile + t] = src[b];
+                        }
+                    }
+                }
+                float* st1 = stackalloc float[FusedArgs.Tile * FusedArgs.Tile];
+                bool g1 = t1 != 1 && u1 == 1;
+                int k1 = g1 ? 1 : t1;
+                if (g1) {
+                    for (int t = 0; t < nA; t++) {
+                        float* src = x1 + o1 + t * t1;
+                        for (int b = 0; b < nB; b++) {
+                            st1[b * FusedArgs.Tile + t] = src[b];
+                        }
+                    }
+                }
                 for (int b = 0; b < nB; b++) {
                     int ib = i0 + b * cB;
-                    float* p0 = x0 + o0 + b * u0;
-                    float* p1 = x1 + o1 + b * u1;
+                    float* p0 = g0 ? st0 + b * FusedArgs.Tile : x0 + o0 + b * u0;
+                    float* p1 = g1 ? st1 + b * FusedArgs.Tile : x1 + o1 + b * u1;
                     for (int t = 0; t < nA; t++) {
                         int i = ib + t;
-                        float r0 = p0[t * t0];
-                        float r1 = p1[t * t1];
+                        float r0 = p0[t * k0];
+                        float r1 = p1[t * k1];
                         float r2 = exp(r0);
                         float r3 = r2 + r1;
                         y0[i] = r3;
@@ -1478,14 +1500,36 @@ namespace Doji.AI.Editor.Tests {
                 }
                 int t0 = a.Strides[0 * FusedArgs.MaxRank + last], u0 = a.Strides[0 * FusedArgs.MaxRank + tb];
                 int t1 = a.Strides[1 * FusedArgs.MaxRank + last], u1 = a.Strides[1 * FusedArgs.MaxRank + tb];
+                float* st0 = stackalloc float[FusedArgs.Tile * FusedArgs.Tile];
+                bool g0 = t0 != 1 && u0 == 1;
+                int k0 = g0 ? 1 : t0;
+                if (g0) {
+                    for (int t = 0; t < nA; t++) {
+                        float* src = x0 + o0 + t * t0;
+                        for (int b = 0; b < nB; b++) {
+                            st0[b * FusedArgs.Tile + t] = src[b];
+                        }
+                    }
+                }
+                float* st1 = stackalloc float[FusedArgs.Tile * FusedArgs.Tile];
+                bool g1 = t1 != 1 && u1 == 1;
+                int k1 = g1 ? 1 : t1;
+                if (g1) {
+                    for (int t = 0; t < nA; t++) {
+                        float* src = x1 + o1 + t * t1;
+                        for (int b = 0; b < nB; b++) {
+                            st1[b * FusedArgs.Tile + t] = src[b];
+                        }
+                    }
+                }
                 for (int b = 0; b < nB; b++) {
                     int ib = i0 + b * cB;
-                    float* p0 = x0 + o0 + b * u0;
-                    float* p1 = x1 + o1 + b * u1;
+                    float* p0 = g0 ? st0 + b * FusedArgs.Tile : x0 + o0 + b * u0;
+                    float* p1 = g1 ? st1 + b * FusedArgs.Tile : x1 + o1 + b * u1;
                     for (int t = 0; t < nA; t++) {
                         int i = ib + t;
-                        float r0 = p0[t * t0];
-                        float r1 = p1[t * t1];
+                        float r0 = p0[t * k0];
+                        float r1 = p1[t * k1];
                         float r2 = x2[i];
                         float r3 = r0 * r1;
                         float r4 = r3 + r2;

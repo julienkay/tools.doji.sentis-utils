@@ -139,6 +139,9 @@ namespace Doji.AI.Fusion {
             if (code.RowKind != (int)FusedReduction.None) {
                 return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
             }
+            if (FusedInterpreterJob.UseTiles(args)) {
+                return job.Schedule(args.Tiles, 1, dependency);
+            }
             return job.Schedule(args.Blocks, 1, dependency);
         }
     }
@@ -160,7 +163,9 @@ namespace Doji.AI.Fusion {
             var regs = (float*)UnsafeUtility.Malloc(registers * Width * sizeof(float), 16, Allocator.Persistent);
             int* q = stackalloc int[FusedProgram.MaxConcats * Width];
             int* off = stackalloc int[Width];
-            if (code.RowKind == (int)FusedReduction.None) {
+            if (code.RowKind == (int)FusedReduction.None && UseTiles(a)) {
+                Tile(index, regs, q, off);
+            } else if (code.RowKind == (int)FusedReduction.None) {
                 int start = index * FusedArgs.Block;
                 int end = min(start + FusedArgs.Block, a.Length);
                 for (int s = start; s < end; s += Width) {
@@ -172,6 +177,54 @@ namespace Doji.AI.Fusion {
                 Row(index, regs, q, off);
             }
             UnsafeUtility.Free(regs, Allocator.Persistent);
+        }
+
+        /// <summary>
+        /// Whether a launch runs by tiles: when it is tiled and its innermost axis fills a block. With a shorter axis,
+        /// each row of a tile would be a block of a few positions, and the cost per block would dominate.
+        /// </summary>
+        public static bool UseTiles(in FusedArgs args) => args.TileAxis >= 0 && args.Rank > 0 && args.Dims[args.Rank - 1] >= Width;
+
+        /// <summary>
+        /// One tile of <see cref="FusedArgs.Tile"/> x <see cref="FusedArgs.Tile"/> positions over the innermost axis
+        /// and <see cref="FusedArgs.TileAxis"/>, as the generated tiled kernels walk it: each row of the tile is a run
+        /// of positions along the innermost axis, and a read that is contiguous along the tile axis (a transpose)
+        /// finds the next row's values in the cache lines of the row before.
+        /// </summary>
+        private void Tile(int index, float* regs, int* q, int* off) {
+            int last = a.Rank - 1, tb = a.TileAxis;
+            int dA = a.Dims[last], dB = a.Dims[tb];
+            int tilesA = (dA + FusedArgs.Tile - 1) / FusedArgs.Tile, tilesB = (dB + FusedArgs.Tile - 1) / FusedArgs.Tile;
+            int rest = index;
+            int xA0 = rest % tilesA * FusedArgs.Tile;
+            rest /= tilesA;
+            int xB0 = rest % tilesB * FusedArgs.Tile;
+            rest /= tilesB;
+            int nA = min(FusedArgs.Tile, dA - xA0), nB = min(FusedArgs.Tile, dB - xB0);
+            int i0 = 0, cB = 0, c = 1;
+            for (int ax = last; ax >= 0; ax--) {
+                int d = a.Dims[ax];
+                int x;
+                if (ax == last) {
+                    x = xA0;
+                } else if (ax == tb) {
+                    x = xB0;
+                    cB = c;
+                } else {
+                    x = rest % d;
+                    rest /= d;
+                }
+                i0 += x * c;
+                c *= d;
+            }
+            for (int b = 0; b < nB; b++) {
+                int ib = i0 + b * cB;
+                for (int t = 0; t < nA; t += Width) {
+                    int n = min(Width, nA - t);
+                    Evaluate(ib + t, n, regs, q, off, 0, code.InstructionCount);
+                    Write(ib + t, n, regs, off, false);
+                }
+            }
         }
 
         /// <summary>The offsets of form <paramref name="slot"/> at positions s to s + n - 1, stepping along the innermost axis.</summary>

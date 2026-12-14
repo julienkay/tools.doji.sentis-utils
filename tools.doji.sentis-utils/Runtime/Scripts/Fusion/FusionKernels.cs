@@ -53,7 +53,7 @@ namespace Doji.AI.Fusion {
         public fixed int Splits[2 * FusedProgram.MaxConcats];
 
         /// <summary>The side of a tile of a tiled kernel, in values.</summary>
-        public const int Tile = 32;
+        public const int Tile = 64;
 
         /// <summary>
         /// For a tiled kernel: the axis of <see cref="Dims"/> that tiles go along with the innermost axis. Each job

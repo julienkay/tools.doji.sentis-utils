@@ -313,13 +313,32 @@ namespace Doji.AI.Fusion {
                     for (int q = 0; q < concatCount; q++) {
                         sb.Append($"                int CL{q} = a.Splits[{2 * q}], CM{q} = a.Splits[{2 * q + 1}];\n");
                     }
+                    // A read or write contiguous along TileAxis but not along the innermost axis (a transpose) goes
+                    // through a tile on the stack, so the inner loop steps by 1 and Burst vectorizes it. A guarded read
+                    // reads in place: outside its Concat input it would read outside its tensor.
+                    foreach (int m in stridedReads) {
+                        sb.Append($"                float* st{m} = stackalloc float[FusedArgs.Tile * FusedArgs.Tile];\n");
+                        sb.Append(Guard(program, m) == null ? $"                bool g{m} = t{m} != 1 && u{m} == 1;\n" : $"                bool g{m} = false;\n");
+                        sb.Append($"                int k{m} = g{m} ? 1 : t{m};\n");
+                        sb.Append($"                if (g{m}) {{\n");
+                        sb.Append($"                    for (int t = 0; t < nA; t++) {{\n");
+                        sb.Append($"                        float* src = x{m} + o{m} + t * t{m};\n");
+                        sb.Append($"                        for (int b = 0; b < nB; b++) {{\n");
+                        sb.Append($"                            st{m}[b * FusedArgs.Tile + t] = src[b];\n");
+                        sb.Append("                        }\n                    }\n                }\n");
+                    }
+                    foreach (int j in stridedOutputs) {
+                        sb.Append($"                float* stw{j} = stackalloc float[FusedArgs.Tile * FusedArgs.Tile];\n");
+                        sb.Append($"                bool gw{j} = tw{j} != 1 && uw{j} == 1;\n");
+                        sb.Append($"                int kw{j} = gw{j} ? 1 : tw{j};\n");
+                    }
                     sb.Append("                for (int b = 0; b < nB; b++) {\n");
                     sb.Append("                    int ib = i0 + b * cB;\n");
                     foreach (int m in stridedReads) {
-                        sb.Append($"                    float* p{m} = x{m} + o{m} + b * u{m};\n");
+                        sb.Append($"                    float* p{m} = g{m} ? st{m} + b * FusedArgs.Tile : x{m} + o{m} + b * u{m};\n");
                     }
                     foreach (int j in stridedOutputs) {
-                        sb.Append($"                    float* pw{j} = y{j} + ow{j} + b * uw{j};\n");
+                        sb.Append($"                    float* pw{j} = gw{j} ? stw{j} + b * FusedArgs.Tile : y{j} + ow{j} + b * uw{j};\n");
                     }
                     for (int q = 0; q < concatCount; q++) {
                         sb.Append($"                    int qs{q} = oq{q} + b * uq{q};\n");
@@ -370,7 +389,7 @@ namespace Doji.AI.Fusion {
                     string value = ReadMode(k, m) switch {
                         'F' => $"x{m}[i]",
                         'S' => guard == null ? $"s{m}" : $"x{m}[a.Base[{m}]]",
-                        _ => $"p{m}[t * t{m}]",
+                        _ => tiled ? $"p{m}[t * k{m}]" : $"p{m}[t * t{m}]",
                     };
                     sb.Append(guard == null ? $"{indent}float r{m} = {value};\n" : $"{indent}float r{m} = ({guard}) ? {value} : 0.0f;\n");
                 }
@@ -380,7 +399,7 @@ namespace Doji.AI.Fusion {
                     sb.Append(indent).Append(line.TrimStart()).Append('\n');
                 }
                 for (int j = 0; j < program.Outputs.Count; j++) {
-                    string target = OutputMode(k, j) == 'F' ? $"y{j}[i]" : $"pw{j}[t * tw{j}]";
+                    string target = OutputMode(k, j) == 'F' ? $"y{j}[i]" : tiled ? $"pw{j}[t * kw{j}]" : $"pw{j}[t * tw{j}]";
                     sb.Append($"{indent}{target} = r{program.Outputs[j]};\n");
                 }
                 if (spans) {
@@ -388,7 +407,19 @@ namespace Doji.AI.Fusion {
                 } else if (tiled) {
                     sb.Append("                    }\n");
                 }
-                sb.Append("                }\n            }\n        }\n");
+                sb.Append("                }\n");
+                if (tiled) {
+                    // Write the staged tiles of the outputs.
+                    foreach (int j in stridedOutputs) {
+                        sb.Append($"                if (gw{j}) {{\n");
+                        sb.Append($"                    for (int t = 0; t < nA; t++) {{\n");
+                        sb.Append($"                        float* dst = y{j} + ow{j} + t * tw{j};\n");
+                        sb.Append($"                        for (int b = 0; b < nB; b++) {{\n");
+                        sb.Append($"                            dst[b] = stw{j}[b * FusedArgs.Tile + t];\n");
+                        sb.Append("                        }\n                    }\n                }\n");
+                    }
+                }
+                sb.Append("            }\n        }\n");
             }
             sb.Append("    }\n}\n");
             return sb.ToString();

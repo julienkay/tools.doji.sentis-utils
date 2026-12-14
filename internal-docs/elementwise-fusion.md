@@ -41,6 +41,7 @@ Microbenchmark, 2026-12-14: 4 binary ops with `y` on 16384 x 3072 floats, then l
 - **Layout layers cost no pass of their own.** The fused kernels move x, y, z and the output once: 805 MB (403 MB for the Narrow, which reads only half of x and y) in 2.6 to 3.3 ms, 250 to 310 GB/s, near the copy ceiling. Unfused, the Transpose, Reshape, Narrow and Concat each copy.
 - **A transpose of the innermost axis needs tiles.** The first version ran one thread per output value in order, so the transposed reads of x and y stepped 3072 floats between neighbor threads: 30.1 ms on D3D11, twice the unfused time, and 545 ms on the CPU. The tiled variant (below) brought it to 3.26 ms and 115 ms. A transpose that keeps the innermost axis (the heads case, 64 values in a row) needs no tiles.
 - **CPU.** The fused CPU kernels run at 7 to 13 GB/s against 12.5 GB/s for a plain chain. The heads case walks spans of 64 values only, and the transpose touches a new cache line per row of a tile.
+- **CPU transpose, later.** Tiles of 64 x 64 (32 before), and a read or write that is contiguous along the tile axis but not along the innermost axis goes through a tile on the stack, so the inner loop steps by 1: the transpose case went from 115 to 97 to 101 ms (two runs; 109 ms with the larger tile alone). The interpreter now walks the same tiles when the innermost axis fills one of its blocks (64 values): 550 to 135 ms. With a shorter innermost axis (Crisp's UnpackTile, 3 channels) tiles made it 4x slower, so it keeps its blocks there.
 - **Values.** Maximum absolute difference fused against unfused: 0 in every layout case, CPU and GPU.
 
 ### How layouts become index math
@@ -192,9 +193,9 @@ FusionCodegen.Write(keys, "Crisp", "Packages/tools.doji.crisp/Runtime/Fusion", "
 
 Questions the measurements of phases 3 to 6 left open:
 
-- **GPU norms slower than Softmax.** On Direct3D 11 the RMSNorm and LayerNorm row kernels take 0.3 to 0.4 ms more than Softmax on the same rows. Suspected cause: the last pass reads the scale (and bias) per value; keeping them in groupshared memory, or reading them as a row of the scale tensor, may close the gap.
-- **LayerNorm on Direct3D 12.** It takes about 3.07 ms there against 2.47 ms on Direct3D 11, in every round, while the other row kernels differ by 0.1 to 0.3 ms. Not explained yet.
-- **CPU transpose.** The generated tiled transpose runs at about half the speed of a plain chain, and the interpreter (not tiled) at a fifth of the generated kernel. A tile that stages the transposed reads in a small buffer may close both gaps.
+- **GPU norms slower than Softmax.** The RMSNorm and LayerNorm row kernels take 0.3 to 0.7 ms more than Softmax on the same rows. Not the reads of the last pass: a version that emits only the scale and bias reads there (the rest of the chain is dead code in that pass) ran as fast as before, on D3D12 2.42 to 2.46 ms (RMSNorm) and 2.70 to 2.72 ms (LayerNorm) for both, so the shader compilers already drop them. Not tried: the scale and bias in groupshared memory, or a multiply by 1 / den instead of the division.
+- **LayerNorm on Direct3D 12.** It took 3.07 ms in phase 4; later runs (same kernel) gave 2.70 to 2.82 ms against about 2.50 ms on D3D11. Part of the gap was run-to-run variance.
+- **CPU transpose.** The generated tiled transpose runs at about 8 GB/s against 12.5 GB/s for a plain chain, after the staged tiles (see the layout section). The rest is likely the strided rows of the tile (a page per row) and the prefetcher.
 - **Interpreter rows.** The interpreter's row kernels take 2 to 3x the generated ones. The statistics and the last pass are the cost; fusing the last pass's instructions per block may help.
 - **Reductions over other axes.** GroupNorm and InstanceNormalization (rows that are not the last axis, for the VAE) and the box downsample of Crisp (a `ReduceMean` over axes 1 and 3) are not supported.
 - **Crisp image operations.** The compiled graphs take 4x Crisp's hand-written jobs: the Gathers stay passes of their own, and the box downsample reduces axes that are not the last.
