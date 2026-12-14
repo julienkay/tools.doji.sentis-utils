@@ -465,8 +465,10 @@ namespace Doji.AI.Fusion {
                         if (output < 0) {
                             continue;
                         }
-                        bool written = _graph.IsOutput(output) || !_readers.TryGetValue(output, out var readers) ||
-                            readers.Any(r => !members.Contains(r.node)) || ReadOnCpuOnly(output);
+                        // A reader outside the set needs the tensor, a Shape or other CPU read included.
+                        bool written = _graph.IsOutput(output) || !_readers.ContainsKey(output) ||
+                            (_dependents.TryGetValue(output, out var readers) && readers.Any(r => !members.Contains(r))) ||
+                            ReadOnCpuOnly(output);
                         if (written) {
                             outputs.Add(output);
                         }

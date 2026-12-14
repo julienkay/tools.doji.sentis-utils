@@ -134,7 +134,7 @@ namespace Doji.AI.Fusion {
     internal sealed class FusedProgram {
 
         /// <summary>The version of the text format. Change it when the meaning of an instruction changes.</summary>
-        public const string Version = "e4";
+        public const string Version = "e5";
 
         /// <summary>The most Concat instructions of one program.</summary>
         public const int MaxConcats = 8;
@@ -213,6 +213,13 @@ namespace Doji.AI.Fusion {
 
         /// <summary>Whether the program ends with a row reduction.</summary>
         public bool HasRow => Row.Kind != FusedReduction.None;
+
+        /// <summary>
+        /// Whether the GPU kernel can split a long row over many thread groups: the row normalizations, whose
+        /// statistics are sums that add up from parts. Such a kernel runs in two dispatches: partial sums per chunk,
+        /// then the values of each chunk.
+        /// </summary>
+        public bool SplitsRows => Row.Kind is FusedReduction.RMSNorm or FusedReduction.LayerNorm or FusedReduction.InstanceNorm;
 
         /// <summary>The number of Concat instructions.</summary>
         public int ConcatCount => Instructions.Count(i => i.IsConcat);

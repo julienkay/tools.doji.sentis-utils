@@ -115,6 +115,10 @@ namespace Doji.AI.Fusion {
             if (kernels.Any(IsRow)) {
                 sb.Append("uint RowLength, Rows;\nfloat Epsilon;\n\n");
             }
+            if (kernels.Any(k => k.program.SplitsRows)) {
+                sb.Append("// Split rows: the chunks of each row, and the partial sums of each chunk.\n");
+                sb.Append("uint Chunks, ChunkLength, Phase;\nRWStructuredBuffer<float> FusedPartials;\n\n");
+            }
             sb.Append(HlslHelpers);
             if (kernels.Any(IsRow)) {
                 sb.Append(HlslRowHelpers);
@@ -563,6 +567,11 @@ namespace Doji.AI.Fusion {
             var row = program.Row;
             int jr = RowOutput(program);
             string x = $"r{row.Input}";
+            if (program.SplitsRows) {
+                sb.Append("    if (Chunks > 1)\n    {\n");
+                AppendIndented(sb, SplitRowHlsl(k), "        ");
+                sb.Append("    }\n");
+            }
             sb.Append("    uint row = group.y * GroupsX + group.x;\n");
             sb.Append("    if (row >= Rows)\n        return;\n");
             sb.Append("    uint t = thread.x;\n    uint start = row * RowLength;\n    float n = (float)RowLength;\n");
@@ -655,6 +664,61 @@ namespace Doji.AI.Fusion {
                 default:
                     throw new NotSupportedException(row.Kind.ToString());
             }
+        }
+
+        /// <summary>
+        /// HLSL of a row normalization split over many groups, for a few long rows: one group per chunk of
+        /// <c>ChunkLength</c> values of a row. Phase 0 computes the values of the chunk, writes the outputs of the first
+        /// pass and the chunk's sums to <c>FusedPartials</c>. Phase 1 adds up the sums of the row, then computes the
+        /// values of the chunk again and writes the normalized values and the epilogue.
+        /// </summary>
+        private static string SplitRowHlsl((string key, string hash, FusedProgram program, string modes) k) {
+            var program = k.program;
+            var row = program.Row;
+            int jr = RowOutput(program);
+            string x = $"r{row.Input}";
+            bool rms = row.Kind == FusedReduction.RMSNorm;
+            string body = HlslPosition(k);
+            var sb = new StringBuilder();
+            sb.Append("uint g = group.y * GroupsX + group.x;\nif (g >= Rows * Chunks)\n    return;\n");
+            sb.Append("uint row = g / Chunks, chunk = g % Chunks;\n");
+            sb.Append("uint t = thread.x;\nuint start = row * RowLength;\nfloat n = (float)RowLength;\n");
+            sb.Append("uint c0 = chunk * ChunkLength, c1 = min(RowLength, c0 + ChunkLength);\n");
+            sb.Append(HlslRowStart(k));
+            sb.Append("if (Phase == 0)\n{\n    float acc = 0.0f, acc2 = 0.0f;\n");
+            sb.Append("    for (uint c = c0 + t; c < c1; c += 256)\n    {\n        uint i = start + c;\n");
+            AppendIndented(sb, body, "        ");
+            for (int j = 0; j < program.Outputs.Count; j++) {
+                if (j != jr && program.Outputs[j] < program.ReductionRegister) {
+                    string index = OutputMode(k, j) == 'F' ? "i" : $"w{j}";
+                    sb.Append($"        O{j}[{index}] = r{program.Outputs[j]};\n");
+                }
+            }
+            sb.Append($"        float v = {x};\n");
+            sb.Append(rms ? "        acc += v * v;\n" : "        acc += v;\n        acc2 += v * v;\n");
+            sb.Append("    }\n    acc = FusedGroupSum(acc, t);\n");
+            if (!rms) {
+                sb.Append("    acc2 = FusedGroupSum(acc2, t);\n");
+            }
+            sb.Append("    if (t == 0)\n    {\n        FusedPartials[g * 2] = acc;\n        FusedPartials[g * 2 + 1] = acc2;\n    }\n    return;\n}\n");
+            sb.Append("float p = 0.0f, p2 = 0.0f;\n");
+            sb.Append("for (uint q = t; q < Chunks; q += 256)\n{\n    p += FusedPartials[(row * Chunks + q) * 2];\n    p2 += FusedPartials[(row * Chunks + q) * 2 + 1];\n}\n");
+            sb.Append("p = FusedGroupSum(p, t);\n");
+            string tail;
+            if (rms) {
+                sb.Append("float den = sqrt(p / n + Epsilon);\n");
+                tail = StoreRow(k, $"r{row.Scale} * (v / den)", true);
+            } else {
+                sb.Append("p2 = FusedGroupSum(p2, t);\n");
+                sb.Append("float mean = p / n;\nfloat variance = p2 / n - mean * mean;\nfloat den = sqrt(variance + Epsilon);\n");
+                tail = StoreRow(k, $"r{row.Scale} * ((v - mean) / den) + r{row.Bias}", true);
+            }
+            sb.Append("for (uint c = c0 + t; c < c1; c += 256)\n{\n    uint i = start + c;\n");
+            AppendIndented(sb, body, "    ");
+            sb.Append($"    float v = {x};\n");
+            AppendIndented(sb, tail, "    ");
+            sb.Append("}\nreturn;\n");
+            return sb.ToString();
         }
 
         private const string HlslRowHelpers = @"

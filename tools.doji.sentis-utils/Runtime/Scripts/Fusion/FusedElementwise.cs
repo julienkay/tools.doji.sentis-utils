@@ -45,6 +45,17 @@ namespace Doji.AI.Fusion {
         private static readonly int s_RowLengthID = Shader.PropertyToID("RowLength");
         private static readonly int s_RowsID = Shader.PropertyToID("Rows");
         private static readonly int s_EpsilonID = Shader.PropertyToID("Epsilon");
+        private static readonly int s_ChunksID = Shader.PropertyToID("Chunks");
+        private static readonly int s_ChunkLengthID = Shader.PropertyToID("ChunkLength");
+        private static readonly int s_PhaseID = Shader.PropertyToID("Phase");
+        private static readonly int s_PartialsID = Shader.PropertyToID("FusedPartials");
+
+        /// <summary>
+        /// The values per thread group of a split row: a row normalization whose rows are longer splits them into
+        /// chunks of this length on the GPU (see <see cref="FusedProgram.SplitsRows"/>). Such a row does not fit the
+        /// kernel's groupshared cache, so the kernel reads it twice either way.
+        /// </summary>
+        private const int SplitChunk = 4096;
         private static readonly int[] s_InputIDs = Ids("X", FusedArgs.MaxInputs);
         private static readonly int[] s_StrideIDs = Ids("S", FusedArgs.MaxInputs);
         private static readonly int[] s_BaseIDs = Ids("B", FusedArgs.MaxInputs);
@@ -284,7 +295,7 @@ namespace Doji.AI.Fusion {
                 return true;
             }
             if (gpu) {
-                Dispatch((GPUComputeBackend)ctx.backend, kernel.fn, reads, outputTensors, launch);
+                Dispatch(ctx, (GPUComputeBackend)ctx.backend, kernel.fn, reads, outputTensors, launch);
             } else if (interpret) {
                 var code = _code.Value;
                 code.SetModes(launch.Modes);
@@ -296,11 +307,13 @@ namespace Doji.AI.Fusion {
             return true;
         }
 
-        private void Dispatch(GPUComputeBackend backend, ComputeFunction fn, Tensor<float>[] reads, Tensor<float>[] outputTensors, FusedIndexing.Launch launch) {
+        private void Dispatch(ExecutionContext ctx, GPUComputeBackend backend, ComputeFunction fn, Tensor<float>[] reads, Tensor<float>[] outputTensors,
+            FusedIndexing.Launch launch) {
             var cb = backend.GetCommandBuffer();
             bool tiled = launch.TileAxis >= 0;
             bool rows = program.HasRow;
-            int groups = rows ? launch.Rows : tiled ? FusedIndexing.Tiles(launch, GpuTile) : (launch.Length + GpuThreads - 1) / GpuThreads;
+            int chunks = program.SplitsRows && launch.RowLength > SplitChunk ? (launch.RowLength + SplitChunk - 1) / SplitChunk : 1;
+            int groups = rows ? launch.Rows * chunks : tiled ? FusedIndexing.Tiles(launch, GpuTile) : (launch.Length + GpuThreads - 1) / GpuThreads;
             int groupsX = Math.Min(groups, GpuGroupsX);
             cb.SetComputeIntParam(fn.shader, s_LengthID, launch.Length);
             cb.SetComputeIntParam(fn.shader, s_GroupsXID, groupsX);
@@ -337,7 +350,22 @@ namespace Doji.AI.Fusion {
                 cb.SetComputeIntParam(fn.shader, s_ConcatSplit1IDs[q], launch.Splits[2 * q]);
                 cb.SetComputeIntParam(fn.shader, s_ConcatSplit2IDs[q], launch.Splits[2 * q + 1]);
             }
+            if (!program.SplitsRows) {
+                cb.Dispatch(fn, groupsX * GpuThreads, (groups + groupsX - 1) / groupsX, 1);
+                return;
+            }
+            // The kernel declares the partial sums: bind a buffer in both cases.
+            var partials = ctx.storage.AllocateTensor(new TensorShape(Math.Max(2, launch.Rows * chunks * 2)), DataType.Float, Unity.InferenceEngine.BackendType.GPUCompute) as Tensor<float>;
+            cb.SetTensorAsBuffer(fn, s_PartialsID, ComputeTensorData.Pin(partials, clearOnInit: false));
+            cb.SetComputeIntParam(fn.shader, s_ChunksID, chunks);
+            cb.SetComputeIntParam(fn.shader, s_ChunkLengthID, SplitChunk);
+            if (chunks > 1) {
+                cb.SetComputeIntParam(fn.shader, s_PhaseID, 0);
+                cb.Dispatch(fn, groupsX * GpuThreads, (groups + groupsX - 1) / groupsX, 1);
+                cb.SetComputeIntParam(fn.shader, s_PhaseID, 1);
+            }
             cb.Dispatch(fn, groupsX * GpuThreads, (groups + groupsX - 1) / groupsX, 1);
+            ctx.storage.Dispose(partials);
         }
 
         private unsafe void Schedule(FusedCpuKernel kernel, Tensor<float>[] reads, Tensor<float>[] outputTensors, FusedIndexing.Launch launch) {

@@ -481,6 +481,24 @@ namespace Doji.AI.Editor.Tests {
                 },
             },
             new() {
+                // GroupNorm of a sum, reshaped back with ReshapeLike as the VAE does: the Shape layer reads the sum,
+                // which the kernel of the sum must write although no data reader outside it reads it. The Shape layer
+                // splits the chain in two: the sum, and the norm that reshapes with its shape.
+                Name = "GroupNormReshapeLike",
+                FusedLayers = 2,
+                Shapes = new[] { new TensorShape(1, 16, 12, 10), new TensorShape(1, 16, 12, 10) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var a = graph.AddInput<float>(DynamicTensorShape.DynamicOfRank(4), "a");
+                    var b = graph.AddInput<float>(DynamicTensorShape.DynamicOfRank(4), "b");
+                    var ones = F.Constant(new Tensor<float>(new TensorShape(4), new[] { 1f, 1f, 1f, 1f }));
+                    var zeros = F.Constant(new Tensor<float>(new TensorShape(4), new float[4]));
+                    var x = a + b;
+                    var y = F.InstanceNorm(x.Reshape(new[] { 1, 4, -1 }), ones, zeros, 1e-6f).ReshapeLike(x);
+                    return graph.Compile(y * F.Sigmoid(y));
+                },
+            },
+            new() {
                 // InstanceNorm over the spatial axes of a 4D input, after a chain, with a scale and bias per channel.
                 Name = "InstanceNormChain",
                 Shapes = new[] { new TensorShape(2, 6, 9, 7), new TensorShape(6), new TensorShape(6) },
