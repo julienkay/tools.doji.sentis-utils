@@ -36,6 +36,13 @@ namespace Doji.AI.Fusion {
         public fixed int ConcatArity[FusedProgram.MaxConcats];
         /// <summary>The guard of each read: <see cref="FusedProgram.Guards"/>.</summary>
         public fixed int Guard[FusedArgs.MaxInputs];
+        /// <summary>
+        /// The guard of each instruction: the Concat inputs its value belongs to, from its operands' guards (a Concat
+        /// drops its own). A block that lies wholly in another input of such a Concat skips the instruction: only that
+        /// Concat reads it, and the Concat copies the other input. 0 for all when an output or the row reads a guarded
+        /// value.
+        /// </summary>
+        public fixed int InsGuard[MaxInstructions];
         /// <summary>The mode of each read: <see cref="Full"/>, <see cref="Scalar"/> or <see cref="Strided"/>.</summary>
         public fixed byte ReadMode[FusedArgs.MaxInputs];
         public fixed int Output[FusedArgs.MaxOutputs];
@@ -93,6 +100,25 @@ namespace Doji.AI.Fusion {
             }
             for (int j = 0; j < program.Outputs.Count; j++) {
                 code.Output[j] = program.Outputs[j];
+            }
+            int RegisterGuard(ref FusedCode c, int r) => r < 0 ? 0 : r < c.InputCount ? c.Guard[r] : c.InsGuard[r - c.InputCount];
+            for (int k = 0; k < program.Instructions.Count; k++) {
+                int g = RegisterGuard(ref code, code.A[k]) | RegisterGuard(ref code, code.B[k]) | RegisterGuard(ref code, code.C[k]);
+                if (program.Instructions[k].IsConcat) {
+                    g &= ~(3 << (2 * code.Concat[k]));
+                }
+                code.InsGuard[k] = g;
+            }
+            bool guardedEnd = false;
+            for (int j = 0; j < program.Outputs.Count; j++) {
+                guardedEnd |= RegisterGuard(ref code, program.Outputs[j]) != 0;
+            }
+            guardedEnd |= RegisterGuard(ref code, program.Row.Input) != 0 || RegisterGuard(ref code, program.Row.Scale) != 0 ||
+                RegisterGuard(ref code, program.Row.Bias) != 0;
+            if (guardedEnd) {
+                for (int k = 0; k < program.Instructions.Count; k++) {
+                    code.InsGuard[k] = 0;
+                }
             }
             code.RowKind = (int)program.Row.Kind;
             code.RowInput = program.Row.Input;
@@ -173,7 +199,7 @@ namespace Doji.AI.Fusion {
         public void Execute(int index) {
             int registers = code.InputCount + code.InstructionCount;
             var regs = (float*)UnsafeUtility.Malloc(registers * Width * sizeof(float), 16, Allocator.Persistent);
-            int* q = stackalloc int[(FusedProgram.MaxConcats + FusedProgram.MaxLookups) * Width];
+            int* q = stackalloc int[(FusedProgram.MaxConcats + FusedProgram.MaxLookups) * Width + FusedProgram.MaxConcats];
             int* off = stackalloc int[Width];
             if (code.RowKind == (int)FusedReduction.None && UseTiles(a)) {
                 Tile(index, regs, q, off);
@@ -281,11 +307,46 @@ namespace Doji.AI.Fusion {
             hi = b == 0 ? split1 : b == 1 && code.ConcatArity[c] == 3 ? split2 : int.MaxValue;
         }
 
+        /// <summary>
+        /// Where the branch of each Concat is kept after its positions in <paramref name="q"/>: the input of Concat c
+        /// that every position of the block reads, or -1 when the block crosses a split.
+        /// </summary>
+        private static int* Branches(int* q) => q + (FusedProgram.MaxConcats + FusedProgram.MaxLookups) * Width;
+
+        /// <summary>
+        /// The input of Concat <paramref name="c"/> that all positions s to s + n - 1 read, or -1. Within one run of
+        /// the innermost axis the Concat position moves by a fixed step, so the two ends decide it.
+        /// </summary>
+        private int Branch(int c, int s, int n) {
+            int rank = a.Rank;
+            int slot = FusedIndexing.ConcatSlot + c;
+            int q0, q1;
+            if (rank == 0) {
+                q0 = q1 = a.Base[slot];
+            } else {
+                int inner = a.Dims[rank - 1];
+                if (s % inner + n > inner) {
+                    return -1;
+                }
+                q0 = a.Offset(slot, s);
+                q1 = q0 + (n - 1) * a.Strides[slot * FusedArgs.MaxRank + rank - 1];
+            }
+            int split1 = a.Splits[2 * c], split2 = a.Splits[2 * c + 1];
+            int arity = code.ConcatArity[c];
+            int b0 = q0 < split1 ? 0 : arity == 2 || q0 < split2 ? 1 : 2;
+            int b1 = q1 < split1 ? 0 : arity == 2 || q1 < split2 ? 1 : 2;
+            return b0 == b1 ? b0 : -1;
+        }
+
         /// <summary>Computes the reads and instructions <paramref name="from"/> to <paramref name="to"/> - 1 at positions s to s + n - 1.</summary>
         private void Evaluate(int s, int n, float* regs, int* q, int* off, int from, int to, bool neededOnly = false) {
             bool* inside = stackalloc bool[Width];
+            int* branches = Branches(q);
             for (int c = 0; c < code.ConcatCount; c++) {
-                Offsets(FusedIndexing.ConcatSlot + c, s, n, q + c * Width);
+                branches[c] = Branch(c, s, n);
+                if (branches[c] < 0) {
+                    Offsets(FusedIndexing.ConcatSlot + c, s, n, q + c * Width);
+                }
             }
             // The table value of each lookup, after the Concat positions.
             int* values = q + FusedProgram.MaxConcats * Width;
@@ -310,14 +371,26 @@ namespace Doji.AI.Fusion {
                 // A guarded read: where the block lies wholly inside (or outside) its Concat inputs, it reads as an
                 // unguarded one (or is zero).
                 int inCount = n;
-                if (g != 0) {
+                // Concats the block lies wholly in decide the read alone.
+                bool mixed = false;
+                for (int c = 0; c < code.ConcatCount && inCount > 0; c++) {
+                    int b = FusedProgram.GuardBranch(g, c);
+                    if (b >= 0) {
+                        if (branches[c] < 0) {
+                            mixed = true;
+                        } else if (branches[c] != b) {
+                            inCount = 0;
+                        }
+                    }
+                }
+                if (mixed && inCount > 0) {
                     for (int j = 0; j < n; j++) {
                         inside[j] = true;
                     }
                     for (int c = 0; c < code.ConcatCount; c++) {
                         int b = FusedProgram.GuardBranch(g, c);
-                        if (b < 0) {
-                            continue;
+                        if (b < 0 || branches[c] >= 0) {
+                            continue; // a Concat the block lies wholly in: the branch matched above
                         }
                         int* qc = q + c * Width;
                         Range(c, b, out int lo, out int hi);
@@ -377,11 +450,27 @@ namespace Doji.AI.Fusion {
         }
 
         private void RunInstructions(int from, int to, float* regs, int* q, int n, bool neededOnly) {
+            int* branches = Branches(q);
             for (int k = from; k < to; k++) {
-                if (!neededOnly || code.Need[code.InputCount + k] != 0) {
-                    Run(k, regs, q, n);
+                if (neededOnly && code.Need[code.InputCount + k] == 0 || Skipped(code.InsGuard[k], branches)) {
+                    continue;
+                }
+                Run(k, regs, q, n);
+            }
+        }
+
+        /// <summary>Whether a value with guard <paramref name="g"/> belongs to a Concat input that the block does not read.</summary>
+        private bool Skipped(int g, int* branches) {
+            if (g == 0) {
+                return false;
+            }
+            for (int c = 0; c < code.ConcatCount; c++) {
+                int b = FusedProgram.GuardBranch(g, c);
+                if (b >= 0 && branches[c] >= 0 && branches[c] != b) {
+                    return true;
                 }
             }
+            return false;
         }
 
         /// <summary>
@@ -654,6 +743,11 @@ namespace Doji.AI.Fusion {
                 case FusedOp.Concat2:
                 case FusedOp.Concat3: {
                     int c = code.Concat[k];
+                    int branch = Branches(q)[c];
+                    if (branch >= 0) {
+                        UnsafeUtility.MemCpy(d, branch == 0 ? x : branch == 1 ? y : z, n * sizeof(float));
+                        break;
+                    }
                     int* qc = q + c * Width;
                     int split1 = a.Splits[2 * c], split2 = a.Splits[2 * c + 1];
                     if (op == FusedOp.Concat2) {

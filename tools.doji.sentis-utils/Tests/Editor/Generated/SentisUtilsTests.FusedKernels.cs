@@ -59,6 +59,7 @@ namespace Doji.AI.Editor.Tests {
             FusionKernels.Register("e7|3|-,-,-|ScalarMad 0 40000000 3f800000|InstanceNorm 3 1 2 3727c5ac|4|-|FBB/R", Shader, "K_931650ccdb9168f2", Schedule_931650ccdb9168f2);
             FusionKernels.Register("e7|3|-,-,-|Sub 0 1;Mul 3 2|-|4|-|FFB/F", Shader, "K_e9715047e7fc7bc7", Schedule_e9715047e7fc7bc7);
             FusionKernels.Register("e7|3|-,-,-|Sub 0 1;Tanh 3;Mul 4 2|-|5|-|BFB/F", Shader, "K_3facf634bb621f3c", Schedule_3facf634bb621f3c);
+            FusionKernels.Register("e7|3|0.0,0.1,0.2|Tanh 0;ScalarMad 3 40000000 00000000;ScalarMad 1 3f800000 3f800000;Sigmoid 2;Concat3 4 5 6;ScalarMad 7 40400000 00000000|-|8|-|BBB/F", Shader, "K_12ac25dc89e0fd09", Schedule_12ac25dc89e0fd09);
             FusionKernels.Register("e7|4|-,-,-,-|Add 0 1;RowValue;Swish 5 3f800000 00000000|InstanceNorm 4 2 3 358637bd|6|-|FFBB/F", Shader, "K_93c2a9eff00362ec", Schedule_93c2a9eff00362ec);
             FusionKernels.Register("e7|4|-,-,-,-|Add 0 1|LayerNorm 4 2 3 3727c5ac|5|-|BBBB/R", Shader, "K_66e9a4c6a6636ef3", Schedule_66e9a4c6a6636ef3);
             FusionKernels.Register("e7|4|-,-,-,-|Mul 0 1|LayerNorm 4 2 3 3727c5ac|5|-|FFBB/R", Shader, "K_93aca65dcbdefb56", Schedule_93aca65dcbdefb56);
@@ -67,6 +68,7 @@ namespace Doji.AI.Editor.Tests {
             FusionKernels.Register("e7|5|-,-,-,-,-|RowValue;Mul 5 3;Add 6 4;Swish 7 3f800000 00000000|InstanceNorm 0 1 2 358637bd|8|-|FBBBB/F", Shader, "K_630e9b4f545d727a", Schedule_630e9b4f545d727a);
             FusionKernels.Register("e7|5|-,-,-,-,-|RowValue;Mul 5 3;Add 6 4|LayerNorm 0 1 2 3727c5ac|5,7|-|FBBBB/FF", Shader, "K_1ac326f4316c4f9e", Schedule_1ac326f4316c4f9e);
             FusionKernels.Register("e7|5|-,-,0.0,0.1,-|Mul 0 1;Neg 2;Concat2 6 3;Mul 7 4;Add 5 8|-|9|-|FBBBB/F", Shader, "K_0e9fc968ec2e2a99", Schedule_0e9fc968ec2e2a99);
+            FusionKernels.Register("e7|5|-,-,0.0,0.1,-|ScalarMad 0 3f000000 00000000;Exp 5;ScalarMad 6 3f800000 bf800000;Mul 7 1;ScalarMad 2 3f000000 00000000;Exp 9;ScalarMad 10 3f800000 bf800000;Neg 11;ScalarMad 3 3f000000 00000000;Exp 13;ScalarMad 14 3f800000 bf800000;Concat2 12 15;Mul 16 4;Add 8 17|-|18|-|FBBBB/F", Shader, "K_786fb8760dc584f6", Schedule_786fb8760dc584f6);
             FusionKernels.Register("e7|6|1.0,1.0,0.0&1.0,0.1&1.0,1.0,1.1|Mul 0 1;Neg 2;Concat2 7 3;Mul 8 4;Add 6 9;Concat2 10 5|-|11|-|FBBBBF/F", Shader, "K_60d54ee18c26c4c8", Schedule_60d54ee18c26c4c8);
             FusionKernels.Register("e7|7|1.0&2.0,1.0&2.0,0.0&1.0&2.0,0.1&1.0&2.0,1.0&2.0,1.1&2.0,2.1|Mul 0 1;Neg 2;Concat2 8 3;Mul 9 4;Add 7 10;Concat2 11 5;Concat2 12 6|-|13|-|BBBBBBB/F", Shader, "K_b7b50381765fb700", Schedule_b7b50381765fb700);
         }
@@ -2568,6 +2570,54 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
+        // e7|3|0.0,0.1,0.2|Tanh 0;ScalarMad 3 40000000 00000000;ScalarMad 1 3f800000 3f800000;Sigmoid 2;Concat3 4 5 6;ScalarMad 7 40400000 00000000|-|8|-|BBB/F
+        private static JobHandle Schedule_12ac25dc89e0fd09(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_12ac25dc89e0fd09 { a = args };
+            return job.Schedule(args.Blocks, 1, dependency);
+        }
+
+        [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
+        private struct Job_12ac25dc89e0fd09 : IJobParallelFor {
+            public FusedArgs a;
+
+            public void Execute(int block) {
+                int start = block * FusedArgs.Block;
+                int end = min(start + FusedArgs.Block, a.Length);
+                float* x0 = (float*)a.Ptr[0];
+                float* x1 = (float*)a.Ptr[1];
+                float* x2 = (float*)a.Ptr[2];
+                float* y0 = (float*)a.Ptr[FusedArgs.MaxInputs + 0];
+                int inner = a.Rank > 0 ? a.Dims[a.Rank - 1] : 1;
+                int t0 = a.Rank > 0 ? a.Strides[0 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                int t1 = a.Rank > 0 ? a.Strides[1 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                int t2 = a.Rank > 0 ? a.Strides[2 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                int tq0 = a.Rank > 0 ? a.Strides[24 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                int CL0 = a.Splits[0], CM0 = a.Splits[1];
+                for (int span = start; span < end;) {
+                    int spanEnd = min(end, span + inner - span % inner);
+                    float* p0 = x0 + a.Offset(0, span);
+                    float* p1 = x1 + a.Offset(1, span);
+                    float* p2 = x2 + a.Offset(2, span);
+                    int qs0 = a.Offset(24, span);
+                    for (int i = span; i < spanEnd; i++) {
+                        int t = i - span;
+                        int q0 = qs0 + t * tq0;
+                        float r0 = (q0 < CL0) ? p0[t * t0] : 0.0f;
+                        float r1 = (q0 >= CL0 && q0 < CM0) ? p1[t * t1] : 0.0f;
+                        float r2 = (q0 >= CM0) ? p2[t * t2] : 0.0f;
+                        float r3 = tanh(clamp(r0, -16.0f, 16.0f));
+                        float r4 = asfloat(0x40000000u) * r3 + asfloat(0x00000000u);
+                        float r5 = asfloat(0x3f800000u) * r1 + asfloat(0x3f800000u);
+                        float r6 = 1.0f / (1.0f + exp(-r2));
+                        float r7 = q0 < CL0 ? r4 : (q0 < CM0 ? r5 : r6);
+                        float r8 = asfloat(0x40400000u) * r7 + asfloat(0x00000000u);
+                        y0[i] = r8;
+                    }
+                    span = spanEnd;
+                }
+            }
+        }
+
         // e7|4|-,-,-,-|Add 0 1;RowValue;Swish 5 3f800000 00000000|InstanceNorm 4 2 3 358637bd|6|-|FFBB/F
         private static JobHandle Schedule_93c2a9eff00362ec(in FusedArgs args, JobHandle dependency) {
             var job = new Job_93c2a9eff00362ec { a = args };
@@ -3364,6 +3414,68 @@ namespace Doji.AI.Editor.Tests {
                         float r8 = r7 * r4;
                         float r9 = r5 + r8;
                         y0[i] = r9;
+                    }
+                    span = spanEnd;
+                }
+            }
+        }
+
+        // e7|5|-,-,0.0,0.1,-|ScalarMad 0 3f000000 00000000;Exp 5;ScalarMad 6 3f800000 bf800000;Mul 7 1;ScalarMad 2 3f000000 00000000;Exp 9;ScalarMad 10 3f800000 bf800000;Neg 11;ScalarMad 3 3f000000 00000000;Exp 13;ScalarMad 14 3f800000 bf800000;Concat2 12 15;Mul 16 4;Add 8 17|-|18|-|FBBBB/F
+        private static JobHandle Schedule_786fb8760dc584f6(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_786fb8760dc584f6 { a = args };
+            return job.Schedule(args.Blocks, 1, dependency);
+        }
+
+        [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
+        private struct Job_786fb8760dc584f6 : IJobParallelFor {
+            public FusedArgs a;
+
+            public void Execute(int block) {
+                int start = block * FusedArgs.Block;
+                int end = min(start + FusedArgs.Block, a.Length);
+                float* x0 = (float*)a.Ptr[0];
+                float* x1 = (float*)a.Ptr[1];
+                float* x2 = (float*)a.Ptr[2];
+                float* x3 = (float*)a.Ptr[3];
+                float* x4 = (float*)a.Ptr[4];
+                float* y0 = (float*)a.Ptr[FusedArgs.MaxInputs + 0];
+                int inner = a.Rank > 0 ? a.Dims[a.Rank - 1] : 1;
+                int t1 = a.Rank > 0 ? a.Strides[1 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                int t2 = a.Rank > 0 ? a.Strides[2 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                int t3 = a.Rank > 0 ? a.Strides[3 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                int t4 = a.Rank > 0 ? a.Strides[4 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                int tq0 = a.Rank > 0 ? a.Strides[24 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                int CL0 = a.Splits[0], CM0 = a.Splits[1];
+                for (int span = start; span < end;) {
+                    int spanEnd = min(end, span + inner - span % inner);
+                    float* p1 = x1 + a.Offset(1, span);
+                    float* p2 = x2 + a.Offset(2, span);
+                    float* p3 = x3 + a.Offset(3, span);
+                    float* p4 = x4 + a.Offset(4, span);
+                    int qs0 = a.Offset(24, span);
+                    for (int i = span; i < spanEnd; i++) {
+                        int t = i - span;
+                        int q0 = qs0 + t * tq0;
+                        float r0 = x0[i];
+                        float r1 = p1[t * t1];
+                        float r2 = (q0 < CL0) ? p2[t * t2] : 0.0f;
+                        float r3 = (q0 >= CL0) ? p3[t * t3] : 0.0f;
+                        float r4 = p4[t * t4];
+                        float r5 = asfloat(0x3f000000u) * r0 + asfloat(0x00000000u);
+                        float r6 = exp(r5);
+                        float r7 = asfloat(0x3f800000u) * r6 + asfloat(0xbf800000u);
+                        float r8 = r7 * r1;
+                        float r9 = asfloat(0x3f000000u) * r2 + asfloat(0x00000000u);
+                        float r10 = exp(r9);
+                        float r11 = asfloat(0x3f800000u) * r10 + asfloat(0xbf800000u);
+                        float r12 = -r11;
+                        float r13 = asfloat(0x3f000000u) * r3 + asfloat(0x00000000u);
+                        float r14 = exp(r13);
+                        float r15 = asfloat(0x3f800000u) * r14 + asfloat(0xbf800000u);
+                        float r16 = q0 < CL0 ? r12 : r15;
+                        float r17 = r16 * r4;
+                        float r18 = r8 + r17;
+                        y0[i] = r18;
                     }
                     span = spanEnd;
                 }

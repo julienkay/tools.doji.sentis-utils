@@ -163,6 +163,32 @@ namespace Doji.AI.Editor.Tests {
                 },
             },
             new() {
+                // Rows of 192: the interpreter's blocks of 64 lie wholly in one half, or cross the split at 96 within a row.
+                Name = "WideRotateHalf",
+                Shapes = new[] { new TensorShape(2, 3, 192), new TensorShape(3, 192), new TensorShape(3, 192) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(2, 3, 192), "x");
+                    var cos = graph.AddInput<float>(new TensorShape(3, 192), "cos");
+                    var sin = graph.AddInput<float>(new TensorShape(3, 192), "sin");
+                    var h = F.Exp(x * 0.5f) - 1f;
+                    var rotated = F.Concat(new[] { -h.Narrow(2, 96, 96), h.Narrow(2, 0, 96) }, 2);
+                    return graph.Compile(h * cos + rotated * sin);
+                },
+            },
+            new() {
+                // A Concat of three uneven parts of wide rows, each with its own chain.
+                Name = "WideConcat3",
+                Shapes = new[] { new TensorShape(4, 70), new TensorShape(4, 50), new TensorShape(4, 80) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var a = graph.AddInput<float>(new TensorShape(4, 70), "a");
+                    var b = graph.AddInput<float>(new TensorShape(4, 50), "b");
+                    var c = graph.AddInput<float>(new TensorShape(4, 80), "c");
+                    return graph.Compile(F.Concat(new[] { F.Tanh(a) * 2f, b + 1f, F.Sigmoid(c) }, 1) * 3f);
+                },
+            },
+            new() {
                 // Partial rotary embedding: the rotate_half Concat inside the first input of the Concat that appends the
                 // channels left as they are.
                 Name = "NestedConcat",
