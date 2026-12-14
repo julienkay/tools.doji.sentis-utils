@@ -38,6 +38,8 @@ namespace Doji.AI.Editor.Tests {
             public int FusedLayers = 1;
             /// <summary>The fused layers the CPU runs in the interpreter even with a generated kernel (short rows over inner axes).</summary>
             public int CpuInterpreted;
+            /// <summary>Whether a layer is fused alone, so the model keeps its number of layers.</summary>
+            public bool Alone;
             public override string ToString() => Name;
         }
 
@@ -654,6 +656,29 @@ namespace Doji.AI.Editor.Tests {
                 },
             },
             new() {
+                // A PRelu alone, its slope per channel: a fused layer of one (Inference Engine's PRelu is slow).
+                Name = "PReluAlone",
+                Alone = true,
+                Shapes = new[] { new TensorShape(2, 6, 9, 11), new TensorShape(6) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(2, 6, 9, 11), "x");
+                    var slope = graph.AddInput<float>(new TensorShape(6), "slope");
+                    return graph.Compile(F.PRelu(x, slope.Reshape(new[] { 1, -1, 1, 1 })));
+                },
+            },
+            new() {
+                // A PRelu inside a chain.
+                Name = "PReluChain",
+                Shapes = new[] { new TensorShape(3, 8, 10), new TensorShape(8) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(3, 8, 10), "x");
+                    var slope = graph.AddInput<float>(new TensorShape(8), "slope");
+                    return graph.Compile(F.PRelu(x * 1.5f - 0.25f, slope.Reshape(new[] { 1, -1, 1 })) + x);
+                },
+            },
+            new() {
                 // A blur's taps read a difference that the graph also outputs: the group reaches the difference first
                 // at gathered positions and computes it once more at its own positions to write it.
                 Name = "GatheredOutput",
@@ -776,7 +801,7 @@ namespace Doji.AI.Editor.Tests {
             int fused = ElementwiseFusion.Apply(model, ShapesByName(model, c.Shapes));
             Assert.That(fused, Is.EqualTo(c.FusedLayers));
             Assert.That(model.layers.Count(l => l.opName == "FusedElementwise"), Is.EqualTo(c.FusedLayers));
-            Assert.That(model.layers.Count, Is.LessThan(layers));
+            Assert.That(model.layers.Count, c.Alone ? Is.EqualTo(layers) : Is.LessThan(layers));
 
             FusionKernels.ResetCounters();
             var actual = Run(model, backend, c.Shapes);

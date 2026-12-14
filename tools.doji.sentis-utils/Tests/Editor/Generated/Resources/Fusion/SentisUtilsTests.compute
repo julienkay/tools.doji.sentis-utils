@@ -22,9 +22,11 @@
 #pragma kernel K_967ebd2980f5f52c
 #pragma kernel K_0c76de3511102b88
 #pragma kernel K_4dd48e3232779a9e
+#pragma kernel K_7bbe07ecc9329a2f
 #pragma kernel K_87e4764d5cac369b
 #pragma kernel K_0820644bf3ff067d
 #pragma kernel K_5552665362a16746
+#pragma kernel K_4103302ab21f470e
 #pragma kernel K_4f2cd6f9bc736875
 #pragma kernel K_5696545f93ddbb8b
 #pragma kernel K_699f2ed813c6d82e
@@ -1490,6 +1492,28 @@ void K_4dd48e3232779a9e(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadI
     O0[i] = r3;
 }
 
+// e1|2|-,-|PRelu 0 1|-|2|-|FB/F
+[numthreads(256, 1, 1)]
+void K_7bbe07ecc9329a2f(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+{
+    uint i = (group.y * GroupsX + group.x) * 256 + thread.x;
+    if (i >= Length)
+        return;
+    int o1 = B1;
+    uint rest = i;
+    for (int a = (int)Rank - 1; a >= 0; a--)
+    {
+        uint d = Dims[a];
+        int x = (int)(rest % d);
+        rest /= d;
+        o1 += x * S1[a];
+    }
+    float r0 = X0[i];
+    float r1 = X1[o1];
+    float r2 = ((1.0f + r1) * r0 + (1.0f - r1) * abs(r0)) * 0.5f;
+    O0[i] = r2;
+}
+
 // e1|2|-,-|RowValue;Mul 2 1|Softmax 0 -1 -1 00000000|3|-|FB/F
 [numthreads(256, 1, 1)]
 void K_87e4764d5cac369b(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
@@ -1978,6 +2002,30 @@ void K_5552665362a16746(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadI
         float v = r3;
         O0[i] = v - l;
     }
+}
+
+// e1|2|-,-|ScalarMad 0 3fc00000 be800000;PRelu 2 1;Add 3 0|-|4|-|FB/F
+[numthreads(256, 1, 1)]
+void K_4103302ab21f470e(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+{
+    uint i = (group.y * GroupsX + group.x) * 256 + thread.x;
+    if (i >= Length)
+        return;
+    int o1 = B1;
+    uint rest = i;
+    for (int a = (int)Rank - 1; a >= 0; a--)
+    {
+        uint d = Dims[a];
+        int x = (int)(rest % d);
+        rest /= d;
+        o1 += x * S1[a];
+    }
+    float r0 = X0[i];
+    float r1 = X1[o1];
+    float r2 = asfloat(0x3fc00000u) * r0 + asfloat(0xbe800000u);
+    float r3 = ((1.0f + r1) * r2 + (1.0f - r1) * abs(r2)) * 0.5f;
+    float r4 = r3 + r0;
+    O0[i] = r4;
 }
 
 // e1|2|-,-|Sigmoid 0;Mul 2 1|-|3|-|BB/F

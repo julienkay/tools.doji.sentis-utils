@@ -13,6 +13,8 @@ namespace Doji.AI.Fusion {
         /// <summary>A constant value, <see cref="FusedInstruction.P0"/>: a scalar constant of the model.</summary>
         Const,
         Add, Sub, Mul, Div, Pow, Min, Max,
+        /// <summary>PRelu of a with the slope b, with the formula of each backend's kernel.</summary>
+        PRelu,
         Neg, Abs, Square, Sqrt, Rsqrt, Exp, Log, Reciprocal,
         Relu, Relu6, LeakyRelu, Elu, Selu, Celu, Sigmoid, Tanh, Swish, Gelu, GeluFast, Erf, Softplus, Softsign,
         HardSigmoid, HardSwish, Mish, Sin, Cos, Floor, Ceil, Round, Sign,
@@ -106,7 +108,7 @@ namespace Doji.AI.Fusion {
         /// <summary>The number of register operands.</summary>
         public int Arity => Op switch {
             FusedOp.Const or FusedOp.RowValue => 0,
-            FusedOp.Add or FusedOp.Sub or FusedOp.Mul or FusedOp.Div or FusedOp.Pow or FusedOp.Min or FusedOp.Max or FusedOp.Concat2 => 2,
+            FusedOp.Add or FusedOp.Sub or FusedOp.Mul or FusedOp.Div or FusedOp.Pow or FusedOp.Min or FusedOp.Max or FusedOp.PRelu or FusedOp.Concat2 => 2,
             FusedOp.Clip or FusedOp.Concat3 => 3,
             _ => 1,
         };
@@ -386,6 +388,13 @@ namespace Doji.AI.Fusion {
             }
         }
 
+        /// <summary>
+        /// Whether <paramref name="layer"/> becomes a fused layer even alone, in a group of one. Inference Engine's
+        /// PRelu kernel reads its slope through a broadcast and runs at about a third of a generated kernel's speed;
+        /// a network of convolutions with PRelu between them (Real-ESRGAN General) spends a quarter of its time there.
+        /// </summary>
+        public static bool FusesAlone(Layer layer) => layer is L.PRelu;
+
         /// <summary>The operation of the elementwise <paramref name="layer"/> and its parameters.</summary>
         public static bool TryGetOp(Layer layer, out FusedOp op, out float p0, out float p1) {
             p0 = 0;
@@ -398,6 +407,7 @@ namespace Doji.AI.Fusion {
                 case L.Pow: op = FusedOp.Pow; return true;
                 case L.Min: op = FusedOp.Min; return true;
                 case L.Max: op = FusedOp.Max; return true;
+                case L.PRelu: op = FusedOp.PRelu; return true;
                 case L.Neg: op = FusedOp.Neg; return true;
                 case L.Abs: op = FusedOp.Abs; return true;
                 case L.Square: op = FusedOp.Square; return true;

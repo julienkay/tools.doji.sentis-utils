@@ -685,7 +685,7 @@ namespace Doji.AI.Fusion {
                 }
                 var groups = new List<FusionGroup>();
                 foreach (var (root, members) in _members.OrderBy(kv => kv.Value[0])) {
-                    if (members.Count < 2) {
+                    if (members.Count < 2 && !FusedProgram.FusesAlone(_layers[members[0]])) {
                         continue;
                     }
                     var set = new HashSet<int>(members);

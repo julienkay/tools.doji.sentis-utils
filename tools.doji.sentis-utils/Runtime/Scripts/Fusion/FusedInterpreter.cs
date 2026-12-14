@@ -910,6 +910,8 @@ namespace Doji.AI.Fusion {
                 case FusedOp.Pow: for (j = 0; j < n; j++) d[j] = pow(x[j], y[j]); break;
                 case FusedOp.Min: for (j = 0; j < n; j++) d[j] = min(x[j], y[j]); break;
                 case FusedOp.Max: for (j = 0; j < n; j++) d[j] = max(x[j], y[j]); break;
+                // Inference Engine's CPU job: select(x * slope, x, x >= 0).
+                case FusedOp.PRelu: for (j = 0; j < n; j++) d[j] = x[j] >= 0.0f ? x[j] : x[j] * y[j]; break;
                 case FusedOp.Neg: for (j = 0; j < n; j++) d[j] = -x[j]; break;
                 case FusedOp.Abs: for (j = 0; j < n; j++) d[j] = abs(x[j]); break;
                 case FusedOp.Square: for (j = 0; j < n; j++) d[j] = x[j] * x[j]; break;

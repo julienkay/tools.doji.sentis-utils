@@ -88,7 +88,7 @@ namespace Doji.AI.Fusion {
             foreach (var whole in plan.Groups) {
                 var written = new HashSet<int>();
                 foreach (var group in Split(whole, sizes)) {
-                    if (group.Layers.Count < 2) {
+                    if (group.Layers.Count < 2 && !(group.Layers.Count == 1 && FusedProgram.FusesAlone(group.Layers[0]))) {
                         continue;
                     }
                     FusedProgram program;

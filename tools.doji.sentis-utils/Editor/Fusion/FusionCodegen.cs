@@ -1185,6 +1185,8 @@ float FusedGroupMax(float v, uint t)
                 FusedOp.Pow => hlsl ? $"FusedSignedPow({a}, {b})" : $"pow({a}, {b})",
                 FusedOp.Min => $"min({a}, {b})",
                 FusedOp.Max => $"max({a}, {b})",
+                // Inference Engine's GPU kernel blends with abs; its CPU job selects.
+                FusedOp.PRelu => hlsl ? $"((1.0f + {b}) * {a} + (1.0f - {b}) * abs({a})) * 0.5f" : $"({a} >= 0.0f ? {a} : {a} * {b})",
                 FusedOp.Neg => $"-{a}",
                 FusedOp.Abs => $"abs({a})",
                 FusedOp.Square => $"{a} * {a}",
