@@ -435,6 +435,7 @@ namespace Doji.AI.Fusion {
                 case FusedReduction.RMSNorm:
                     den = sqrt(acc / n + a.Epsilon);
                     break;
+                case FusedReduction.InstanceNorm:
                 case FusedReduction.LayerNorm:
                     mean = acc / n;
                     den = sqrt(acc2 / n - mean * mean + a.Epsilon);
@@ -478,6 +479,7 @@ namespace Doji.AI.Fusion {
                             o[j] = scale[j] * (v[j] / den);
                         }
                         break;
+                    case FusedReduction.InstanceNorm:
                     case FusedReduction.LayerNorm:
                         for (int j = 0; j < w; j++) {
                             o[j] = scale[j] * ((v[j] - mean) / den) + bias[j];
@@ -529,6 +531,7 @@ namespace Doji.AI.Fusion {
                 case FusedReduction.Softmax or FusedReduction.LogSoftmax or FusedReduction.Max: acc = max(acc, tm); break;
                 case FusedReduction.Min: acc = min(acc, tn); break;
                 case FusedReduction.RMSNorm: acc += t2; break;
+                case FusedReduction.InstanceNorm:
                 case FusedReduction.LayerNorm: acc += t1; acc2 += t2; break;
                 default: acc += t1; break;
             }

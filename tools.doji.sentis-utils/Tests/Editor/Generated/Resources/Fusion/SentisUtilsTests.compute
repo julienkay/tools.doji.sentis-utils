@@ -27,10 +27,13 @@
 #pragma kernel K_11d86b17b7e908fb
 #pragma kernel K_a2a514961de345ce
 #pragma kernel K_1315e91c06ebb1a3
+#pragma kernel K_7c7c95d413c1268c
 #pragma kernel K_65e896a09f4b5958
 #pragma kernel K_e4c3efdd139ba163
 #pragma kernel K_2760f7a0f4527f4e
 #pragma kernel K_032272bff1f57cfd
+#pragma kernel K_4b9ccf4bc384cbe1
+#pragma kernel K_5b4adb2e7968d44a
 #pragma kernel K_8ab9d12e995a4d98
 #pragma kernel K_6d17a7de9839c1ff
 #pragma kernel K_29281c4c4d1b636e
@@ -1777,6 +1780,131 @@ void K_1315e91c06ebb1a3(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadI
     }
 }
 
+// e4|3|-,-,-|ScalarMad 0 40000000 3f800000|InstanceNorm 3 1 2 3727c5ac|4|FBB/R
+[numthreads(256, 1, 1)]
+void K_7c7c95d413c1268c(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+{
+    uint row = group.y * GroupsX + group.x;
+    if (row >= Rows)
+        return;
+    uint t = thread.x;
+    uint start = row * RowLength;
+    float n = (float)RowLength;
+    bool cached = RowLength <= 4096;
+    bool rowSteps = Rank > 0 && Dims[Rank - 1] % RowLength == 0;
+    int o1row = B1, o2row = B2;
+    {
+        uint rest = start;
+        for (int a = (int)Rank - 1; a >= 0; a--)
+        {
+            uint d = Dims[a];
+            int x = (int)(rest % d);
+            rest /= d;
+            o1row += x * S1[a];
+            o2row += x * S2[a];
+        }
+    }
+    float acc = 0.0f, acc2 = 0.0f;
+    for (uint c = t; c < RowLength; c += 256)
+    {
+        uint i = start + c;
+        int o1, o2;
+        if (rowSteps)
+        {
+            o1 = o1row + (int)c * S1[Rank - 1];
+            o2 = o2row + (int)c * S2[Rank - 1];
+        }
+        else
+        {
+            o1 = B1;
+            o2 = B2;
+            uint rest = i;
+            for (int a = (int)Rank - 1; a >= 0; a--)
+            {
+                uint d = Dims[a];
+                int x = (int)(rest % d);
+                rest /= d;
+                o1 += x * S1[a];
+                o2 += x * S2[a];
+            }
+        }
+        float r0 = X0[i];
+        float r1 = X1[o1];
+        float r2 = X2[o2];
+        float r3 = asfloat(0x40000000u) * r0 + asfloat(0x3f800000u);
+        float v = r3;
+        if (cached)
+            FusedRow[c] = v;
+        acc += v;
+        acc2 += v * v;
+    }
+    float mean = FusedGroupSum(acc, t) / n;
+    float variance = FusedGroupSum(acc2, t) / n - mean * mean;
+    float den = sqrt(variance + Epsilon);
+    for (uint c = t; c < RowLength; c += 256)
+    {
+        uint i = start + c;
+        if (cached)
+        {
+            int o1, o2;
+            if (rowSteps)
+            {
+                o1 = o1row + (int)c * S1[Rank - 1];
+                o2 = o2row + (int)c * S2[Rank - 1];
+            }
+            else
+            {
+                o1 = B1;
+                o2 = B2;
+                uint rest = i;
+                for (int a = (int)Rank - 1; a >= 0; a--)
+                {
+                    uint d = Dims[a];
+                    int x = (int)(rest % d);
+                    rest /= d;
+                    o1 += x * S1[a];
+                    o2 += x * S2[a];
+                }
+            }
+            float r0 = X0[i];
+            float r1 = X1[o1];
+            float r2 = X2[o2];
+            float r3 = asfloat(0x40000000u) * r0 + asfloat(0x3f800000u);
+            float v = FusedRow[c];
+            O0[i] = r1 * ((v - mean) / den) + r2;
+        }
+        else
+        {
+            int o1, o2;
+            if (rowSteps)
+            {
+                o1 = o1row + (int)c * S1[Rank - 1];
+                o2 = o2row + (int)c * S2[Rank - 1];
+            }
+            else
+            {
+                o1 = B1;
+                o2 = B2;
+                uint rest = i;
+                for (int a = (int)Rank - 1; a >= 0; a--)
+                {
+                    uint d = Dims[a];
+                    int x = (int)(rest % d);
+                    rest /= d;
+                    o1 += x * S1[a];
+                    o2 += x * S2[a];
+                }
+            }
+            float r0 = X0[i];
+            float r1 = X1[o1];
+            float r2 = X2[o2];
+            float r3 = asfloat(0x40000000u) * r0 + asfloat(0x3f800000u);
+            float v = r3;
+            O0[i] = r1 * ((v - mean) / den) + r2;
+        }
+    }
+}
+
 // e4|3|-,-,-|Sub 0 1;Tanh 3;Mul 4 2|-|5|BFB/F
 [numthreads(256, 1, 1)]
 void K_65e896a09f4b5958(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
@@ -2226,6 +2354,301 @@ void K_032272bff1f57cfd(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadI
             float r5 = FusedGelu(r4);
             float r6 = r5 + r3;
             O0[i] = r6;
+        }
+    }
+}
+
+// e4|4|-,-,-,-|RowValue;Mul 4 3|InstanceNorm 0 1 2 358637bd|5|FBBB/F
+[numthreads(256, 1, 1)]
+void K_4b9ccf4bc384cbe1(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+{
+    uint row = group.y * GroupsX + group.x;
+    if (row >= Rows)
+        return;
+    uint t = thread.x;
+    uint start = row * RowLength;
+    float n = (float)RowLength;
+    bool cached = RowLength <= 4096;
+    bool rowSteps = Rank > 0 && Dims[Rank - 1] % RowLength == 0;
+    int o1row = B1, o2row = B2, o3row = B3;
+    {
+        uint rest = start;
+        for (int a = (int)Rank - 1; a >= 0; a--)
+        {
+            uint d = Dims[a];
+            int x = (int)(rest % d);
+            rest /= d;
+            o1row += x * S1[a];
+            o2row += x * S2[a];
+            o3row += x * S3[a];
+        }
+    }
+    float acc = 0.0f, acc2 = 0.0f;
+    for (uint c = t; c < RowLength; c += 256)
+    {
+        uint i = start + c;
+        int o1, o2, o3;
+        if (rowSteps)
+        {
+            o1 = o1row + (int)c * S1[Rank - 1];
+            o2 = o2row + (int)c * S2[Rank - 1];
+            o3 = o3row + (int)c * S3[Rank - 1];
+        }
+        else
+        {
+            o1 = B1;
+            o2 = B2;
+            o3 = B3;
+            uint rest = i;
+            for (int a = (int)Rank - 1; a >= 0; a--)
+            {
+                uint d = Dims[a];
+                int x = (int)(rest % d);
+                rest /= d;
+                o1 += x * S1[a];
+                o2 += x * S2[a];
+                o3 += x * S3[a];
+            }
+        }
+        float r0 = X0[i];
+        float r1 = X1[o1];
+        float r2 = X2[o2];
+        float r3 = X3[o3];
+        float v = r0;
+        if (cached)
+            FusedRow[c] = v;
+        acc += v;
+        acc2 += v * v;
+    }
+    float mean = FusedGroupSum(acc, t) / n;
+    float variance = FusedGroupSum(acc2, t) / n - mean * mean;
+    float den = sqrt(variance + Epsilon);
+    for (uint c = t; c < RowLength; c += 256)
+    {
+        uint i = start + c;
+        if (cached)
+        {
+            int o1, o2, o3;
+            if (rowSteps)
+            {
+                o1 = o1row + (int)c * S1[Rank - 1];
+                o2 = o2row + (int)c * S2[Rank - 1];
+                o3 = o3row + (int)c * S3[Rank - 1];
+            }
+            else
+            {
+                o1 = B1;
+                o2 = B2;
+                o3 = B3;
+                uint rest = i;
+                for (int a = (int)Rank - 1; a >= 0; a--)
+                {
+                    uint d = Dims[a];
+                    int x = (int)(rest % d);
+                    rest /= d;
+                    o1 += x * S1[a];
+                    o2 += x * S2[a];
+                    o3 += x * S3[a];
+                }
+            }
+            float r0 = X0[i];
+            float r1 = X1[o1];
+            float r2 = X2[o2];
+            float r3 = X3[o3];
+            float v = FusedRow[c];
+            float r4 = r1 * ((v - mean) / den) + r2;
+            float r5 = r4 * r3;
+            O0[i] = r5;
+        }
+        else
+        {
+            int o1, o2, o3;
+            if (rowSteps)
+            {
+                o1 = o1row + (int)c * S1[Rank - 1];
+                o2 = o2row + (int)c * S2[Rank - 1];
+                o3 = o3row + (int)c * S3[Rank - 1];
+            }
+            else
+            {
+                o1 = B1;
+                o2 = B2;
+                o3 = B3;
+                uint rest = i;
+                for (int a = (int)Rank - 1; a >= 0; a--)
+                {
+                    uint d = Dims[a];
+                    int x = (int)(rest % d);
+                    rest /= d;
+                    o1 += x * S1[a];
+                    o2 += x * S2[a];
+                    o3 += x * S3[a];
+                }
+            }
+            float r0 = X0[i];
+            float r1 = X1[o1];
+            float r2 = X2[o2];
+            float r3 = X3[o3];
+            float v = r0;
+            float r4 = r1 * ((v - mean) / den) + r2;
+            float r5 = r4 * r3;
+            O0[i] = r5;
+        }
+    }
+}
+
+// e4|5|-,-,-,-,-|RowValue;Mul 5 3;Add 6 4;Swish 7 3f800000 00000000|InstanceNorm 0 1 2 358637bd|8|FBBBB/F
+[numthreads(256, 1, 1)]
+void K_5b4adb2e7968d44a(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+{
+    uint row = group.y * GroupsX + group.x;
+    if (row >= Rows)
+        return;
+    uint t = thread.x;
+    uint start = row * RowLength;
+    float n = (float)RowLength;
+    bool cached = RowLength <= 4096;
+    bool rowSteps = Rank > 0 && Dims[Rank - 1] % RowLength == 0;
+    int o1row = B1, o2row = B2, o3row = B3, o4row = B4;
+    {
+        uint rest = start;
+        for (int a = (int)Rank - 1; a >= 0; a--)
+        {
+            uint d = Dims[a];
+            int x = (int)(rest % d);
+            rest /= d;
+            o1row += x * S1[a];
+            o2row += x * S2[a];
+            o3row += x * S3[a];
+            o4row += x * S4[a];
+        }
+    }
+    float acc = 0.0f, acc2 = 0.0f;
+    for (uint c = t; c < RowLength; c += 256)
+    {
+        uint i = start + c;
+        int o1, o2, o3, o4;
+        if (rowSteps)
+        {
+            o1 = o1row + (int)c * S1[Rank - 1];
+            o2 = o2row + (int)c * S2[Rank - 1];
+            o3 = o3row + (int)c * S3[Rank - 1];
+            o4 = o4row + (int)c * S4[Rank - 1];
+        }
+        else
+        {
+            o1 = B1;
+            o2 = B2;
+            o3 = B3;
+            o4 = B4;
+            uint rest = i;
+            for (int a = (int)Rank - 1; a >= 0; a--)
+            {
+                uint d = Dims[a];
+                int x = (int)(rest % d);
+                rest /= d;
+                o1 += x * S1[a];
+                o2 += x * S2[a];
+                o3 += x * S3[a];
+                o4 += x * S4[a];
+            }
+        }
+        float r0 = X0[i];
+        float r1 = X1[o1];
+        float r2 = X2[o2];
+        float r3 = X3[o3];
+        float r4 = X4[o4];
+        float v = r0;
+        if (cached)
+            FusedRow[c] = v;
+        acc += v;
+        acc2 += v * v;
+    }
+    float mean = FusedGroupSum(acc, t) / n;
+    float variance = FusedGroupSum(acc2, t) / n - mean * mean;
+    float den = sqrt(variance + Epsilon);
+    for (uint c = t; c < RowLength; c += 256)
+    {
+        uint i = start + c;
+        if (cached)
+        {
+            int o1, o2, o3, o4;
+            if (rowSteps)
+            {
+                o1 = o1row + (int)c * S1[Rank - 1];
+                o2 = o2row + (int)c * S2[Rank - 1];
+                o3 = o3row + (int)c * S3[Rank - 1];
+                o4 = o4row + (int)c * S4[Rank - 1];
+            }
+            else
+            {
+                o1 = B1;
+                o2 = B2;
+                o3 = B3;
+                o4 = B4;
+                uint rest = i;
+                for (int a = (int)Rank - 1; a >= 0; a--)
+                {
+                    uint d = Dims[a];
+                    int x = (int)(rest % d);
+                    rest /= d;
+                    o1 += x * S1[a];
+                    o2 += x * S2[a];
+                    o3 += x * S3[a];
+                    o4 += x * S4[a];
+                }
+            }
+            float r0 = X0[i];
+            float r1 = X1[o1];
+            float r2 = X2[o2];
+            float r3 = X3[o3];
+            float r4 = X4[o4];
+            float v = FusedRow[c];
+            float r5 = r1 * ((v - mean) / den) + r2;
+            float r6 = r5 * r3;
+            float r7 = r6 + r4;
+            float r8 = r7 / (1.0f + exp(-(asfloat(0x3f800000u) * r7)));
+            O0[i] = r8;
+        }
+        else
+        {
+            int o1, o2, o3, o4;
+            if (rowSteps)
+            {
+                o1 = o1row + (int)c * S1[Rank - 1];
+                o2 = o2row + (int)c * S2[Rank - 1];
+                o3 = o3row + (int)c * S3[Rank - 1];
+                o4 = o4row + (int)c * S4[Rank - 1];
+            }
+            else
+            {
+                o1 = B1;
+                o2 = B2;
+                o3 = B3;
+                o4 = B4;
+                uint rest = i;
+                for (int a = (int)Rank - 1; a >= 0; a--)
+                {
+                    uint d = Dims[a];
+                    int x = (int)(rest % d);
+                    rest /= d;
+                    o1 += x * S1[a];
+                    o2 += x * S2[a];
+                    o3 += x * S3[a];
+                    o4 += x * S4[a];
+                }
+            }
+            float r0 = X0[i];
+            float r1 = X1[o1];
+            float r2 = X2[o2];
+            float r3 = X3[o3];
+            float r4 = X4[o4];
+            float v = r0;
+            float r5 = r1 * ((v - mean) / den) + r2;
+            float r6 = r5 * r3;
+            float r7 = r6 + r4;
+            float r8 = r7 / (1.0f + exp(-(asfloat(0x3f800000u) * r7)));
+            O0[i] = r8;
         }
     }
 }

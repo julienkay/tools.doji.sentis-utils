@@ -45,10 +45,13 @@ namespace Doji.AI.Editor.Tests {
             FusionKernels.Register("e4|3|-,-,-|Mul 0 1;Sigmoid 3;Exp 4;Sub 5 2|-|4,6|FBB/FF", Shader, "K_11d86b17b7e908fb", Schedule_11d86b17b7e908fb);
             FusionKernels.Register("e4|3|-,-,-|RowValue;ScalarMad 3 40400000 00000000;Add 4 2|RMSNorm 0 1 -1 358637bd|5|FBF/F", Shader, "K_a2a514961de345ce", Schedule_a2a514961de345ce);
             FusionKernels.Register("e4|3|-,-,-|ScalarMad 0 40000000 00000000;RowValue;Mul 2 4;Add 0 5|RMSNorm 3 1 -1 358637bd|6|FBB/F", Shader, "K_1315e91c06ebb1a3", Schedule_1315e91c06ebb1a3);
+            FusionKernels.Register("e4|3|-,-,-|ScalarMad 0 40000000 3f800000|InstanceNorm 3 1 2 3727c5ac|4|FBB/R", Shader, "K_7c7c95d413c1268c", Schedule_7c7c95d413c1268c);
             FusionKernels.Register("e4|3|-,-,-|Sub 0 1;Tanh 3;Mul 4 2|-|5|BFB/F", Shader, "K_65e896a09f4b5958", Schedule_65e896a09f4b5958);
             FusionKernels.Register("e4|4|-,-,-,-|Add 0 1|LayerNorm 4 2 3 3727c5ac|5|BBBB/R", Shader, "K_e4c3efdd139ba163", Schedule_e4c3efdd139ba163);
             FusionKernels.Register("e4|4|-,-,-,-|Mul 0 1|LayerNorm 4 2 3 3727c5ac|5|FFBB/R", Shader, "K_2760f7a0f4527f4e", Schedule_2760f7a0f4527f4e);
             FusionKernels.Register("e4|4|-,-,-,-|RowValue;Gelu 4;Add 5 3|LayerNorm 0 1 2 3727c5ac|6|BBBB/F", Shader, "K_032272bff1f57cfd", Schedule_032272bff1f57cfd);
+            FusionKernels.Register("e4|4|-,-,-,-|RowValue;Mul 4 3|InstanceNorm 0 1 2 358637bd|5|FBBB/F", Shader, "K_4b9ccf4bc384cbe1", Schedule_4b9ccf4bc384cbe1);
+            FusionKernels.Register("e4|5|-,-,-,-,-|RowValue;Mul 5 3;Add 6 4;Swish 7 3f800000 00000000|InstanceNorm 0 1 2 358637bd|8|FBBBB/F", Shader, "K_5b4adb2e7968d44a", Schedule_5b4adb2e7968d44a);
             FusionKernels.Register("e4|5|-,-,-,-,-|RowValue;Mul 5 3;Add 6 4|LayerNorm 0 1 2 3727c5ac|5,7|FBBBB/FF", Shader, "K_8ab9d12e995a4d98", Schedule_8ab9d12e995a4d98);
             FusionKernels.Register("e4|5|-,-,0.0,0.1,-|Mul 0 1;Neg 2;Concat2 6 3;Mul 7 4;Add 5 8|-|9|FBBBB/F", Shader, "K_6d17a7de9839c1ff", Schedule_6d17a7de9839c1ff);
             FusionKernels.Register("e4|6|1.0,1.0,0.0&1.0,0.1&1.0,1.0,1.1|Mul 0 1;Neg 2;Concat2 7 3;Mul 8 4;Add 6 9;Concat2 10 5|-|11|FBBBBF/F", Shader, "K_29281c4c4d1b636e", Schedule_29281c4c4d1b636e);
@@ -1759,6 +1762,98 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
+        // e4|3|-,-,-|ScalarMad 0 40000000 3f800000|InstanceNorm 3 1 2 3727c5ac|4|FBB/R
+        private static JobHandle Schedule_7c7c95d413c1268c(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_7c7c95d413c1268c { a = args };
+            return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
+        }
+
+        [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
+        private struct Job_7c7c95d413c1268c : IJobParallelFor {
+            public FusedArgs a;
+
+            public void Execute(int block) {
+                float* x0 = (float*)a.Ptr[0];
+                float* x1 = (float*)a.Ptr[1];
+                float* x2 = (float*)a.Ptr[2];
+                float* y0 = (float*)a.Ptr[FusedArgs.MaxInputs + 0];
+                int start = block * a.RowLength;
+                int end = start + a.RowLength;
+                float n = a.RowLength;
+                int inner = a.Rank > 0 ? a.Dims[a.Rank - 1] : 1;
+                int t1 = a.Rank > 0 ? a.Strides[1 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                int t2 = a.Rank > 0 ? a.Strides[2 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                if (a.RowLength <= 4096) {
+                    float* row = stackalloc float[4096];
+                    for (int span = start; span < end;) {
+                        int spanEnd = min(end, span + inner - span % inner);
+                        float* p1 = x1 + a.Offset(1, span);
+                        float* p2 = x2 + a.Offset(2, span);
+                        for (int i = span; i < spanEnd; i++) {
+                            int t = i - span;
+                            float r0 = x0[i];
+                            float r1 = p1[t * t1];
+                            float r2 = p2[t * t2];
+                            float r3 = asfloat(0x40000000u) * r0 + asfloat(0x3f800000u);
+                            row[i - start] = r3;
+                        }
+                        span = spanEnd;
+                    }
+                    float mean = FusedRowSum(row, a.RowLength) / n;
+                    float variance = FusedRowSumSquares(row, a.RowLength) / n - mean * mean;
+                    float den = sqrt(variance + a.Epsilon);
+                    for (int span = start; span < end;) {
+                        int spanEnd = min(end, span + inner - span % inner);
+                        float* p1 = x1 + a.Offset(1, span);
+                        float* p2 = x2 + a.Offset(2, span);
+                        for (int i = span; i < spanEnd; i++) {
+                            int t = i - span;
+                            float r0 = x0[i];
+                            float r1 = p1[t * t1];
+                            float r2 = p2[t * t2];
+                            float r3 = asfloat(0x40000000u) * r0 + asfloat(0x3f800000u);
+                            y0[i] = r1 * ((row[i - start] - mean) / den) + r2;
+                        }
+                        span = spanEnd;
+                    }
+                } else {
+                    float acc = 0.0f, acc2 = 0.0f;
+                    for (int span = start; span < end;) {
+                        int spanEnd = min(end, span + inner - span % inner);
+                        float* p1 = x1 + a.Offset(1, span);
+                        float* p2 = x2 + a.Offset(2, span);
+                        for (int i = span; i < spanEnd; i++) {
+                            int t = i - span;
+                            float r0 = x0[i];
+                            float r1 = p1[t * t1];
+                            float r2 = p2[t * t2];
+                            float r3 = asfloat(0x40000000u) * r0 + asfloat(0x3f800000u);
+                            acc += r3;
+                            acc2 += r3 * r3;
+                        }
+                        span = spanEnd;
+                    }
+                    float mean = acc / n;
+                    float variance = acc2 / n - mean * mean;
+                    float den = sqrt(variance + a.Epsilon);
+                    for (int span = start; span < end;) {
+                        int spanEnd = min(end, span + inner - span % inner);
+                        float* p1 = x1 + a.Offset(1, span);
+                        float* p2 = x2 + a.Offset(2, span);
+                        for (int i = span; i < spanEnd; i++) {
+                            int t = i - span;
+                            float r0 = x0[i];
+                            float r1 = p1[t * t1];
+                            float r2 = p2[t * t2];
+                            float r3 = asfloat(0x40000000u) * r0 + asfloat(0x3f800000u);
+                            y0[i] = r1 * ((r3 - mean) / den) + r2;
+                        }
+                        span = spanEnd;
+                    }
+                }
+            }
+        }
+
         // e4|3|-,-,-|Sub 0 1;Tanh 3;Mul 4 2|-|5|BFB/F
         private static JobHandle Schedule_65e896a09f4b5958(in FusedArgs args, JobHandle dependency) {
             var job = new Job_65e896a09f4b5958 { a = args };
@@ -2104,6 +2199,224 @@ namespace Doji.AI.Editor.Tests {
                             float r5 = FusedGelu(r4);
                             float r6 = r5 + r3;
                             y0[i] = r6;
+                        }
+                        span = spanEnd;
+                    }
+                }
+            }
+        }
+
+        // e4|4|-,-,-,-|RowValue;Mul 4 3|InstanceNorm 0 1 2 358637bd|5|FBBB/F
+        private static JobHandle Schedule_4b9ccf4bc384cbe1(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_4b9ccf4bc384cbe1 { a = args };
+            return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
+        }
+
+        [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
+        private struct Job_4b9ccf4bc384cbe1 : IJobParallelFor {
+            public FusedArgs a;
+
+            public void Execute(int block) {
+                float* x0 = (float*)a.Ptr[0];
+                float* x1 = (float*)a.Ptr[1];
+                float* x2 = (float*)a.Ptr[2];
+                float* x3 = (float*)a.Ptr[3];
+                float* y0 = (float*)a.Ptr[FusedArgs.MaxInputs + 0];
+                int start = block * a.RowLength;
+                int end = start + a.RowLength;
+                float n = a.RowLength;
+                int inner = a.Rank > 0 ? a.Dims[a.Rank - 1] : 1;
+                int t1 = a.Rank > 0 ? a.Strides[1 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                int t2 = a.Rank > 0 ? a.Strides[2 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                int t3 = a.Rank > 0 ? a.Strides[3 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                if (a.RowLength <= 4096) {
+                    float* row = stackalloc float[4096];
+                    for (int span = start; span < end;) {
+                        int spanEnd = min(end, span + inner - span % inner);
+                        float* p1 = x1 + a.Offset(1, span);
+                        float* p2 = x2 + a.Offset(2, span);
+                        float* p3 = x3 + a.Offset(3, span);
+                        for (int i = span; i < spanEnd; i++) {
+                            int t = i - span;
+                            float r0 = x0[i];
+                            float r1 = p1[t * t1];
+                            float r2 = p2[t * t2];
+                            float r3 = p3[t * t3];
+                            row[i - start] = r0;
+                        }
+                        span = spanEnd;
+                    }
+                    float mean = FusedRowSum(row, a.RowLength) / n;
+                    float variance = FusedRowSumSquares(row, a.RowLength) / n - mean * mean;
+                    float den = sqrt(variance + a.Epsilon);
+                    for (int span = start; span < end;) {
+                        int spanEnd = min(end, span + inner - span % inner);
+                        float* p1 = x1 + a.Offset(1, span);
+                        float* p2 = x2 + a.Offset(2, span);
+                        float* p3 = x3 + a.Offset(3, span);
+                        for (int i = span; i < spanEnd; i++) {
+                            int t = i - span;
+                            float r0 = x0[i];
+                            float r1 = p1[t * t1];
+                            float r2 = p2[t * t2];
+                            float r3 = p3[t * t3];
+                            float r4 = r1 * ((row[i - start] - mean) / den) + r2;
+                            float r5 = r4 * r3;
+                            y0[i] = r5;
+                        }
+                        span = spanEnd;
+                    }
+                } else {
+                    float acc = 0.0f, acc2 = 0.0f;
+                    for (int span = start; span < end;) {
+                        int spanEnd = min(end, span + inner - span % inner);
+                        float* p1 = x1 + a.Offset(1, span);
+                        float* p2 = x2 + a.Offset(2, span);
+                        float* p3 = x3 + a.Offset(3, span);
+                        for (int i = span; i < spanEnd; i++) {
+                            int t = i - span;
+                            float r0 = x0[i];
+                            float r1 = p1[t * t1];
+                            float r2 = p2[t * t2];
+                            float r3 = p3[t * t3];
+                            acc += r0;
+                            acc2 += r0 * r0;
+                        }
+                        span = spanEnd;
+                    }
+                    float mean = acc / n;
+                    float variance = acc2 / n - mean * mean;
+                    float den = sqrt(variance + a.Epsilon);
+                    for (int span = start; span < end;) {
+                        int spanEnd = min(end, span + inner - span % inner);
+                        float* p1 = x1 + a.Offset(1, span);
+                        float* p2 = x2 + a.Offset(2, span);
+                        float* p3 = x3 + a.Offset(3, span);
+                        for (int i = span; i < spanEnd; i++) {
+                            int t = i - span;
+                            float r0 = x0[i];
+                            float r1 = p1[t * t1];
+                            float r2 = p2[t * t2];
+                            float r3 = p3[t * t3];
+                            float r4 = r1 * ((r0 - mean) / den) + r2;
+                            float r5 = r4 * r3;
+                            y0[i] = r5;
+                        }
+                        span = spanEnd;
+                    }
+                }
+            }
+        }
+
+        // e4|5|-,-,-,-,-|RowValue;Mul 5 3;Add 6 4;Swish 7 3f800000 00000000|InstanceNorm 0 1 2 358637bd|8|FBBBB/F
+        private static JobHandle Schedule_5b4adb2e7968d44a(in FusedArgs args, JobHandle dependency) {
+            var job = new Job_5b4adb2e7968d44a { a = args };
+            return job.Schedule(args.Rows, max(1, FusedArgs.Block / max(1, args.RowLength)), dependency);
+        }
+
+        [BurstCompile(OptimizeFor = OptimizeFor.Performance, FloatMode = FloatMode.Default, FloatPrecision = FloatPrecision.Standard)]
+        private struct Job_5b4adb2e7968d44a : IJobParallelFor {
+            public FusedArgs a;
+
+            public void Execute(int block) {
+                float* x0 = (float*)a.Ptr[0];
+                float* x1 = (float*)a.Ptr[1];
+                float* x2 = (float*)a.Ptr[2];
+                float* x3 = (float*)a.Ptr[3];
+                float* x4 = (float*)a.Ptr[4];
+                float* y0 = (float*)a.Ptr[FusedArgs.MaxInputs + 0];
+                int start = block * a.RowLength;
+                int end = start + a.RowLength;
+                float n = a.RowLength;
+                int inner = a.Rank > 0 ? a.Dims[a.Rank - 1] : 1;
+                int t1 = a.Rank > 0 ? a.Strides[1 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                int t2 = a.Rank > 0 ? a.Strides[2 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                int t3 = a.Rank > 0 ? a.Strides[3 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                int t4 = a.Rank > 0 ? a.Strides[4 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                if (a.RowLength <= 4096) {
+                    float* row = stackalloc float[4096];
+                    for (int span = start; span < end;) {
+                        int spanEnd = min(end, span + inner - span % inner);
+                        float* p1 = x1 + a.Offset(1, span);
+                        float* p2 = x2 + a.Offset(2, span);
+                        float* p3 = x3 + a.Offset(3, span);
+                        float* p4 = x4 + a.Offset(4, span);
+                        for (int i = span; i < spanEnd; i++) {
+                            int t = i - span;
+                            float r0 = x0[i];
+                            float r1 = p1[t * t1];
+                            float r2 = p2[t * t2];
+                            float r3 = p3[t * t3];
+                            float r4 = p4[t * t4];
+                            row[i - start] = r0;
+                        }
+                        span = spanEnd;
+                    }
+                    float mean = FusedRowSum(row, a.RowLength) / n;
+                    float variance = FusedRowSumSquares(row, a.RowLength) / n - mean * mean;
+                    float den = sqrt(variance + a.Epsilon);
+                    for (int span = start; span < end;) {
+                        int spanEnd = min(end, span + inner - span % inner);
+                        float* p1 = x1 + a.Offset(1, span);
+                        float* p2 = x2 + a.Offset(2, span);
+                        float* p3 = x3 + a.Offset(3, span);
+                        float* p4 = x4 + a.Offset(4, span);
+                        for (int i = span; i < spanEnd; i++) {
+                            int t = i - span;
+                            float r0 = x0[i];
+                            float r1 = p1[t * t1];
+                            float r2 = p2[t * t2];
+                            float r3 = p3[t * t3];
+                            float r4 = p4[t * t4];
+                            float r5 = r1 * ((row[i - start] - mean) / den) + r2;
+                            float r6 = r5 * r3;
+                            float r7 = r6 + r4;
+                            float r8 = r7 / (1.0f + exp(-(asfloat(0x3f800000u) * r7)));
+                            y0[i] = r8;
+                        }
+                        span = spanEnd;
+                    }
+                } else {
+                    float acc = 0.0f, acc2 = 0.0f;
+                    for (int span = start; span < end;) {
+                        int spanEnd = min(end, span + inner - span % inner);
+                        float* p1 = x1 + a.Offset(1, span);
+                        float* p2 = x2 + a.Offset(2, span);
+                        float* p3 = x3 + a.Offset(3, span);
+                        float* p4 = x4 + a.Offset(4, span);
+                        for (int i = span; i < spanEnd; i++) {
+                            int t = i - span;
+                            float r0 = x0[i];
+                            float r1 = p1[t * t1];
+                            float r2 = p2[t * t2];
+                            float r3 = p3[t * t3];
+                            float r4 = p4[t * t4];
+                            acc += r0;
+                            acc2 += r0 * r0;
+                        }
+                        span = spanEnd;
+                    }
+                    float mean = acc / n;
+                    float variance = acc2 / n - mean * mean;
+                    float den = sqrt(variance + a.Epsilon);
+                    for (int span = start; span < end;) {
+                        int spanEnd = min(end, span + inner - span % inner);
+                        float* p1 = x1 + a.Offset(1, span);
+                        float* p2 = x2 + a.Offset(2, span);
+                        float* p3 = x3 + a.Offset(3, span);
+                        float* p4 = x4 + a.Offset(4, span);
+                        for (int i = span; i < spanEnd; i++) {
+                            int t = i - span;
+                            float r0 = x0[i];
+                            float r1 = p1[t * t1];
+                            float r2 = p2[t * t2];
+                            float r3 = p3[t * t3];
+                            float r4 = p4[t * t4];
+                            float r5 = r1 * ((r0 - mean) / den) + r2;
+                            float r6 = r5 * r3;
+                            float r7 = r6 + r4;
+                            float r8 = r7 / (1.0f + exp(-(asfloat(0x3f800000u) * r7)));
+                            y0[i] = r8;
                         }
                         span = spanEnd;
                     }

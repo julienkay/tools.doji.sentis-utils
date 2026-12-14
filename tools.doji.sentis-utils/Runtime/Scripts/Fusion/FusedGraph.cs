@@ -142,10 +142,10 @@ namespace Doji.AI.Fusion {
                     sinks.Add(root);
                     int input = Visit(_reduction.inputs[0], -1, null, 0, "", 0);
                     int scale = -1, bias = -1;
-                    if (kind is FusedReduction.RMSNorm or FusedReduction.LayerNorm) {
+                    if (kind is FusedReduction.RMSNorm or FusedReduction.LayerNorm or FusedReduction.InstanceNorm) {
                         scale = Visit(_reduction.inputs[1], root, _reduction, 1, "", 0);
                     }
-                    if (kind == FusedReduction.LayerNorm) {
+                    if (kind is FusedReduction.LayerNorm or FusedReduction.InstanceNorm) {
                         bias = Visit(_reduction.inputs[2], root, _reduction, 2, "", 0);
                     }
                     row = new FusedRow(kind, input, scale, bias, epsilon);

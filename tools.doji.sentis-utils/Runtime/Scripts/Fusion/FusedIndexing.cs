@@ -139,7 +139,7 @@ namespace Doji.AI.Fusion {
                     s[layer.outputs[0]] = x.Reduce(Ints(ints, layer, 1, false), keepdims);
                     return true;
                 }
-                case L.Softmax or L.LogSoftmax or L.RMSNormalization or L.LayerNormalization:
+                case L.Softmax or L.LogSoftmax or L.RMSNormalization or L.LayerNormalization or L.InstanceNormalization:
                     s[layer.outputs[0]] = x;
                     return true;
                 case L.Reshape r:
@@ -417,7 +417,14 @@ namespace Doji.AI.Fusion {
                 if (domain.rank == 0) {
                     return Fail("a reduction of a scalar");
                 }
-                launch.RowLength = domain[-1];
+                if (program.Row.Kind == FusedReduction.InstanceNorm) {
+                    if (domain.rank < 3) {
+                        return Fail("an InstanceNormalization of fewer than 3 axes");
+                    }
+                    launch.RowLength = domain.Length(2); // one row per channel
+                } else {
+                    launch.RowLength = domain[-1];
+                }
                 if (launch.RowLength == 0) {
                     return Fail("empty rows"); // the layers write what a reduction of nothing gives
                 }
@@ -437,10 +444,18 @@ namespace Doji.AI.Fusion {
             var maps = new Map[graph.Nodes.Length];
             foreach (int n in graph.Sinks) {
                 var shape = shapes[graph.Nodes[n].Tensor];
-                if (shape.length != domain.length || !SameUpToLeadingOnes(shape, domain)) {
+                if (shape.length == domain.length && SameUpToLeadingOnes(shape, domain)) {
+                    maps[n] = Restrict(space, root, domain, shape);
+                } else if (graph.Reduction != null && shape.length == domain.length) {
+                    // An output after a Reshape of the normalized values (GroupNorm's reshape back): its values in
+                    // the order of the domain. The check of the epilogue's reads below keeps that order honest.
+                    maps[n] = Reshape(space, root, domain, shape);
+                    if (maps[n] == null) {
+                        return Fail($"no index math from {domain} to an output of {shape}");
+                    }
+                } else {
                     return Fail($"two outputs of different shapes ({shape} and {domain})");
                 }
-                maps[n] = Restrict(space, root, domain, shape);
             }
             for (int n = 0; n < graph.Nodes.Length; n++) {
                 var node = graph.Nodes[n];
@@ -531,6 +546,15 @@ namespace Doji.AI.Fusion {
             var layer = node.Step;
             var vs = shapes[vTensor];
             var us = shapes[node.Tensor];
+            if (layer is L.InstanceNormalization) {
+                // The scale and bias of a channel: axis 1 of the input.
+                if (us.rank != 1 || vs.rank < 3) {
+                    return null;
+                }
+                var u = space.NewMap(1);
+                u.Copy(0, v, 1);
+                return u;
+            }
             if (FusedProgram.TryGetOp(layer, out _, out _, out _) || layer is L.Expand or L.RMSNormalization or L.LayerNormalization) {
                 // A norm's scale and bias broadcast to its input as an elementwise layer's input does.
                 return Restrict(space, v, vs, us);

@@ -67,7 +67,11 @@ namespace Doji.AI.Fusion {
         /// Whether the reduction <paramref name="layer"/> writes a tensor the size of its input (a normalization), so
         /// elementwise layers after it can run in the same row kernel.
         /// </summary>
-        internal static bool IsRowNormalization(Layer layer) => layer is L.Softmax or L.LogSoftmax or L.RMSNormalization or L.LayerNormalization;
+        internal static bool IsRowNormalization(Layer layer) => layer is L.Softmax or L.LogSoftmax or L.RMSNormalization or L.LayerNormalization or
+            L.InstanceNormalization;
+
+        /// <summary>Whether <paramref name="layer"/> only renames the axes of its input: its values keep their order.</summary>
+        internal static bool KeepsOrder(Layer layer) => layer is L.Reshape or L.Flatten or L.Squeeze or L.Unsqueeze or L.Identity;
 
         /// <summary>
         /// A rough cost of one output value of an elementwise layer, in simple arithmetic operations: 4 for

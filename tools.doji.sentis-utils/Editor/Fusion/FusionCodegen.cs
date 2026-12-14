@@ -632,6 +632,7 @@ namespace Doji.AI.Fusion {
                     Later(tail, tail, true);
                     break;
                 }
+                case FusedReduction.InstanceNorm:
                 case FusedReduction.LayerNorm: {
                     sb.Append("    float acc = 0.0f, acc2 = 0.0f;\n");
                     First("acc += v;\nacc2 += v * v;");
@@ -812,6 +813,7 @@ float FusedGroupMax(float v, uint t)
                     cachedSb.Append("                float den = sqrt(FusedRowSumSquares(row, a.RowLength) / n + a.Epsilon);\n");
                     AppendCpuPass(cachedSb, k, spans, StoreRow(k, $"r{row.Scale} * (row[i - start] / den)", false));
                     break;
+                case FusedReduction.InstanceNorm:
                 case FusedReduction.LayerNorm:
                     cachedSb.Append("                float mean = FusedRowSum(row, a.RowLength) / n;\n");
                     cachedSb.Append("                float variance = FusedRowSumSquares(row, a.RowLength) / n - mean * mean;\n");
@@ -863,6 +865,7 @@ float FusedGroupMax(float v, uint t)
                     longSb.Append("                float den = sqrt(acc / n + a.Epsilon);\n");
                     AppendCpuPass(longSb, k, spans, StoreRow(k, $"r{row.Scale} * ({x} / den)", false));
                     break;
+                case FusedReduction.InstanceNorm:
                 case FusedReduction.LayerNorm:
                     longSb.Append("                float acc = 0.0f, acc2 = 0.0f;\n");
                     AppendCpuPass(longSb, k, spans, writes + $"acc += {x};\nacc2 += {x} * {x};");

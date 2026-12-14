@@ -151,6 +151,8 @@ namespace Doji.AI.Fusion {
             private readonly int[][] _dataInputs;
             /// <summary>The data readers of each tensor: layer position and input slot.</summary>
             private readonly Dictionary<int, List<(int node, int slot)>> _readers = new();
+            /// <summary>Every layer that reads each tensor, shape and CPU reads included: the order a fused layer must keep.</summary>
+            private readonly Dictionary<int, List<int>> _dependents = new();
             private readonly Dictionary<int, int> _producer = new();
 
             /// <summary>The group of each layer: a representative layer position (union-find).</summary>
@@ -185,6 +187,12 @@ namespace Doji.AI.Fusion {
                     var inputs = new List<int>();
                     for (int slot = 0; slot < layer.inputs.Length; slot++) {
                         int tensor = layer.inputs[slot];
+                        if (tensor >= 0) {
+                            if (!_dependents.TryGetValue(tensor, out var all)) {
+                                _dependents[tensor] = all = new List<int>();
+                            }
+                            all.Add(i);
+                        }
                         if (tensor < 0 || layer.IsInputCPURead(slot) || layer.IsInputNoDataDependency(slot)) {
                             continue;
                         }
@@ -287,6 +295,8 @@ namespace Doji.AI.Fusion {
                 switch (layer) {
                     case L.RMSNormalization or L.LayerNormalization:
                         return true;
+                    case L.InstanceNormalization:
+                        return _sizes.Rank(layer.inputs[0]) >= 3; // a row per channel: axes 2 and on
                     case L.Softmax softmax:
                         return IsLastAxis(softmax.axis, layer.inputs[0]);
                     case L.LogSoftmax logSoftmax:
@@ -356,7 +366,8 @@ namespace Doji.AI.Fusion {
                 bool epilogue = (_reduction[gp] >= 0 && (_reduction[gp] == p || _epilogue.Contains(p)));
                 if (epilogue) {
                     int r = _reduction[gp];
-                    if (!known || !_options.NormEpilogue || !OpClasses.IsRowNormalization(_layers[r]) || _class[c] != OpClass.Elementwise ||
+                    bool joins = _class[c] == OpClass.Elementwise || _class[c] == OpClass.Layout && OpClasses.KeepsOrder(consumer);
+                    if (!known || !_options.NormEpilogue || !OpClasses.IsRowNormalization(_layers[r]) || !joins ||
                         n != nOut || nOut != OutputElements(r)) {
                         return;
                     }
@@ -410,10 +421,10 @@ namespace Doji.AI.Fusion {
                 var seen = new HashSet<int>();
                 foreach (int m in members) {
                     foreach (int output in _layers[m].outputs) {
-                        if (output < 0 || !_readers.TryGetValue(output, out var readers)) {
+                        if (output < 0 || !_dependents.TryGetValue(output, out var readers)) {
                             continue;
                         }
-                        foreach (var (reader, _) in readers) {
+                        foreach (int reader in readers) {
                             if (!members.Contains(reader) && reader < last && seen.Add(reader)) {
                                 stack.Push(reader);
                             }
@@ -423,10 +434,10 @@ namespace Doji.AI.Fusion {
                 while (stack.Count > 0) {
                     int node = stack.Pop();
                     foreach (int output in _layers[node].outputs) {
-                        if (output < 0 || !_readers.TryGetValue(output, out var readers)) {
+                        if (output < 0 || !_dependents.TryGetValue(output, out var readers)) {
                             continue;
                         }
-                        foreach (var (reader, _) in readers) {
+                        foreach (int reader in readers) {
                             if (members.Contains(reader)) {
                                 return true;
                             }

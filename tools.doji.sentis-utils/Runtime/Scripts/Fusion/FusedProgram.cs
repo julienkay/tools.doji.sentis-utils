@@ -52,6 +52,11 @@ namespace Doji.AI.Fusion {
         Min,
         /// <summary>LogSoftmax: x - (max + log(sum(exp(x - max)))), the size of the input.</summary>
         LogSoftmax,
+        /// <summary>
+        /// InstanceNormalization: LayerNorm's formula over each channel's values (axes 2 and on, one row), with the
+        /// scale and bias of the channel. GroupNorm is one over a (N, groups, -1) reshape.
+        /// </summary>
+        InstanceNorm,
     }
 
     /// <summary>
@@ -324,6 +329,7 @@ namespace Doji.AI.Fusion {
                 case L.LogSoftmax: kind = FusedReduction.LogSoftmax; return true;
                 case L.RMSNormalization r: kind = FusedReduction.RMSNorm; epsilon = r.epsilon; return true;
                 case L.LayerNormalization l: kind = FusedReduction.LayerNorm; epsilon = l.epsilon; return true;
+                case L.InstanceNormalization i: kind = FusedReduction.InstanceNorm; epsilon = i.epsilon; return true;
                 default: kind = FusedReduction.None; return false;
             }
         }

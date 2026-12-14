@@ -464,6 +464,49 @@ namespace Doji.AI.Editor.Tests {
                 },
             },
             new() {
+                // GroupNorm as Crisp's VAE builds it without Fused.GroupNorm: Reshape to (1, groups, -1),
+                // InstanceNorm, Reshape back, the channel scale and shift, SiLU. One kernel.
+                Name = "GroupNormSilu",
+                Shapes = new[] { new TensorShape(1, 16, 12, 10), new TensorShape(1, 16, 1, 1), new TensorShape(1, 16, 1, 1) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(1, 16, 12, 10), "x");
+                    var scale = graph.AddInput<float>(new TensorShape(1, 16, 1, 1), "scale");
+                    var bias = graph.AddInput<float>(new TensorShape(1, 16, 1, 1), "bias");
+                    var ones = F.Constant(new Tensor<float>(new TensorShape(4), new[] { 1f, 1f, 1f, 1f }));
+                    var zeros = F.Constant(new Tensor<float>(new TensorShape(4), new float[4]));
+                    var normalized = F.InstanceNorm(x.Reshape(new[] { 1, 4, -1 }), ones, zeros, 1e-6f).Reshape(new[] { 1, 16, 12, 10 });
+                    var y = normalized * scale + bias;
+                    return graph.Compile(y * F.Sigmoid(y));
+                },
+            },
+            new() {
+                // InstanceNorm over the spatial axes of a 4D input, after a chain, with a scale and bias per channel.
+                Name = "InstanceNormChain",
+                Shapes = new[] { new TensorShape(2, 6, 9, 7), new TensorShape(6), new TensorShape(6) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(2, 6, 9, 7), "x");
+                    var s = graph.AddInput<float>(new TensorShape(6), "s");
+                    var b = graph.AddInput<float>(new TensorShape(6), "b");
+                    return graph.Compile(F.InstanceNorm(x * 2f + 1f, s, b, 1e-5f));
+                },
+            },
+            new() {
+                // Groups longer than the kernels keep between passes, as in the VAE (rows of 32768 here).
+                Name = "LongRowGroupNorm",
+                Shapes = new[] { new TensorShape(1, 32, 64, 64), new TensorShape(1, 32, 1, 1) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(1, 32, 64, 64), "x");
+                    var scale = graph.AddInput<float>(new TensorShape(1, 32, 1, 1), "scale");
+                    var ones = F.Constant(new Tensor<float>(new TensorShape(4), new[] { 1f, 1f, 1f, 1f }));
+                    var zeros = F.Constant(new Tensor<float>(new TensorShape(4), new float[4]));
+                    var normalized = F.InstanceNorm(x.Reshape(new[] { 1, 4, -1 }), ones, zeros, 1e-6f).Reshape(new[] { 1, 32, 64, 64 });
+                    return graph.Compile(normalized * scale);
+                },
+            },
+            new() {
                 Name = "NotGenerated",
                 Generated = false,
                 Shapes = new[] { Matrix, Matrix },
