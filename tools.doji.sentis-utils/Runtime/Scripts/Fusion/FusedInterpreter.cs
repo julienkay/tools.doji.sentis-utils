@@ -568,6 +568,9 @@ namespace Doji.AI.Fusion {
             int r1 = min(r0 + RowsPerIteration(a), a.Rows);
             var kind = (FusedReduction)code.RowKind;
             float* y = (float*)a.Ptr[FusedArgs.MaxInputs + RowOutput()];
+            if (DirectRows(r0, r1, y)) {
+                return;
+            }
             float* xv = regs + code.RowInput * Width;
             for (int r = r0; r < r1; r += perBlock) {
                 int rows = min(perBlock, r1 - r);
@@ -600,6 +603,85 @@ namespace Doji.AI.Fusion {
                     y[r + i] = acc;
                 }
             }
+        }
+
+        /// <summary>
+        /// Short rows that reduce one input directly (a box downsample: no instruction before the reduction, no other
+        /// output, no Concat or Gather on the read), rows r0 to r1 - 1; false when the launch is not of that kind.
+        /// The reduced axes are the innermost axes and their sizes multiply to the row length, so a value's offset is
+        /// its row's base plus an offset that is the same in every row: those are computed once, and the row base
+        /// steps with a carry over the kept axes. Each row is then a sum of loads, without the blocks of the general
+        /// path.
+        /// </summary>
+        private bool DirectRows(int r0, int r1, float* y) {
+            int m = code.RowInput;
+            if (m >= code.InputCount || code.PrologueCount != 0 || code.OutputCount != 1 || code.Guard[m] != 0 ||
+                code.Looked[m] != 0 || code.ReadMode[m] == FusedCode.Scalar) {
+                return false;
+            }
+            int len = a.RowLength, rank = a.Rank;
+            // The kept axes are 0 to k - 1: the axes after them multiply to the row length.
+            int k = rank, product = 1;
+            while (k > 0 && product < len) {
+                product *= a.Dims[--k];
+            }
+            if (product != len) {
+                return false;
+            }
+            bool full = code.ReadMode[m] == FusedCode.Full;
+            int* rel = stackalloc int[FusedProgram.ShortRow];
+            int origin = full ? 0 : a.Offset(m, 0);
+            for (int j = 0; j < len; j++) {
+                rel[j] = full ? j : a.Offset(m, j) - origin;
+            }
+            var c = new Coordinates();
+            int rest = r0;
+            for (int axis = k - 1; axis >= 0; axis--) {
+                int d = a.Dims[axis];
+                c.X[axis] = rest % d;
+                rest /= d;
+            }
+            int baseIndex = m * FusedArgs.MaxRank;
+            int rowBase = full ? r0 * len : a.Offset(m, r0 * len);
+            float* x = (float*)a.Ptr[m];
+            var kind = (FusedReduction)code.RowKind;
+            for (int r = r0; r < r1; r++) {
+                float* p = x + rowBase;
+                float acc = p[rel[0]];
+                switch (kind) {
+                    case FusedReduction.Max:
+                        for (int j = 1; j < len; j++) {
+                            acc = max(acc, p[rel[j]]);
+                        }
+                        break;
+                    case FusedReduction.Min:
+                        for (int j = 1; j < len; j++) {
+                            acc = min(acc, p[rel[j]]);
+                        }
+                        break;
+                    default:
+                        for (int j = 1; j < len; j++) {
+                            acc += p[rel[j]];
+                        }
+                        break;
+                }
+                y[r] = kind == FusedReduction.Mean ? acc / len : acc;
+                // The next row's base.
+                if (full) {
+                    rowBase += len;
+                    continue;
+                }
+                for (int axis = k - 1; axis >= 0; axis--) {
+                    int stride = a.Strides[baseIndex + axis];
+                    rowBase += stride;
+                    if (++c.X[axis] < a.Dims[axis]) {
+                        break;
+                    }
+                    c.X[axis] = 0;
+                    rowBase -= stride * a.Dims[axis];
+                }
+            }
+            return true;
         }
 
         private void Row(int row, float* regs, int* q, int* off) {
