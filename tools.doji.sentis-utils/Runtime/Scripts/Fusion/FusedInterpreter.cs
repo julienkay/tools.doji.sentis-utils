@@ -81,9 +81,6 @@ namespace Doji.AI.Fusion {
                 }
             }
             code.ConcatCount = concat;
-            if (program.LookupCount > 0 && program.HasRow) {
-                return false; // the groups keep Gathers out of row reductions
-            }
             code.LookupCount = program.LookupCount;
             code.TermCount = program.Terms.Count;
             for (int t = 0; t < program.Terms.Count; t++) {

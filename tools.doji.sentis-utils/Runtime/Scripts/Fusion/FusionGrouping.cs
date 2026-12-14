@@ -480,8 +480,7 @@ namespace Doji.AI.Fusion {
             }
 
             /// <summary>
-            /// Whether the group <paramref name="members"/> keeps its Gathers within what a kernel does: no closing
-            /// reduction, no Reshape or Concat between a Gather and the tensors it reads (a gathered coordinate is not a
+            /// Whether the group <paramref name="members"/> keeps its Gathers within what a kernel does: no Reshape or Concat between a Gather and the tensors it reads (a gathered coordinate is not a
             /// multiple of the positions), and at most <see cref="FusedProgram.MaxLookups"/> lookups and
             /// <see cref="FusedProgram.MaxTerms"/> lookup terms, which the program of the group counts.
             /// </summary>
@@ -489,9 +488,6 @@ namespace Doji.AI.Fusion {
                 var gathers = merged.Where(i => _layers[i] is L.Gather).ToList();
                 if (gathers.Count == 0) {
                     return true;
-                }
-                if (reduction >= 0) {
-                    return false;
                 }
                 var stack = new Stack<int>();
                 var seen = new HashSet<int>();
@@ -512,7 +508,7 @@ namespace Doji.AI.Fusion {
                     }
                 }
                 try {
-                    FusedGraph.Build(merged.Select(i => _layers[i]).ToList(), outputs, _ => null, out _);
+                    FusedGraph.Build(merged.Select(i => _layers[i]).ToList(), outputs, _ => null, out _, reduction >= 0 ? _layers[reduction] : null);
                 } catch (Exception) {
                     return false;
                 }

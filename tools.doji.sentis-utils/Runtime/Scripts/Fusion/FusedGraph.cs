@@ -236,9 +236,6 @@ namespace Doji.AI.Fusion {
                 if (terms.Count > FusedProgram.MaxTerms) {
                     throw new NotSupportedException($"More than {FusedProgram.MaxTerms} lookup terms in one group.");
                 }
-                if (_lookupTables.Count > 0 && _reduction != null) {
-                    throw new NotSupportedException("A Gather in a group with a reduction.");
-                }
                 return new FusedProgram(_readNodes.Count, _guards.Select(Renumber).ToArray(), instructions, outputRegisters, row, _lookupTables.Count, terms);
             }
 

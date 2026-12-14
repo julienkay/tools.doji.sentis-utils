@@ -532,7 +532,8 @@ namespace Doji.AI.Fusion {
             var program = k.program;
             return Enumerable.Range(0, program.InputCount).Where(m => ReadMode(k, m) == 'B').Select(m => ($"o{m}", $"B{m}", $"S{m}"))
                 .Concat(Enumerable.Range(0, program.Outputs.Count).Where(j => OutputMode(k, j) == 'B').Select(j => ($"w{j}", "0", $"W{j}")))
-                .Concat(Enumerable.Range(0, program.ConcatCount).Select(q => ($"q{q}", $"CB{q}", $"C{q}"))).ToList();
+                .Concat(Enumerable.Range(0, program.ConcatCount).Select(q => ($"q{q}", $"CB{q}", $"C{q}")))
+                .Concat(Enumerable.Range(0, program.LookupCount).Select(l => ($"g{l}", $"GB{l}", $"G{l}"))).ToList();
         }
 
         /// <summary>
@@ -569,7 +570,8 @@ namespace Doji.AI.Fusion {
             var stridedOutputs = Enumerable.Range(0, program.Outputs.Count).Where(j => OutputMode(k, j) == 'B').ToList();
             int concatCount = program.ConcatCount;
             var init = stridedReads.Select(m => $"o{m} = B{m}").Concat(stridedOutputs.Select(j => $"w{j} = 0"))
-                .Concat(Enumerable.Range(0, concatCount).Select(q => $"q{q} = CB{q}")).ToList();
+                .Concat(Enumerable.Range(0, concatCount).Select(q => $"q{q} = CB{q}"))
+                .Concat(Enumerable.Range(0, program.LookupCount).Select(l => $"g{l} = GB{l}")).ToList();
             if (init.Count > 0) {
                 var forms = StridedForms(k);
                 sb.Append("int ").Append(string.Join(", ", forms.Select(f => f.name))).Append(";\n");
@@ -589,8 +591,11 @@ namespace Doji.AI.Fusion {
                 }
                 sb.Append("    }\n}\n");
             }
+            for (int l = 0; l < program.LookupCount; l++) {
+                sb.Append($"int v{l} = T{l}[g{l}];\nif (v{l} < 0)\n    v{l} += GD{l};\n");
+            }
             for (int m = 0; m < program.InputCount; m++) {
-                string index = ReadMode(k, m) switch { 'F' => "i", 'S' => $"B{m}", _ => $"o{m}" };
+                string index = ReadMode(k, m) switch { 'F' => "i", 'S' => $"B{m}", _ => $"o{m}" + TermSum(program, m, true) };
                 string value = $"X{m}[{index}]";
                 string guard = Guard(program, m);
                 sb.Append(guard == null ? $"float r{m} = {value};\n" : $"float r{m} = ({guard}) ? {value} : 0.0f;\n");
@@ -612,9 +617,6 @@ namespace Doji.AI.Fusion {
         /// </summary>
         private static void EmitRowHlsl(StringBuilder sb, (string key, string hash, FusedProgram program, string modes) k) {
             var program = k.program;
-            if (program.LookupCount > 0) {
-                throw new NotSupportedException("A row kernel with lookups: the groups keep Gathers out of reductions.");
-            }
             var row = program.Row;
             int jr = RowOutput(program);
             string x = $"r{row.Input}";
@@ -877,13 +879,22 @@ float FusedGroupMax(float v, uint t)
                 for (int q = 0; q < concatCount; q++) {
                     sb.Append($"                    int qs{q} = a.Offset({FusedIndexing.ConcatSlot + q}, span);\n");
                 }
+                for (int l = 0; l < program.LookupCount; l++) {
+                    sb.Append($"                    int gs{l} = a.Offset({FusedIndexing.LookupSlot + l}, span);\n");
+                }
                 sb.Append("                    for (int i = span; i < spanEnd; i++) {\n");
                 indent = "                        ";
                 sb.Append($"{indent}int t = i - span;\n");
                 for (int q = 0; q < concatCount; q++) {
                     sb.Append($"{indent}int q{q} = qs{q} + t * tq{q};\n");
                 }
+                for (int l = 0; l < program.LookupCount; l++) {
+                    sb.Append($"{indent}int v{l} = T{l}[gs{l} + t * tg{l}];\n{indent}v{l} += v{l} < 0 ? D{l} : 0;\n");
+                }
             } else {
+                if (program.LookupCount > 0) {
+                    throw new NotSupportedException("Lookups outside spans.");
+                }
                 sb.Append("                for (int i = start; i < end; i++) {\n");
                 indent = "                    ";
             }
@@ -892,7 +903,7 @@ float FusedGroupMax(float v, uint t)
                 string value = ReadMode(k, m) switch {
                     'F' => $"x{m}[i]",
                     'S' => guard == null ? $"s{m}" : $"x{m}[a.Base[{m}]]",
-                    _ => $"p{m}[t * t{m}]",
+                    _ => $"p{m}[t * t{m}{TermSum(program, m, false)}]",
                 };
                 sb.Append(guard == null ? $"{indent}float r{m} = {value};\n" : $"{indent}float r{m} = ({guard}) ? {value} : 0.0f;\n");
             }
@@ -911,9 +922,6 @@ float FusedGroupMax(float v, uint t)
         /// in each pass.
         /// </summary>
         private static void EmitRowCSharp(StringBuilder sb, (string key, string hash, FusedProgram program, string modes) k) {
-            if (k.program.LookupCount > 0) {
-                throw new NotSupportedException("A row kernel with lookups: the groups keep Gathers out of reductions.");
-            }
             var program = k.program;
             var row = program.Row;
             int jr = RowOutput(program);
@@ -936,6 +944,13 @@ float FusedGroupMax(float v, uint t)
                 for (int q = 0; q < concatCount; q++) {
                     sb.Append($"                int tq{q} = {Innermost(FusedIndexing.ConcatSlot + q)};\n");
                     sb.Append($"                int CL{q} = a.Splits[{2 * q}], CM{q} = a.Splits[{2 * q + 1}];\n");
+                }
+                for (int l = 0; l < program.LookupCount; l++) {
+                    sb.Append($"                int tg{l} = {Innermost(FusedIndexing.LookupSlot + l)};\n");
+                    sb.Append($"                int* T{l} = (int*)a.Tables[{l}];\n                int D{l} = a.TableDim[{l}];\n");
+                }
+                for (int t = 0; t < program.Terms.Count; t++) {
+                    sb.Append($"                int ts{t} = a.TermStride[{t}];\n");
                 }
             }
             var writes = new StringBuilder();

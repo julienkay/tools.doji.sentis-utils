@@ -612,6 +612,40 @@ namespace Doji.AI.Editor.Tests {
                 },
             },
             new() {
+                // A Softmax over the gathered columns of a scaled input.
+                Name = "GatheredSoftmax",
+                Shapes = new[] { new TensorShape(5, 8) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(5, 8), "x");
+                    return graph.Compile(F.Softmax((x * 0.5f).IndexSelect(1, Ints(12, i => Math.Clamp(i - 2, 0, 7))), -1));
+                },
+            },
+            new() {
+                // A LayerNorm of gathered rows (one counted from the end), then an epilogue.
+                Name = "GatheredLayerNormEpilogue",
+                Shapes = new[] { new TensorShape(4, 6, 16), new TensorShape(16), new TensorShape(16) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(4, 6, 16), "x");
+                    var s = graph.AddInput<float>(new TensorShape(16), "s");
+                    var c = graph.AddInput<float>(new TensorShape(16), "c");
+                    var picked = x.IndexSelect(0, F.Constant(new Tensor<int>(new TensorShape(3), new[] { 3, 0, -1 })));
+                    return graph.Compile(F.Tanh(F.LayerNorm(picked + 1f, s, c, 1e-5f)) * 2f);
+                },
+            },
+            new() {
+                // A mean over the middle axis of an upsampled band: Gathers before a reduction over an inner axis.
+                Name = "GatheredInnerMean",
+                Shapes = new[] { new TensorShape(8, 16, 3) },
+                Build = () => {
+                    var graph = new FunctionalGraph();
+                    var x = graph.AddInput<float>(new TensorShape(8, 16, 3), "x");
+                    var up = x.IndexSelect(0, Ints(32, i => i / 4)).IndexSelect(1, Ints(64, i => i / 4));
+                    return graph.Compile(F.ReduceMean(up * up, new[] { 1 }, keepdim: false));
+                },
+            },
+            new() {
                 Name = "NotGenerated",
                 Generated = false,
                 Shapes = new[] { Matrix, Matrix },
