@@ -88,6 +88,19 @@ namespace Doji.AI.Fusion {
         /// <summary>The number of job iterations for <see cref="Length"/> values.</summary>
         public int Blocks => (Length + Block - 1) / Block;
 
+        /// <summary>
+        /// How much form <paramref name="slot"/> changes from the start of one run of the innermost axis to the start
+        /// of the next, when <see cref="FusedRuns.Next"/> stepped outer axis <paramref name="axis"/> and set the axes
+        /// after it back to 0.
+        /// </summary>
+        public int RunStep(int slot, int axis) {
+            int step = Strides[slot * MaxRank + axis];
+            for (int j = axis + 1; j < Rank - 1; j++) {
+                step -= Strides[slot * MaxRank + j] * (Dims[j] - 1);
+            }
+            return step;
+        }
+
         /// <summary>The value of form <paramref name="slot"/> at output value <paramref name="i"/>.</summary>
         public int Offset(int slot, int i) {
             int offset = Base[slot];
@@ -97,6 +110,35 @@ namespace Doji.AI.Fusion {
                 i /= d;
             }
             return offset;
+        }
+    }
+
+    /// <summary>
+    /// The coordinates of the outer axes (all but the innermost) of a generated CPU kernel's span loop. Stepping them
+    /// with a carry replaces a division by each axis at every span: with a short innermost axis (4 channels) those
+    /// divisions were most of the kernel.
+    /// </summary>
+    public unsafe struct FusedRuns {
+        private fixed int _x[FusedArgs.MaxRank];
+
+        /// <summary>Starts at run <paramref name="run"/>: output value run * the innermost dimension.</summary>
+        public void Start(in FusedArgs a, int run) {
+            for (int axis = a.Rank - 2; axis >= 0; axis--) {
+                int d = a.Dims[axis];
+                _x[axis] = run % d;
+                run /= d;
+            }
+        }
+
+        /// <summary>Moves to the next run; returns the outer axis that stepped, or -1 past the last run.</summary>
+        public int Next(in FusedArgs a) {
+            for (int axis = a.Rank - 2; axis >= 0; axis--) {
+                if (++_x[axis] < a.Dims[axis]) {
+                    return axis;
+                }
+                _x[axis] = 0;
+            }
+            return -1;
         }
     }
 

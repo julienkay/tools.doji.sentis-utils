@@ -219,28 +219,51 @@ namespace Doji.AI.Editor.Tests {
                 int CL4 = a.Splits[8], CM4 = a.Splits[9];
                 int tq5 = a.Rank > 0 ? a.Strides[29 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 int CL5 = a.Splits[10], CM5 = a.Splits[11];
+                var runs = new FusedRuns();
+                runs.Start(in a, start / inner);
+                int rb0 = a.Offset(0, start - start % inner);
+                int rb1 = a.Offset(1, start - start % inner);
+                int rb2 = a.Offset(2, start - start % inner);
+                int rb3 = a.Offset(3, start - start % inner);
+                int rb4 = a.Offset(4, start - start % inner);
+                int rb5 = a.Offset(5, start - start % inner);
+                int rb6 = a.Offset(6, start - start % inner);
+                int rb7 = a.Offset(7, start - start % inner);
+                int rb8 = a.Offset(8, start - start % inner);
+                int rb9 = a.Offset(9, start - start % inner);
+                int rb10 = a.Offset(10, start - start % inner);
+                int rb11 = a.Offset(11, start - start % inner);
+                int rb12 = a.Offset(12, start - start % inner);
+                int rb13 = a.Offset(13, start - start % inner);
+                int rb24 = a.Offset(24, start - start % inner);
+                int rb25 = a.Offset(25, start - start % inner);
+                int rb26 = a.Offset(26, start - start % inner);
+                int rb27 = a.Offset(27, start - start % inner);
+                int rb28 = a.Offset(28, start - start % inner);
+                int rb29 = a.Offset(29, start - start % inner);
                 for (int span = start; span < end;) {
                     int spanEnd = min(end, span + inner - span % inner);
-                    float* p0 = x0 + a.Offset(0, span);
-                    float* p1 = x1 + a.Offset(1, span);
-                    float* p2 = x2 + a.Offset(2, span);
-                    float* p3 = x3 + a.Offset(3, span);
-                    float* p4 = x4 + a.Offset(4, span);
-                    float* p5 = x5 + a.Offset(5, span);
-                    float* p6 = x6 + a.Offset(6, span);
-                    float* p7 = x7 + a.Offset(7, span);
-                    float* p8 = x8 + a.Offset(8, span);
-                    float* p9 = x9 + a.Offset(9, span);
-                    float* p10 = x10 + a.Offset(10, span);
-                    float* p11 = x11 + a.Offset(11, span);
-                    float* p12 = x12 + a.Offset(12, span);
-                    float* p13 = x13 + a.Offset(13, span);
-                    int qs0 = a.Offset(24, span);
-                    int qs1 = a.Offset(25, span);
-                    int qs2 = a.Offset(26, span);
-                    int qs3 = a.Offset(27, span);
-                    int qs4 = a.Offset(28, span);
-                    int qs5 = a.Offset(29, span);
+                    int sx = span % inner;
+                    float* p0 = x0 + rb0 + sx * t0;
+                    float* p1 = x1 + rb1 + sx * t1;
+                    float* p2 = x2 + rb2 + sx * t2;
+                    float* p3 = x3 + rb3 + sx * t3;
+                    float* p4 = x4 + rb4 + sx * t4;
+                    float* p5 = x5 + rb5 + sx * t5;
+                    float* p6 = x6 + rb6 + sx * t6;
+                    float* p7 = x7 + rb7 + sx * t7;
+                    float* p8 = x8 + rb8 + sx * t8;
+                    float* p9 = x9 + rb9 + sx * t9;
+                    float* p10 = x10 + rb10 + sx * t10;
+                    float* p11 = x11 + rb11 + sx * t11;
+                    float* p12 = x12 + rb12 + sx * t12;
+                    float* p13 = x13 + rb13 + sx * t13;
+                    int qs0 = rb24 + sx * tq0;
+                    int qs1 = rb25 + sx * tq1;
+                    int qs2 = rb26 + sx * tq2;
+                    int qs3 = rb27 + sx * tq3;
+                    int qs4 = rb28 + sx * tq4;
+                    int qs5 = rb29 + sx * tq5;
                     for (int i = span; i < spanEnd; i++) {
                         int t = i - span;
                         int q0 = qs0 + t * tq0;
@@ -285,6 +308,29 @@ namespace Doji.AI.Editor.Tests {
                         y1[i] = r31;
                     }
                     span = spanEnd;
+                    if (span < end) {
+                        int stepped = runs.Next(in a);
+                        rb0 += a.RunStep(0, stepped);
+                        rb1 += a.RunStep(1, stepped);
+                        rb2 += a.RunStep(2, stepped);
+                        rb3 += a.RunStep(3, stepped);
+                        rb4 += a.RunStep(4, stepped);
+                        rb5 += a.RunStep(5, stepped);
+                        rb6 += a.RunStep(6, stepped);
+                        rb7 += a.RunStep(7, stepped);
+                        rb8 += a.RunStep(8, stepped);
+                        rb9 += a.RunStep(9, stepped);
+                        rb10 += a.RunStep(10, stepped);
+                        rb11 += a.RunStep(11, stepped);
+                        rb12 += a.RunStep(12, stepped);
+                        rb13 += a.RunStep(13, stepped);
+                        rb24 += a.RunStep(24, stepped);
+                        rb25 += a.RunStep(25, stepped);
+                        rb26 += a.RunStep(26, stepped);
+                        rb27 += a.RunStep(27, stepped);
+                        rb28 += a.RunStep(28, stepped);
+                        rb29 += a.RunStep(29, stepped);
+                    }
                 }
             }
         }
@@ -350,11 +396,17 @@ namespace Doji.AI.Editor.Tests {
                 int D1 = a.TableDim[1];
                 int ts0 = a.TermStride[0];
                 int ts1 = a.TermStride[1];
+                var runs = new FusedRuns();
+                runs.Start(in a, start / inner);
+                int rb0 = a.Offset(0, start - start % inner);
+                int rb32 = a.Offset(32, start - start % inner);
+                int rb33 = a.Offset(33, start - start % inner);
                 for (int span = start; span < end;) {
                     int spanEnd = min(end, span + inner - span % inner);
-                    float* p0 = x0 + a.Offset(0, span);
-                    int gs0 = a.Offset(32, span);
-                    int gs1 = a.Offset(33, span);
+                    int sx = span % inner;
+                    float* p0 = x0 + rb0 + sx * t0;
+                    int gs0 = rb32 + sx * tg0;
+                    int gs1 = rb33 + sx * tg1;
                     for (int i = span; i < spanEnd; i++) {
                         int t = i - span;
                         int v0 = T0[gs0 + t * tg0];
@@ -366,6 +418,12 @@ namespace Doji.AI.Editor.Tests {
                         y0[i] = r1;
                     }
                     span = spanEnd;
+                    if (span < end) {
+                        int stepped = runs.Next(in a);
+                        rb0 += a.RunStep(0, stepped);
+                        rb32 += a.RunStep(32, stepped);
+                        rb33 += a.RunStep(33, stepped);
+                    }
                 }
             }
         }
@@ -390,9 +448,14 @@ namespace Doji.AI.Editor.Tests {
                 int t0 = a.Rank > 0 ? a.Strides[0 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 if (a.RowLength <= 4096) {
                     float* row = stackalloc float[4096];
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb0 = a.Offset(0, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p0 = x0 + a.Offset(0, span);
+                        int sx = span % inner;
+                        float* p0 = x0 + rb0 + sx * t0;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = p0[t * t0];
@@ -400,13 +463,23 @@ namespace Doji.AI.Editor.Tests {
                             row[i - start] = r1;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb0 += a.RunStep(0, stepped);
+                        }
+                    }
                     }
                     y0[block] = FusedRowSum(row, a.RowLength);
                 } else {
                     float acc = 0.0f;
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb0 = a.Offset(0, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p0 = x0 + a.Offset(0, span);
+                        int sx = span % inner;
+                        float* p0 = x0 + rb0 + sx * t0;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = p0[t * t0];
@@ -414,6 +487,11 @@ namespace Doji.AI.Editor.Tests {
                             acc += r1;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb0 += a.RunStep(0, stepped);
+                        }
+                    }
                     }
                     y0[block] = acc;
                 }
@@ -631,9 +709,14 @@ namespace Doji.AI.Editor.Tests {
                 int t0 = a.Rank > 0 ? a.Strides[0 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 if (a.RowLength <= 4096) {
                     float* row = stackalloc float[4096];
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb0 = a.Offset(0, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p0 = x0 + a.Offset(0, span);
+                        int sx = span % inner;
+                        float* p0 = x0 + rb0 + sx * t0;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = p0[t * t0];
@@ -641,13 +724,23 @@ namespace Doji.AI.Editor.Tests {
                             row[i - start] = r1;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb0 += a.RunStep(0, stepped);
+                        }
+                    }
                     }
                     y0[block] = FusedRowSum(row, a.RowLength) / n;
                 } else {
                     float acc = 0.0f;
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb0 = a.Offset(0, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p0 = x0 + a.Offset(0, span);
+                        int sx = span % inner;
+                        float* p0 = x0 + rb0 + sx * t0;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = p0[t * t0];
@@ -655,6 +748,11 @@ namespace Doji.AI.Editor.Tests {
                             acc += r1;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb0 += a.RunStep(0, stepped);
+                        }
+                    }
                     }
                     y0[block] = acc / n;
                 }
@@ -686,11 +784,17 @@ namespace Doji.AI.Editor.Tests {
                 int D1 = a.TableDim[1];
                 int ts0 = a.TermStride[0];
                 int ts1 = a.TermStride[1];
+                var runs = new FusedRuns();
+                runs.Start(in a, start / inner);
+                int rb0 = a.Offset(0, start - start % inner);
+                int rb32 = a.Offset(32, start - start % inner);
+                int rb33 = a.Offset(33, start - start % inner);
                 for (int span = start; span < end;) {
                     int spanEnd = min(end, span + inner - span % inner);
-                    float* p0 = x0 + a.Offset(0, span);
-                    int gs0 = a.Offset(32, span);
-                    int gs1 = a.Offset(33, span);
+                    int sx = span % inner;
+                    float* p0 = x0 + rb0 + sx * t0;
+                    int gs0 = rb32 + sx * tg0;
+                    int gs1 = rb33 + sx * tg1;
                     for (int i = span; i < spanEnd; i++) {
                         int t = i - span;
                         int v0 = T0[gs0 + t * tg0];
@@ -702,6 +806,12 @@ namespace Doji.AI.Editor.Tests {
                         y0[i] = r1;
                     }
                     span = spanEnd;
+                    if (span < end) {
+                        int stepped = runs.Next(in a);
+                        rb0 += a.RunStep(0, stepped);
+                        rb32 += a.RunStep(32, stepped);
+                        rb33 += a.RunStep(33, stepped);
+                    }
                 }
             }
         }
@@ -816,9 +926,14 @@ namespace Doji.AI.Editor.Tests {
                 int t0 = a.Rank > 0 ? a.Strides[0 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 if (a.RowLength <= 4096) {
                     float* row = stackalloc float[4096];
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb0 = a.Offset(0, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p0 = x0 + a.Offset(0, span);
+                        int sx = span % inner;
+                        float* p0 = x0 + rb0 + sx * t0;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = p0[t * t0];
@@ -826,13 +941,23 @@ namespace Doji.AI.Editor.Tests {
                             row[i - start] = r1;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb0 += a.RunStep(0, stepped);
+                        }
+                    }
                     }
                     y0[block] = FusedRowMax(row, a.RowLength);
                 } else {
                     float acc = float.NegativeInfinity;
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb0 = a.Offset(0, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p0 = x0 + a.Offset(0, span);
+                        int sx = span % inner;
+                        float* p0 = x0 + rb0 + sx * t0;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = p0[t * t0];
@@ -840,6 +965,11 @@ namespace Doji.AI.Editor.Tests {
                             acc = max(acc, r1);
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb0 += a.RunStep(0, stepped);
+                        }
+                    }
                     }
                     y0[block] = acc;
                 }
@@ -871,11 +1001,17 @@ namespace Doji.AI.Editor.Tests {
                 int D1 = a.TableDim[1];
                 int ts0 = a.TermStride[0];
                 int ts1 = a.TermStride[1];
+                var runs = new FusedRuns();
+                runs.Start(in a, start / inner);
+                int rb0 = a.Offset(0, start - start % inner);
+                int rb32 = a.Offset(32, start - start % inner);
+                int rb33 = a.Offset(33, start - start % inner);
                 for (int span = start; span < end;) {
                     int spanEnd = min(end, span + inner - span % inner);
-                    float* p0 = x0 + a.Offset(0, span);
-                    int gs0 = a.Offset(32, span);
-                    int gs1 = a.Offset(33, span);
+                    int sx = span % inner;
+                    float* p0 = x0 + rb0 + sx * t0;
+                    int gs0 = rb32 + sx * tg0;
+                    int gs1 = rb33 + sx * tg1;
                     for (int i = span; i < spanEnd; i++) {
                         int t = i - span;
                         int v0 = T0[gs0 + t * tg0];
@@ -886,6 +1022,12 @@ namespace Doji.AI.Editor.Tests {
                         y0[i] = r0;
                     }
                     span = spanEnd;
+                    if (span < end) {
+                        int stepped = runs.Next(in a);
+                        rb0 += a.RunStep(0, stepped);
+                        rb32 += a.RunStep(32, stepped);
+                        rb33 += a.RunStep(33, stepped);
+                    }
                 }
             }
         }
@@ -910,28 +1052,48 @@ namespace Doji.AI.Editor.Tests {
                 int t0 = a.Rank > 0 ? a.Strides[0 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 if (a.RowLength <= 4096) {
                     float* row = stackalloc float[4096];
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb0 = a.Offset(0, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p0 = x0 + a.Offset(0, span);
+                        int sx = span % inner;
+                        float* p0 = x0 + rb0 + sx * t0;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = p0[t * t0];
                             row[i - start] = r0;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb0 += a.RunStep(0, stepped);
+                        }
+                    }
                     }
                     y0[block] = FusedRowSum(row, a.RowLength) / n;
                 } else {
                     float acc = 0.0f;
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb0 = a.Offset(0, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p0 = x0 + a.Offset(0, span);
+                        int sx = span % inner;
+                        float* p0 = x0 + rb0 + sx * t0;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = p0[t * t0];
                             acc += r0;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb0 += a.RunStep(0, stepped);
+                        }
+                    }
                     }
                     y0[block] = acc / n;
                 }
@@ -962,10 +1124,16 @@ namespace Doji.AI.Editor.Tests {
                 int ts0 = a.TermStride[0];
                 if (a.RowLength <= 4096) {
                     float* row = stackalloc float[4096];
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb0 = a.Offset(0, start - start % inner);
+                    int rb32 = a.Offset(32, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p0 = x0 + a.Offset(0, span);
-                        int gs0 = a.Offset(32, span);
+                        int sx = span % inner;
+                        float* p0 = x0 + rb0 + sx * t0;
+                        int gs0 = rb32 + sx * tg0;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             int v0 = T0[gs0 + t * tg0];
@@ -974,6 +1142,12 @@ namespace Doji.AI.Editor.Tests {
                             row[i - start] = r0;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb0 += a.RunStep(0, stepped);
+                            rb32 += a.RunStep(32, stepped);
+                        }
+                    }
                     }
                     float m = FusedRowMax(row, a.RowLength);
                     float sum = FusedRowExp(row, a.RowLength, m);
@@ -982,10 +1156,16 @@ namespace Doji.AI.Editor.Tests {
                     }
                 } else {
                     float acc = float.NegativeInfinity;
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb0 = a.Offset(0, start - start % inner);
+                    int rb32 = a.Offset(32, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p0 = x0 + a.Offset(0, span);
-                        int gs0 = a.Offset(32, span);
+                        int sx = span % inner;
+                        float* p0 = x0 + rb0 + sx * t0;
+                        int gs0 = rb32 + sx * tg0;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             int v0 = T0[gs0 + t * tg0];
@@ -994,13 +1174,25 @@ namespace Doji.AI.Editor.Tests {
                             acc = max(acc, r0);
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb0 += a.RunStep(0, stepped);
+                            rb32 += a.RunStep(32, stepped);
+                        }
+                    }
                     }
                     float m = acc;
                     float acc2 = 0.0f;
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb0 = a.Offset(0, start - start % inner);
+                    int rb32 = a.Offset(32, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p0 = x0 + a.Offset(0, span);
-                        int gs0 = a.Offset(32, span);
+                        int sx = span % inner;
+                        float* p0 = x0 + rb0 + sx * t0;
+                        int gs0 = rb32 + sx * tg0;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             int v0 = T0[gs0 + t * tg0];
@@ -1009,12 +1201,24 @@ namespace Doji.AI.Editor.Tests {
                             acc2 += exp(r0 - m);
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb0 += a.RunStep(0, stepped);
+                            rb32 += a.RunStep(32, stepped);
+                        }
+                    }
                     }
                     float sum = acc2;
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb0 = a.Offset(0, start - start % inner);
+                    int rb32 = a.Offset(32, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p0 = x0 + a.Offset(0, span);
-                        int gs0 = a.Offset(32, span);
+                        int sx = span % inner;
+                        float* p0 = x0 + rb0 + sx * t0;
+                        int gs0 = rb32 + sx * tg0;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             int v0 = T0[gs0 + t * tg0];
@@ -1023,6 +1227,12 @@ namespace Doji.AI.Editor.Tests {
                             y0[i] = exp(r0 - m) / sum;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb0 += a.RunStep(0, stepped);
+                            rb32 += a.RunStep(32, stepped);
+                        }
+                    }
                     }
                 }
             }
@@ -1046,9 +1256,13 @@ namespace Doji.AI.Editor.Tests {
                 float* y0 = (float*)a.Ptr[FusedArgs.MaxInputs + 0];
                 int inner = a.Rank > 0 ? a.Dims[a.Rank - 1] : 1;
                 int t1 = a.Rank > 0 ? a.Strides[1 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                var runs = new FusedRuns();
+                runs.Start(in a, start / inner);
+                int rb1 = a.Offset(1, start - start % inner);
                 for (int span = start; span < end;) {
                     int spanEnd = min(end, span + inner - span % inner);
-                    float* p1 = x1 + a.Offset(1, span);
+                    int sx = span % inner;
+                    float* p1 = x1 + rb1 + sx * t1;
                     for (int i = span; i < spanEnd; i++) {
                         int t = i - span;
                         float r0 = x0[i];
@@ -1066,6 +1280,10 @@ namespace Doji.AI.Editor.Tests {
                         y0[i] = r11;
                     }
                     span = spanEnd;
+                    if (span < end) {
+                        int stepped = runs.Next(in a);
+                        rb1 += a.RunStep(1, stepped);
+                    }
                 }
             }
         }
@@ -1088,9 +1306,13 @@ namespace Doji.AI.Editor.Tests {
                 float* y0 = (float*)a.Ptr[FusedArgs.MaxInputs + 0];
                 int inner = a.Rank > 0 ? a.Dims[a.Rank - 1] : 1;
                 int t0 = a.Rank > 0 ? a.Strides[0 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                var runs = new FusedRuns();
+                runs.Start(in a, start / inner);
+                int rb0 = a.Offset(0, start - start % inner);
                 for (int span = start; span < end;) {
                     int spanEnd = min(end, span + inner - span % inner);
-                    float* p0 = x0 + a.Offset(0, span);
+                    int sx = span % inner;
+                    float* p0 = x0 + rb0 + sx * t0;
                     for (int i = span; i < spanEnd; i++) {
                         int t = i - span;
                         float r0 = p0[t * t0];
@@ -1100,6 +1322,10 @@ namespace Doji.AI.Editor.Tests {
                         y0[i] = r3;
                     }
                     span = spanEnd;
+                    if (span < end) {
+                        int stepped = runs.Next(in a);
+                        rb0 += a.RunStep(0, stepped);
+                    }
                 }
             }
         }
@@ -1209,10 +1435,15 @@ namespace Doji.AI.Editor.Tests {
                 int* T0 = (int*)a.Tables[0];
                 int D0 = a.TableDim[0];
                 int ts0 = a.TermStride[0];
+                var runs = new FusedRuns();
+                runs.Start(in a, start / inner);
+                int rb0 = a.Offset(0, start - start % inner);
+                int rb32 = a.Offset(32, start - start % inner);
                 for (int span = start; span < end;) {
                     int spanEnd = min(end, span + inner - span % inner);
-                    float* p0 = x0 + a.Offset(0, span);
-                    int gs0 = a.Offset(32, span);
+                    int sx = span % inner;
+                    float* p0 = x0 + rb0 + sx * t0;
+                    int gs0 = rb32 + sx * tg0;
                     for (int i = span; i < spanEnd; i++) {
                         int t = i - span;
                         int v0 = T0[gs0 + t * tg0];
@@ -1224,6 +1455,11 @@ namespace Doji.AI.Editor.Tests {
                         y0[i] = r3;
                     }
                     span = spanEnd;
+                    if (span < end) {
+                        int stepped = runs.Next(in a);
+                        rb0 += a.RunStep(0, stepped);
+                        rb32 += a.RunStep(32, stepped);
+                    }
                 }
             }
         }
@@ -1247,10 +1483,15 @@ namespace Doji.AI.Editor.Tests {
                 int inner = a.Rank > 0 ? a.Dims[a.Rank - 1] : 1;
                 int t0 = a.Rank > 0 ? a.Strides[0 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 int t1 = a.Rank > 0 ? a.Strides[1 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                var runs = new FusedRuns();
+                runs.Start(in a, start / inner);
+                int rb0 = a.Offset(0, start - start % inner);
+                int rb1 = a.Offset(1, start - start % inner);
                 for (int span = start; span < end;) {
                     int spanEnd = min(end, span + inner - span % inner);
-                    float* p0 = x0 + a.Offset(0, span);
-                    float* p1 = x1 + a.Offset(1, span);
+                    int sx = span % inner;
+                    float* p0 = x0 + rb0 + sx * t0;
+                    float* p1 = x1 + rb1 + sx * t1;
                     for (int i = span; i < spanEnd; i++) {
                         int t = i - span;
                         float r0 = p0[t * t0];
@@ -1260,6 +1501,11 @@ namespace Doji.AI.Editor.Tests {
                         y0[i] = r3;
                     }
                     span = spanEnd;
+                    if (span < end) {
+                        int stepped = runs.Next(in a);
+                        rb0 += a.RunStep(0, stepped);
+                        rb1 += a.RunStep(1, stepped);
+                    }
                 }
             }
         }
@@ -1285,9 +1531,14 @@ namespace Doji.AI.Editor.Tests {
                 int t1 = a.Rank > 0 ? a.Strides[1 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 if (a.RowLength <= 4096) {
                     float* row = stackalloc float[4096];
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -1295,12 +1546,22 @@ namespace Doji.AI.Editor.Tests {
                             row[i - start] = r0;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                        }
+                    }
                     }
                     float m = FusedRowMax(row, a.RowLength);
                     float sum = FusedRowExp(row, a.RowLength, m);
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -1310,12 +1571,22 @@ namespace Doji.AI.Editor.Tests {
                             y0[i] = r3;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                        }
+                    }
                     }
                 } else {
                     float acc = float.NegativeInfinity;
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -1323,12 +1594,22 @@ namespace Doji.AI.Editor.Tests {
                             acc = max(acc, r0);
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                        }
+                    }
                     }
                     float m = acc;
                     float acc2 = 0.0f;
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -1336,11 +1617,21 @@ namespace Doji.AI.Editor.Tests {
                             acc2 += exp(r0 - m);
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                        }
+                    }
                     }
                     float sum = acc2;
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -1350,6 +1641,11 @@ namespace Doji.AI.Editor.Tests {
                             y0[i] = r3;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                        }
+                    }
                     }
                 }
             }
@@ -1376,9 +1672,14 @@ namespace Doji.AI.Editor.Tests {
                 int t1 = a.Rank > 0 ? a.Strides[1 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 if (a.RowLength <= 4096) {
                     float* row = stackalloc float[4096];
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -1388,6 +1689,11 @@ namespace Doji.AI.Editor.Tests {
                             row[i - start] = r3;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                        }
+                    }
                     }
                     float m = FusedRowMax(row, a.RowLength);
                     float sum = FusedRowExp(row, a.RowLength, m);
@@ -1396,9 +1702,14 @@ namespace Doji.AI.Editor.Tests {
                     }
                 } else {
                     float acc = float.NegativeInfinity;
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -1408,12 +1719,22 @@ namespace Doji.AI.Editor.Tests {
                             acc = max(acc, r3);
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                        }
+                    }
                     }
                     float m = acc;
                     float acc2 = 0.0f;
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -1423,11 +1744,21 @@ namespace Doji.AI.Editor.Tests {
                             acc2 += exp(r3 - m);
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                        }
+                    }
                     }
                     float sum = acc2;
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -1437,6 +1768,11 @@ namespace Doji.AI.Editor.Tests {
                             y0[i] = exp(r3 - m) / sum;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                        }
+                    }
                     }
                 }
             }
@@ -1463,9 +1799,14 @@ namespace Doji.AI.Editor.Tests {
                 int t1 = a.Rank > 0 ? a.Strides[1 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 if (a.RowLength <= 4096) {
                     float* row = stackalloc float[4096];
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -1475,6 +1816,11 @@ namespace Doji.AI.Editor.Tests {
                             row[i - start] = r3;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                        }
+                    }
                     }
                     float m = FusedRowMax(row, a.RowLength);
                     float acc2 = 0.0f;
@@ -1487,9 +1833,14 @@ namespace Doji.AI.Editor.Tests {
                     }
                 } else {
                     float acc = float.NegativeInfinity;
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -1499,12 +1850,22 @@ namespace Doji.AI.Editor.Tests {
                             acc = max(acc, r3);
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                        }
+                    }
                     }
                     float m = acc;
                     float acc2 = 0.0f;
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -1514,11 +1875,21 @@ namespace Doji.AI.Editor.Tests {
                             acc2 += exp(r3 - m);
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                        }
+                    }
                     }
                     float l = m + log(acc2);
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -1528,6 +1899,11 @@ namespace Doji.AI.Editor.Tests {
                             y0[i] = r3 - l;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                        }
+                    }
                     }
                 }
             }
@@ -1552,10 +1928,15 @@ namespace Doji.AI.Editor.Tests {
                 int inner = a.Rank > 0 ? a.Dims[a.Rank - 1] : 1;
                 int t0 = a.Rank > 0 ? a.Strides[0 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 int t1 = a.Rank > 0 ? a.Strides[1 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                var runs = new FusedRuns();
+                runs.Start(in a, start / inner);
+                int rb0 = a.Offset(0, start - start % inner);
+                int rb1 = a.Offset(1, start - start % inner);
                 for (int span = start; span < end;) {
                     int spanEnd = min(end, span + inner - span % inner);
-                    float* p0 = x0 + a.Offset(0, span);
-                    float* p1 = x1 + a.Offset(1, span);
+                    int sx = span % inner;
+                    float* p0 = x0 + rb0 + sx * t0;
+                    float* p1 = x1 + rb1 + sx * t1;
                     for (int i = span; i < spanEnd; i++) {
                         int t = i - span;
                         float r0 = p0[t * t0];
@@ -1565,6 +1946,11 @@ namespace Doji.AI.Editor.Tests {
                         y0[i] = r3;
                     }
                     span = spanEnd;
+                    if (span < end) {
+                        int stepped = runs.Next(in a);
+                        rb0 += a.RunStep(0, stepped);
+                        rb1 += a.RunStep(1, stepped);
+                    }
                 }
             }
         }
@@ -1689,10 +2075,16 @@ namespace Doji.AI.Editor.Tests {
                 int t1 = a.Rank > 0 ? a.Strides[1 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 if (a.RowLength <= 4096) {
                     float* row = stackalloc float[4096];
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb0 = a.Offset(0, start - start % inner);
+                    int rb1 = a.Offset(1, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p0 = x0 + a.Offset(0, span);
-                        float* p1 = x1 + a.Offset(1, span);
+                        int sx = span % inner;
+                        float* p0 = x0 + rb0 + sx * t0;
+                        float* p1 = x1 + rb1 + sx * t1;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = p0[t * t0];
@@ -1701,12 +2093,24 @@ namespace Doji.AI.Editor.Tests {
                             row[i - start] = r2;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb0 += a.RunStep(0, stepped);
+                            rb1 += a.RunStep(1, stepped);
+                        }
+                    }
                     }
                     float den = sqrt(FusedRowSumSquares(row, a.RowLength) / n + a.Epsilon);
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb0 = a.Offset(0, start - start % inner);
+                    int rb1 = a.Offset(1, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p0 = x0 + a.Offset(0, span);
-                        float* p1 = x1 + a.Offset(1, span);
+                        int sx = span % inner;
+                        float* p0 = x0 + rb0 + sx * t0;
+                        float* p1 = x1 + rb1 + sx * t1;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = p0[t * t0];
@@ -1715,13 +2119,25 @@ namespace Doji.AI.Editor.Tests {
                             y0[i] = r1 * (row[i - start] / den);
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb0 += a.RunStep(0, stepped);
+                            rb1 += a.RunStep(1, stepped);
+                        }
+                    }
                     }
                 } else {
                     float acc = 0.0f;
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb0 = a.Offset(0, start - start % inner);
+                    int rb1 = a.Offset(1, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p0 = x0 + a.Offset(0, span);
-                        float* p1 = x1 + a.Offset(1, span);
+                        int sx = span % inner;
+                        float* p0 = x0 + rb0 + sx * t0;
+                        float* p1 = x1 + rb1 + sx * t1;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = p0[t * t0];
@@ -1730,12 +2146,24 @@ namespace Doji.AI.Editor.Tests {
                             acc += r2 * r2;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb0 += a.RunStep(0, stepped);
+                            rb1 += a.RunStep(1, stepped);
+                        }
+                    }
                     }
                     float den = sqrt(acc / n + a.Epsilon);
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb0 = a.Offset(0, start - start % inner);
+                    int rb1 = a.Offset(1, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p0 = x0 + a.Offset(0, span);
-                        float* p1 = x1 + a.Offset(1, span);
+                        int sx = span % inner;
+                        float* p0 = x0 + rb0 + sx * t0;
+                        float* p1 = x1 + rb1 + sx * t1;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = p0[t * t0];
@@ -1744,6 +2172,12 @@ namespace Doji.AI.Editor.Tests {
                             y0[i] = r1 * (r2 / den);
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb0 += a.RunStep(0, stepped);
+                            rb1 += a.RunStep(1, stepped);
+                        }
+                    }
                     }
                 }
             }
@@ -1776,12 +2210,19 @@ namespace Doji.AI.Editor.Tests {
                 int D1 = a.TableDim[1];
                 int ts0 = a.TermStride[0];
                 int ts1 = a.TermStride[1];
+                var runs = new FusedRuns();
+                runs.Start(in a, start / inner);
+                int rb0 = a.Offset(0, start - start % inner);
+                int rb1 = a.Offset(1, start - start % inner);
+                int rb32 = a.Offset(32, start - start % inner);
+                int rb33 = a.Offset(33, start - start % inner);
                 for (int span = start; span < end;) {
                     int spanEnd = min(end, span + inner - span % inner);
-                    float* p0 = x0 + a.Offset(0, span);
-                    float* p1 = x1 + a.Offset(1, span);
-                    int gs0 = a.Offset(32, span);
-                    int gs1 = a.Offset(33, span);
+                    int sx = span % inner;
+                    float* p0 = x0 + rb0 + sx * t0;
+                    float* p1 = x1 + rb1 + sx * t1;
+                    int gs0 = rb32 + sx * tg0;
+                    int gs1 = rb33 + sx * tg1;
                     for (int i = span; i < spanEnd; i++) {
                         int t = i - span;
                         int v0 = T0[gs0 + t * tg0];
@@ -1796,6 +2237,13 @@ namespace Doji.AI.Editor.Tests {
                         y0[i] = r4;
                     }
                     span = spanEnd;
+                    if (span < end) {
+                        int stepped = runs.Next(in a);
+                        rb0 += a.RunStep(0, stepped);
+                        rb1 += a.RunStep(1, stepped);
+                        rb32 += a.RunStep(32, stepped);
+                        rb33 += a.RunStep(33, stepped);
+                    }
                 }
             }
         }
@@ -1821,11 +2269,17 @@ namespace Doji.AI.Editor.Tests {
                 int t1 = a.Rank > 0 ? a.Strides[1 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 int tq0 = a.Rank > 0 ? a.Strides[24 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 int CL0 = a.Splits[0], CM0 = a.Splits[1];
+                var runs = new FusedRuns();
+                runs.Start(in a, start / inner);
+                int rb0 = a.Offset(0, start - start % inner);
+                int rb1 = a.Offset(1, start - start % inner);
+                int rb24 = a.Offset(24, start - start % inner);
                 for (int span = start; span < end;) {
                     int spanEnd = min(end, span + inner - span % inner);
-                    float* p0 = x0 + a.Offset(0, span);
-                    float* p1 = x1 + a.Offset(1, span);
-                    int qs0 = a.Offset(24, span);
+                    int sx = span % inner;
+                    float* p0 = x0 + rb0 + sx * t0;
+                    float* p1 = x1 + rb1 + sx * t1;
+                    int qs0 = rb24 + sx * tq0;
                     for (int i = span; i < spanEnd; i++) {
                         int t = i - span;
                         int q0 = qs0 + t * tq0;
@@ -1835,6 +2289,12 @@ namespace Doji.AI.Editor.Tests {
                         y0[i] = r2;
                     }
                     span = spanEnd;
+                    if (span < end) {
+                        int stepped = runs.Next(in a);
+                        rb0 += a.RunStep(0, stepped);
+                        rb1 += a.RunStep(1, stepped);
+                        rb24 += a.RunStep(24, stepped);
+                    }
                 }
             }
         }
@@ -1862,9 +2322,14 @@ namespace Doji.AI.Editor.Tests {
                 int t2 = a.Rank > 0 ? a.Strides[2 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 if (a.RowLength <= 4096) {
                     float* row = stackalloc float[4096];
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb2 = a.Offset(2, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p2 = x2 + a.Offset(2, span);
+                        int sx = span % inner;
+                        float* p2 = x2 + rb2 + sx * t2;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -1876,11 +2341,21 @@ namespace Doji.AI.Editor.Tests {
                             row[i - start] = r4;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb2 += a.RunStep(2, stepped);
+                        }
+                    }
                     }
                     float den = sqrt(FusedRowSumSquares(row, a.RowLength) / n + a.Epsilon);
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb2 = a.Offset(2, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p2 = x2 + a.Offset(2, span);
+                        int sx = span % inner;
+                        float* p2 = x2 + rb2 + sx * t2;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -1891,12 +2366,22 @@ namespace Doji.AI.Editor.Tests {
                             y1[i] = r2 * (row[i - start] / den);
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb2 += a.RunStep(2, stepped);
+                        }
+                    }
                     }
                 } else {
                     float acc = 0.0f;
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb2 = a.Offset(2, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p2 = x2 + a.Offset(2, span);
+                        int sx = span % inner;
+                        float* p2 = x2 + rb2 + sx * t2;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -1908,11 +2393,21 @@ namespace Doji.AI.Editor.Tests {
                             acc += r4 * r4;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb2 += a.RunStep(2, stepped);
+                        }
+                    }
                     }
                     float den = sqrt(acc / n + a.Epsilon);
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb2 = a.Offset(2, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p2 = x2 + a.Offset(2, span);
+                        int sx = span % inner;
+                        float* p2 = x2 + rb2 + sx * t2;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -1923,6 +2418,11 @@ namespace Doji.AI.Editor.Tests {
                             y1[i] = r2 * (r4 / den);
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb2 += a.RunStep(2, stepped);
+                        }
+                    }
                     }
                 }
             }
@@ -2094,10 +2594,15 @@ namespace Doji.AI.Editor.Tests {
                 int inner = a.Rank > 0 ? a.Dims[a.Rank - 1] : 1;
                 int t1 = a.Rank > 0 ? a.Strides[1 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 int t2 = a.Rank > 0 ? a.Strides[2 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                var runs = new FusedRuns();
+                runs.Start(in a, start / inner);
+                int rb1 = a.Offset(1, start - start % inner);
+                int rb2 = a.Offset(2, start - start % inner);
                 for (int span = start; span < end;) {
                     int spanEnd = min(end, span + inner - span % inner);
-                    float* p1 = x1 + a.Offset(1, span);
-                    float* p2 = x2 + a.Offset(2, span);
+                    int sx = span % inner;
+                    float* p1 = x1 + rb1 + sx * t1;
+                    float* p2 = x2 + rb2 + sx * t2;
                     for (int i = span; i < spanEnd; i++) {
                         int t = i - span;
                         float r0 = x0[i];
@@ -2111,6 +2616,11 @@ namespace Doji.AI.Editor.Tests {
                         y1[i] = r6;
                     }
                     span = spanEnd;
+                    if (span < end) {
+                        int stepped = runs.Next(in a);
+                        rb1 += a.RunStep(1, stepped);
+                        rb2 += a.RunStep(2, stepped);
+                    }
                 }
             }
         }
@@ -2137,9 +2647,14 @@ namespace Doji.AI.Editor.Tests {
                 int t1 = a.Rank > 0 ? a.Strides[1 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 if (a.RowLength <= 4096) {
                     float* row = stackalloc float[4096];
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -2148,11 +2663,21 @@ namespace Doji.AI.Editor.Tests {
                             row[i - start] = r0;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                        }
+                    }
                     }
                     float den = sqrt(FusedRowSumSquares(row, a.RowLength) / n + a.Epsilon);
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -2164,12 +2689,22 @@ namespace Doji.AI.Editor.Tests {
                             y0[i] = r5;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                        }
+                    }
                     }
                 } else {
                     float acc = 0.0f;
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -2178,11 +2713,21 @@ namespace Doji.AI.Editor.Tests {
                             acc += r0 * r0;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                        }
+                    }
                     }
                     float den = sqrt(acc / n + a.Epsilon);
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -2194,6 +2739,11 @@ namespace Doji.AI.Editor.Tests {
                             y0[i] = r5;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                        }
+                    }
                     }
                 }
             }
@@ -2219,10 +2769,15 @@ namespace Doji.AI.Editor.Tests {
                 int inner = a.Rank > 0 ? a.Dims[a.Rank - 1] : 1;
                 int t1 = a.Rank > 0 ? a.Strides[1 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 int t2 = a.Rank > 0 ? a.Strides[2 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                var runs = new FusedRuns();
+                runs.Start(in a, start / inner);
+                int rb1 = a.Offset(1, start - start % inner);
+                int rb2 = a.Offset(2, start - start % inner);
                 for (int span = start; span < end;) {
                     int spanEnd = min(end, span + inner - span % inner);
-                    float* p1 = x1 + a.Offset(1, span);
-                    float* p2 = x2 + a.Offset(2, span);
+                    int sx = span % inner;
+                    float* p1 = x1 + rb1 + sx * t1;
+                    float* p2 = x2 + rb2 + sx * t2;
                     for (int i = span; i < spanEnd; i++) {
                         int t = i - span;
                         float r0 = x0[i];
@@ -2236,6 +2791,11 @@ namespace Doji.AI.Editor.Tests {
                         y0[i] = r7;
                     }
                     span = spanEnd;
+                    if (span < end) {
+                        int stepped = runs.Next(in a);
+                        rb1 += a.RunStep(1, stepped);
+                        rb2 += a.RunStep(2, stepped);
+                    }
                 }
             }
         }
@@ -2268,12 +2828,20 @@ namespace Doji.AI.Editor.Tests {
                 int ts0 = a.TermStride[0];
                 if (a.RowLength <= 4096) {
                     float* row = stackalloc float[4096];
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb0 = a.Offset(0, start - start % inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb32 = a.Offset(32, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p0 = x0 + a.Offset(0, span);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
-                        int gs0 = a.Offset(32, span);
+                        int sx = span % inner;
+                        float* p0 = x0 + rb0 + sx * t0;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        int gs0 = rb32 + sx * tg0;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             int v0 = T0[gs0 + t * tg0];
@@ -2285,16 +2853,32 @@ namespace Doji.AI.Editor.Tests {
                             row[i - start] = r3;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb0 += a.RunStep(0, stepped);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                            rb32 += a.RunStep(32, stepped);
+                        }
+                    }
                     }
                     float mean = FusedRowSum(row, a.RowLength) / n;
                     float variance = FusedRowSumSquares(row, a.RowLength) / n - mean * mean;
                     float den = sqrt(variance + a.Epsilon);
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb0 = a.Offset(0, start - start % inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb32 = a.Offset(32, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p0 = x0 + a.Offset(0, span);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
-                        int gs0 = a.Offset(32, span);
+                        int sx = span % inner;
+                        float* p0 = x0 + rb0 + sx * t0;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        int gs0 = rb32 + sx * tg0;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             int v0 = T0[gs0 + t * tg0];
@@ -2309,15 +2893,31 @@ namespace Doji.AI.Editor.Tests {
                             y0[i] = r6;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb0 += a.RunStep(0, stepped);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                            rb32 += a.RunStep(32, stepped);
+                        }
+                    }
                     }
                 } else {
                     float acc = 0.0f, acc2 = 0.0f;
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb0 = a.Offset(0, start - start % inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb32 = a.Offset(32, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p0 = x0 + a.Offset(0, span);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
-                        int gs0 = a.Offset(32, span);
+                        int sx = span % inner;
+                        float* p0 = x0 + rb0 + sx * t0;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        int gs0 = rb32 + sx * tg0;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             int v0 = T0[gs0 + t * tg0];
@@ -2330,16 +2930,32 @@ namespace Doji.AI.Editor.Tests {
                             acc2 += r3 * r3;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb0 += a.RunStep(0, stepped);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                            rb32 += a.RunStep(32, stepped);
+                        }
+                    }
                     }
                     float mean = acc / n;
                     float variance = acc2 / n - mean * mean;
                     float den = sqrt(variance + a.Epsilon);
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb0 = a.Offset(0, start - start % inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb32 = a.Offset(32, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p0 = x0 + a.Offset(0, span);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
-                        int gs0 = a.Offset(32, span);
+                        int sx = span % inner;
+                        float* p0 = x0 + rb0 + sx * t0;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        int gs0 = rb32 + sx * tg0;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             int v0 = T0[gs0 + t * tg0];
@@ -2354,6 +2970,14 @@ namespace Doji.AI.Editor.Tests {
                             y0[i] = r6;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb0 += a.RunStep(0, stepped);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                            rb32 += a.RunStep(32, stepped);
+                        }
+                    }
                     }
                 }
             }
@@ -2382,10 +3006,16 @@ namespace Doji.AI.Editor.Tests {
                 int t2 = a.Rank > 0 ? a.Strides[2 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 if (a.RowLength <= 4096) {
                     float* row = stackalloc float[4096];
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -2395,12 +3025,24 @@ namespace Doji.AI.Editor.Tests {
                             row[i - start] = r3;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                        }
+                    }
                     }
                     float den = sqrt(FusedRowSumSquares(row, a.RowLength) / n + a.Epsilon);
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -2413,13 +3055,25 @@ namespace Doji.AI.Editor.Tests {
                             y0[i] = r6;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                        }
+                    }
                     }
                 } else {
                     float acc = 0.0f;
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -2429,12 +3083,24 @@ namespace Doji.AI.Editor.Tests {
                             acc += r3 * r3;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                        }
+                    }
                     }
                     float den = sqrt(acc / n + a.Epsilon);
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -2447,6 +3113,12 @@ namespace Doji.AI.Editor.Tests {
                             y0[i] = r6;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                        }
+                    }
                     }
                 }
             }
@@ -2475,10 +3147,16 @@ namespace Doji.AI.Editor.Tests {
                 int t2 = a.Rank > 0 ? a.Strides[2 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 if (a.RowLength <= 4096) {
                     float* row = stackalloc float[4096];
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -2488,14 +3166,26 @@ namespace Doji.AI.Editor.Tests {
                             row[i - start] = r3;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                        }
+                    }
                     }
                     float mean = FusedRowSum(row, a.RowLength) / n;
                     float variance = FusedRowSumSquares(row, a.RowLength) / n - mean * mean;
                     float den = sqrt(variance + a.Epsilon);
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -2505,13 +3195,25 @@ namespace Doji.AI.Editor.Tests {
                             y0[i] = r1 * ((row[i - start] - mean) / den) + r2;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                        }
+                    }
                     }
                 } else {
                     float acc = 0.0f, acc2 = 0.0f;
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -2522,14 +3224,26 @@ namespace Doji.AI.Editor.Tests {
                             acc2 += r3 * r3;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                        }
+                    }
                     }
                     float mean = acc / n;
                     float variance = acc2 / n - mean * mean;
                     float den = sqrt(variance + a.Epsilon);
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -2539,6 +3253,12 @@ namespace Doji.AI.Editor.Tests {
                             y0[i] = r1 * ((r3 - mean) / den) + r2;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                        }
+                    }
                     }
                 }
             }
@@ -2563,9 +3283,13 @@ namespace Doji.AI.Editor.Tests {
                 float* y0 = (float*)a.Ptr[FusedArgs.MaxInputs + 0];
                 int inner = a.Rank > 0 ? a.Dims[a.Rank - 1] : 1;
                 int t2 = a.Rank > 0 ? a.Strides[2 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                var runs = new FusedRuns();
+                runs.Start(in a, start / inner);
+                int rb2 = a.Offset(2, start - start % inner);
                 for (int span = start; span < end;) {
                     int spanEnd = min(end, span + inner - span % inner);
-                    float* p2 = x2 + a.Offset(2, span);
+                    int sx = span % inner;
+                    float* p2 = x2 + rb2 + sx * t2;
                     for (int i = span; i < spanEnd; i++) {
                         int t = i - span;
                         float r0 = x0[i];
@@ -2576,6 +3300,10 @@ namespace Doji.AI.Editor.Tests {
                         y0[i] = r4;
                     }
                     span = spanEnd;
+                    if (span < end) {
+                        int stepped = runs.Next(in a);
+                        rb2 += a.RunStep(2, stepped);
+                    }
                 }
             }
         }
@@ -2600,10 +3328,15 @@ namespace Doji.AI.Editor.Tests {
                 int inner = a.Rank > 0 ? a.Dims[a.Rank - 1] : 1;
                 int t0 = a.Rank > 0 ? a.Strides[0 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 int t2 = a.Rank > 0 ? a.Strides[2 * FusedArgs.MaxRank + a.Rank - 1] : 0;
+                var runs = new FusedRuns();
+                runs.Start(in a, start / inner);
+                int rb0 = a.Offset(0, start - start % inner);
+                int rb2 = a.Offset(2, start - start % inner);
                 for (int span = start; span < end;) {
                     int spanEnd = min(end, span + inner - span % inner);
-                    float* p0 = x0 + a.Offset(0, span);
-                    float* p2 = x2 + a.Offset(2, span);
+                    int sx = span % inner;
+                    float* p0 = x0 + rb0 + sx * t0;
+                    float* p2 = x2 + rb2 + sx * t2;
                     for (int i = span; i < spanEnd; i++) {
                         int t = i - span;
                         float r0 = p0[t * t0];
@@ -2615,6 +3348,11 @@ namespace Doji.AI.Editor.Tests {
                         y0[i] = r5;
                     }
                     span = spanEnd;
+                    if (span < end) {
+                        int stepped = runs.Next(in a);
+                        rb0 += a.RunStep(0, stepped);
+                        rb2 += a.RunStep(2, stepped);
+                    }
                 }
             }
         }
@@ -2642,12 +3380,19 @@ namespace Doji.AI.Editor.Tests {
                 int t2 = a.Rank > 0 ? a.Strides[2 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 int tq0 = a.Rank > 0 ? a.Strides[24 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 int CL0 = a.Splits[0], CM0 = a.Splits[1];
+                var runs = new FusedRuns();
+                runs.Start(in a, start / inner);
+                int rb0 = a.Offset(0, start - start % inner);
+                int rb1 = a.Offset(1, start - start % inner);
+                int rb2 = a.Offset(2, start - start % inner);
+                int rb24 = a.Offset(24, start - start % inner);
                 for (int span = start; span < end;) {
                     int spanEnd = min(end, span + inner - span % inner);
-                    float* p0 = x0 + a.Offset(0, span);
-                    float* p1 = x1 + a.Offset(1, span);
-                    float* p2 = x2 + a.Offset(2, span);
-                    int qs0 = a.Offset(24, span);
+                    int sx = span % inner;
+                    float* p0 = x0 + rb0 + sx * t0;
+                    float* p1 = x1 + rb1 + sx * t1;
+                    float* p2 = x2 + rb2 + sx * t2;
+                    int qs0 = rb24 + sx * tq0;
                     for (int i = span; i < spanEnd; i++) {
                         int t = i - span;
                         int q0 = qs0 + t * tq0;
@@ -2663,6 +3408,13 @@ namespace Doji.AI.Editor.Tests {
                         y0[i] = r8;
                     }
                     span = spanEnd;
+                    if (span < end) {
+                        int stepped = runs.Next(in a);
+                        rb0 += a.RunStep(0, stepped);
+                        rb1 += a.RunStep(1, stepped);
+                        rb2 += a.RunStep(2, stepped);
+                        rb24 += a.RunStep(24, stepped);
+                    }
                 }
             }
         }
@@ -2691,10 +3443,16 @@ namespace Doji.AI.Editor.Tests {
                 int t3 = a.Rank > 0 ? a.Strides[3 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 if (a.RowLength <= 4096) {
                     float* row = stackalloc float[4096];
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb3 = a.Offset(3, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p2 = x2 + a.Offset(2, span);
-                        float* p3 = x3 + a.Offset(3, span);
+                        int sx = span % inner;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        float* p3 = x3 + rb3 + sx * t3;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -2705,14 +3463,26 @@ namespace Doji.AI.Editor.Tests {
                             row[i - start] = r4;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb2 += a.RunStep(2, stepped);
+                            rb3 += a.RunStep(3, stepped);
+                        }
+                    }
                     }
                     float mean = FusedRowSum(row, a.RowLength) / n;
                     float variance = FusedRowSumSquares(row, a.RowLength) / n - mean * mean;
                     float den = sqrt(variance + a.Epsilon);
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb3 = a.Offset(3, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p2 = x2 + a.Offset(2, span);
-                        float* p3 = x3 + a.Offset(3, span);
+                        int sx = span % inner;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        float* p3 = x3 + rb3 + sx * t3;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -2725,13 +3495,25 @@ namespace Doji.AI.Editor.Tests {
                             y0[i] = r6;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb2 += a.RunStep(2, stepped);
+                            rb3 += a.RunStep(3, stepped);
+                        }
+                    }
                     }
                 } else {
                     float acc = 0.0f, acc2 = 0.0f;
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb3 = a.Offset(3, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p2 = x2 + a.Offset(2, span);
-                        float* p3 = x3 + a.Offset(3, span);
+                        int sx = span % inner;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        float* p3 = x3 + rb3 + sx * t3;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -2743,14 +3525,26 @@ namespace Doji.AI.Editor.Tests {
                             acc2 += r4 * r4;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb2 += a.RunStep(2, stepped);
+                            rb3 += a.RunStep(3, stepped);
+                        }
+                    }
                     }
                     float mean = acc / n;
                     float variance = acc2 / n - mean * mean;
                     float den = sqrt(variance + a.Epsilon);
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb3 = a.Offset(3, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p2 = x2 + a.Offset(2, span);
-                        float* p3 = x3 + a.Offset(3, span);
+                        int sx = span % inner;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        float* p3 = x3 + rb3 + sx * t3;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -2763,6 +3557,12 @@ namespace Doji.AI.Editor.Tests {
                             y0[i] = r6;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb2 += a.RunStep(2, stepped);
+                            rb3 += a.RunStep(3, stepped);
+                        }
+                    }
                     }
                 }
             }
@@ -2794,12 +3594,20 @@ namespace Doji.AI.Editor.Tests {
                 int t3 = a.Rank > 0 ? a.Strides[3 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 if (a.RowLength <= 4096) {
                     float* row = stackalloc float[4096];
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb0 = a.Offset(0, start - start % inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb3 = a.Offset(3, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p0 = x0 + a.Offset(0, span);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
-                        float* p3 = x3 + a.Offset(3, span);
+                        int sx = span % inner;
+                        float* p0 = x0 + rb0 + sx * t0;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        float* p3 = x3 + rb3 + sx * t3;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = p0[t * t0];
@@ -2810,16 +3618,32 @@ namespace Doji.AI.Editor.Tests {
                             row[i - start] = r4;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb0 += a.RunStep(0, stepped);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                            rb3 += a.RunStep(3, stepped);
+                        }
+                    }
                     }
                     float mean = FusedRowSum(row, a.RowLength) / n;
                     float variance = FusedRowSumSquares(row, a.RowLength) / n - mean * mean;
                     float den = sqrt(variance + a.Epsilon);
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb0 = a.Offset(0, start - start % inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb3 = a.Offset(3, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p0 = x0 + a.Offset(0, span);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
-                        float* p3 = x3 + a.Offset(3, span);
+                        int sx = span % inner;
+                        float* p0 = x0 + rb0 + sx * t0;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        float* p3 = x3 + rb3 + sx * t3;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = p0[t * t0];
@@ -2830,15 +3654,31 @@ namespace Doji.AI.Editor.Tests {
                             y0[i] = r2 * ((row[i - start] - mean) / den) + r3;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb0 += a.RunStep(0, stepped);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                            rb3 += a.RunStep(3, stepped);
+                        }
+                    }
                     }
                 } else {
                     float acc = 0.0f, acc2 = 0.0f;
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb0 = a.Offset(0, start - start % inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb3 = a.Offset(3, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p0 = x0 + a.Offset(0, span);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
-                        float* p3 = x3 + a.Offset(3, span);
+                        int sx = span % inner;
+                        float* p0 = x0 + rb0 + sx * t0;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        float* p3 = x3 + rb3 + sx * t3;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = p0[t * t0];
@@ -2850,16 +3690,32 @@ namespace Doji.AI.Editor.Tests {
                             acc2 += r4 * r4;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb0 += a.RunStep(0, stepped);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                            rb3 += a.RunStep(3, stepped);
+                        }
+                    }
                     }
                     float mean = acc / n;
                     float variance = acc2 / n - mean * mean;
                     float den = sqrt(variance + a.Epsilon);
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb0 = a.Offset(0, start - start % inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb3 = a.Offset(3, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p0 = x0 + a.Offset(0, span);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
-                        float* p3 = x3 + a.Offset(3, span);
+                        int sx = span % inner;
+                        float* p0 = x0 + rb0 + sx * t0;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        float* p3 = x3 + rb3 + sx * t3;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = p0[t * t0];
@@ -2870,6 +3726,14 @@ namespace Doji.AI.Editor.Tests {
                             y0[i] = r2 * ((r4 - mean) / den) + r3;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb0 += a.RunStep(0, stepped);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                            rb3 += a.RunStep(3, stepped);
+                        }
+                    }
                     }
                 }
             }
@@ -2899,10 +3763,16 @@ namespace Doji.AI.Editor.Tests {
                 int t3 = a.Rank > 0 ? a.Strides[3 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 if (a.RowLength <= 4096) {
                     float* row = stackalloc float[4096];
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb3 = a.Offset(3, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p2 = x2 + a.Offset(2, span);
-                        float* p3 = x3 + a.Offset(3, span);
+                        int sx = span % inner;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        float* p3 = x3 + rb3 + sx * t3;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -2913,14 +3783,26 @@ namespace Doji.AI.Editor.Tests {
                             row[i - start] = r4;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb2 += a.RunStep(2, stepped);
+                            rb3 += a.RunStep(3, stepped);
+                        }
+                    }
                     }
                     float mean = FusedRowSum(row, a.RowLength) / n;
                     float variance = FusedRowSumSquares(row, a.RowLength) / n - mean * mean;
                     float den = sqrt(variance + a.Epsilon);
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb3 = a.Offset(3, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p2 = x2 + a.Offset(2, span);
-                        float* p3 = x3 + a.Offset(3, span);
+                        int sx = span % inner;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        float* p3 = x3 + rb3 + sx * t3;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -2931,13 +3813,25 @@ namespace Doji.AI.Editor.Tests {
                             y0[i] = r2 * ((row[i - start] - mean) / den) + r3;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb2 += a.RunStep(2, stepped);
+                            rb3 += a.RunStep(3, stepped);
+                        }
+                    }
                     }
                 } else {
                     float acc = 0.0f, acc2 = 0.0f;
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb3 = a.Offset(3, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p2 = x2 + a.Offset(2, span);
-                        float* p3 = x3 + a.Offset(3, span);
+                        int sx = span % inner;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        float* p3 = x3 + rb3 + sx * t3;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -2949,14 +3843,26 @@ namespace Doji.AI.Editor.Tests {
                             acc2 += r4 * r4;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb2 += a.RunStep(2, stepped);
+                            rb3 += a.RunStep(3, stepped);
+                        }
+                    }
                     }
                     float mean = acc / n;
                     float variance = acc2 / n - mean * mean;
                     float den = sqrt(variance + a.Epsilon);
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb3 = a.Offset(3, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p2 = x2 + a.Offset(2, span);
-                        float* p3 = x3 + a.Offset(3, span);
+                        int sx = span % inner;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        float* p3 = x3 + rb3 + sx * t3;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -2967,6 +3873,12 @@ namespace Doji.AI.Editor.Tests {
                             y0[i] = r2 * ((r4 - mean) / den) + r3;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb2 += a.RunStep(2, stepped);
+                            rb3 += a.RunStep(3, stepped);
+                        }
+                    }
                     }
                 }
             }
@@ -2998,12 +3910,20 @@ namespace Doji.AI.Editor.Tests {
                 int t3 = a.Rank > 0 ? a.Strides[3 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 if (a.RowLength <= 4096) {
                     float* row = stackalloc float[4096];
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb0 = a.Offset(0, start - start % inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb3 = a.Offset(3, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p0 = x0 + a.Offset(0, span);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
-                        float* p3 = x3 + a.Offset(3, span);
+                        int sx = span % inner;
+                        float* p0 = x0 + rb0 + sx * t0;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        float* p3 = x3 + rb3 + sx * t3;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = p0[t * t0];
@@ -3013,16 +3933,32 @@ namespace Doji.AI.Editor.Tests {
                             row[i - start] = r0;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb0 += a.RunStep(0, stepped);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                            rb3 += a.RunStep(3, stepped);
+                        }
+                    }
                     }
                     float mean = FusedRowSum(row, a.RowLength) / n;
                     float variance = FusedRowSumSquares(row, a.RowLength) / n - mean * mean;
                     float den = sqrt(variance + a.Epsilon);
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb0 = a.Offset(0, start - start % inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb3 = a.Offset(3, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p0 = x0 + a.Offset(0, span);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
-                        float* p3 = x3 + a.Offset(3, span);
+                        int sx = span % inner;
+                        float* p0 = x0 + rb0 + sx * t0;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        float* p3 = x3 + rb3 + sx * t3;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = p0[t * t0];
@@ -3035,15 +3971,31 @@ namespace Doji.AI.Editor.Tests {
                             y0[i] = r6;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb0 += a.RunStep(0, stepped);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                            rb3 += a.RunStep(3, stepped);
+                        }
+                    }
                     }
                 } else {
                     float acc = 0.0f, acc2 = 0.0f;
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb0 = a.Offset(0, start - start % inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb3 = a.Offset(3, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p0 = x0 + a.Offset(0, span);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
-                        float* p3 = x3 + a.Offset(3, span);
+                        int sx = span % inner;
+                        float* p0 = x0 + rb0 + sx * t0;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        float* p3 = x3 + rb3 + sx * t3;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = p0[t * t0];
@@ -3054,16 +4006,32 @@ namespace Doji.AI.Editor.Tests {
                             acc2 += r0 * r0;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb0 += a.RunStep(0, stepped);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                            rb3 += a.RunStep(3, stepped);
+                        }
+                    }
                     }
                     float mean = acc / n;
                     float variance = acc2 / n - mean * mean;
                     float den = sqrt(variance + a.Epsilon);
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb0 = a.Offset(0, start - start % inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb3 = a.Offset(3, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p0 = x0 + a.Offset(0, span);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
-                        float* p3 = x3 + a.Offset(3, span);
+                        int sx = span % inner;
+                        float* p0 = x0 + rb0 + sx * t0;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        float* p3 = x3 + rb3 + sx * t3;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = p0[t * t0];
@@ -3076,6 +4044,14 @@ namespace Doji.AI.Editor.Tests {
                             y0[i] = r6;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb0 += a.RunStep(0, stepped);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                            rb3 += a.RunStep(3, stepped);
+                        }
+                    }
                     }
                 }
             }
@@ -3106,11 +4082,18 @@ namespace Doji.AI.Editor.Tests {
                 int t3 = a.Rank > 0 ? a.Strides[3 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 if (a.RowLength <= 4096) {
                     float* row = stackalloc float[4096];
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb3 = a.Offset(3, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
-                        float* p3 = x3 + a.Offset(3, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        float* p3 = x3 + rb3 + sx * t3;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -3120,15 +4103,29 @@ namespace Doji.AI.Editor.Tests {
                             row[i - start] = r0;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                            rb3 += a.RunStep(3, stepped);
+                        }
+                    }
                     }
                     float mean = FusedRowSum(row, a.RowLength) / n;
                     float variance = FusedRowSumSquares(row, a.RowLength) / n - mean * mean;
                     float den = sqrt(variance + a.Epsilon);
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb3 = a.Offset(3, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
-                        float* p3 = x3 + a.Offset(3, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        float* p3 = x3 + rb3 + sx * t3;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -3140,14 +4137,28 @@ namespace Doji.AI.Editor.Tests {
                             y0[i] = r5;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                            rb3 += a.RunStep(3, stepped);
+                        }
+                    }
                     }
                 } else {
                     float acc = 0.0f, acc2 = 0.0f;
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb3 = a.Offset(3, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
-                        float* p3 = x3 + a.Offset(3, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        float* p3 = x3 + rb3 + sx * t3;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -3158,15 +4169,29 @@ namespace Doji.AI.Editor.Tests {
                             acc2 += r0 * r0;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                            rb3 += a.RunStep(3, stepped);
+                        }
+                    }
                     }
                     float mean = acc / n;
                     float variance = acc2 / n - mean * mean;
                     float den = sqrt(variance + a.Epsilon);
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb3 = a.Offset(3, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
-                        float* p3 = x3 + a.Offset(3, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        float* p3 = x3 + rb3 + sx * t3;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -3178,6 +4203,13 @@ namespace Doji.AI.Editor.Tests {
                             y0[i] = r5;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                            rb3 += a.RunStep(3, stepped);
+                        }
+                    }
                     }
                 }
             }
@@ -3210,12 +4242,20 @@ namespace Doji.AI.Editor.Tests {
                 int t4 = a.Rank > 0 ? a.Strides[4 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 if (a.RowLength <= 4096) {
                     float* row = stackalloc float[4096];
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb3 = a.Offset(3, start - start % inner);
+                    int rb4 = a.Offset(4, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
-                        float* p3 = x3 + a.Offset(3, span);
-                        float* p4 = x4 + a.Offset(4, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        float* p3 = x3 + rb3 + sx * t3;
+                        float* p4 = x4 + rb4 + sx * t4;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -3226,16 +4266,32 @@ namespace Doji.AI.Editor.Tests {
                             row[i - start] = r0;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                            rb3 += a.RunStep(3, stepped);
+                            rb4 += a.RunStep(4, stepped);
+                        }
+                    }
                     }
                     float mean = FusedRowSum(row, a.RowLength) / n;
                     float variance = FusedRowSumSquares(row, a.RowLength) / n - mean * mean;
                     float den = sqrt(variance + a.Epsilon);
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb3 = a.Offset(3, start - start % inner);
+                    int rb4 = a.Offset(4, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
-                        float* p3 = x3 + a.Offset(3, span);
-                        float* p4 = x4 + a.Offset(4, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        float* p3 = x3 + rb3 + sx * t3;
+                        float* p4 = x4 + rb4 + sx * t4;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -3250,15 +4306,31 @@ namespace Doji.AI.Editor.Tests {
                             y0[i] = r8;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                            rb3 += a.RunStep(3, stepped);
+                            rb4 += a.RunStep(4, stepped);
+                        }
+                    }
                     }
                 } else {
                     float acc = 0.0f, acc2 = 0.0f;
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb3 = a.Offset(3, start - start % inner);
+                    int rb4 = a.Offset(4, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
-                        float* p3 = x3 + a.Offset(3, span);
-                        float* p4 = x4 + a.Offset(4, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        float* p3 = x3 + rb3 + sx * t3;
+                        float* p4 = x4 + rb4 + sx * t4;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -3270,16 +4342,32 @@ namespace Doji.AI.Editor.Tests {
                             acc2 += r0 * r0;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                            rb3 += a.RunStep(3, stepped);
+                            rb4 += a.RunStep(4, stepped);
+                        }
+                    }
                     }
                     float mean = acc / n;
                     float variance = acc2 / n - mean * mean;
                     float den = sqrt(variance + a.Epsilon);
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb3 = a.Offset(3, start - start % inner);
+                    int rb4 = a.Offset(4, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
-                        float* p3 = x3 + a.Offset(3, span);
-                        float* p4 = x4 + a.Offset(4, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        float* p3 = x3 + rb3 + sx * t3;
+                        float* p4 = x4 + rb4 + sx * t4;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -3294,6 +4382,14 @@ namespace Doji.AI.Editor.Tests {
                             y0[i] = r8;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                            rb3 += a.RunStep(3, stepped);
+                            rb4 += a.RunStep(4, stepped);
+                        }
+                    }
                     }
                 }
             }
@@ -3327,12 +4423,20 @@ namespace Doji.AI.Editor.Tests {
                 int t4 = a.Rank > 0 ? a.Strides[4 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 if (a.RowLength <= 4096) {
                     float* row = stackalloc float[4096];
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb3 = a.Offset(3, start - start % inner);
+                    int rb4 = a.Offset(4, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
-                        float* p3 = x3 + a.Offset(3, span);
-                        float* p4 = x4 + a.Offset(4, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        float* p3 = x3 + rb3 + sx * t3;
+                        float* p4 = x4 + rb4 + sx * t4;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -3343,16 +4447,32 @@ namespace Doji.AI.Editor.Tests {
                             row[i - start] = r0;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                            rb3 += a.RunStep(3, stepped);
+                            rb4 += a.RunStep(4, stepped);
+                        }
+                    }
                     }
                     float mean = FusedRowSum(row, a.RowLength) / n;
                     float variance = FusedRowSumSquares(row, a.RowLength) / n - mean * mean;
                     float den = sqrt(variance + a.Epsilon);
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb3 = a.Offset(3, start - start % inner);
+                    int rb4 = a.Offset(4, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
-                        float* p3 = x3 + a.Offset(3, span);
-                        float* p4 = x4 + a.Offset(4, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        float* p3 = x3 + rb3 + sx * t3;
+                        float* p4 = x4 + rb4 + sx * t4;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -3367,15 +4487,31 @@ namespace Doji.AI.Editor.Tests {
                             y1[i] = r7;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                            rb3 += a.RunStep(3, stepped);
+                            rb4 += a.RunStep(4, stepped);
+                        }
+                    }
                     }
                 } else {
                     float acc = 0.0f, acc2 = 0.0f;
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb3 = a.Offset(3, start - start % inner);
+                    int rb4 = a.Offset(4, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
-                        float* p3 = x3 + a.Offset(3, span);
-                        float* p4 = x4 + a.Offset(4, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        float* p3 = x3 + rb3 + sx * t3;
+                        float* p4 = x4 + rb4 + sx * t4;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -3387,16 +4523,32 @@ namespace Doji.AI.Editor.Tests {
                             acc2 += r0 * r0;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                            rb3 += a.RunStep(3, stepped);
+                            rb4 += a.RunStep(4, stepped);
+                        }
+                    }
                     }
                     float mean = acc / n;
                     float variance = acc2 / n - mean * mean;
                     float den = sqrt(variance + a.Epsilon);
+                    {
+                    var runs = new FusedRuns();
+                    runs.Start(in a, start / inner);
+                    int rb1 = a.Offset(1, start - start % inner);
+                    int rb2 = a.Offset(2, start - start % inner);
+                    int rb3 = a.Offset(3, start - start % inner);
+                    int rb4 = a.Offset(4, start - start % inner);
                     for (int span = start; span < end;) {
                         int spanEnd = min(end, span + inner - span % inner);
-                        float* p1 = x1 + a.Offset(1, span);
-                        float* p2 = x2 + a.Offset(2, span);
-                        float* p3 = x3 + a.Offset(3, span);
-                        float* p4 = x4 + a.Offset(4, span);
+                        int sx = span % inner;
+                        float* p1 = x1 + rb1 + sx * t1;
+                        float* p2 = x2 + rb2 + sx * t2;
+                        float* p3 = x3 + rb3 + sx * t3;
+                        float* p4 = x4 + rb4 + sx * t4;
                         for (int i = span; i < spanEnd; i++) {
                             int t = i - span;
                             float r0 = x0[i];
@@ -3411,6 +4563,14 @@ namespace Doji.AI.Editor.Tests {
                             y1[i] = r7;
                         }
                         span = spanEnd;
+                        if (span < end) {
+                            int stepped = runs.Next(in a);
+                            rb1 += a.RunStep(1, stepped);
+                            rb2 += a.RunStep(2, stepped);
+                            rb3 += a.RunStep(3, stepped);
+                            rb4 += a.RunStep(4, stepped);
+                        }
+                    }
                     }
                 }
             }
@@ -3442,13 +4602,21 @@ namespace Doji.AI.Editor.Tests {
                 int t4 = a.Rank > 0 ? a.Strides[4 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 int tq0 = a.Rank > 0 ? a.Strides[24 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 int CL0 = a.Splits[0], CM0 = a.Splits[1];
+                var runs = new FusedRuns();
+                runs.Start(in a, start / inner);
+                int rb1 = a.Offset(1, start - start % inner);
+                int rb2 = a.Offset(2, start - start % inner);
+                int rb3 = a.Offset(3, start - start % inner);
+                int rb4 = a.Offset(4, start - start % inner);
+                int rb24 = a.Offset(24, start - start % inner);
                 for (int span = start; span < end;) {
                     int spanEnd = min(end, span + inner - span % inner);
-                    float* p1 = x1 + a.Offset(1, span);
-                    float* p2 = x2 + a.Offset(2, span);
-                    float* p3 = x3 + a.Offset(3, span);
-                    float* p4 = x4 + a.Offset(4, span);
-                    int qs0 = a.Offset(24, span);
+                    int sx = span % inner;
+                    float* p1 = x1 + rb1 + sx * t1;
+                    float* p2 = x2 + rb2 + sx * t2;
+                    float* p3 = x3 + rb3 + sx * t3;
+                    float* p4 = x4 + rb4 + sx * t4;
+                    int qs0 = rb24 + sx * tq0;
                     for (int i = span; i < spanEnd; i++) {
                         int t = i - span;
                         int q0 = qs0 + t * tq0;
@@ -3465,6 +4633,14 @@ namespace Doji.AI.Editor.Tests {
                         y0[i] = r9;
                     }
                     span = spanEnd;
+                    if (span < end) {
+                        int stepped = runs.Next(in a);
+                        rb1 += a.RunStep(1, stepped);
+                        rb2 += a.RunStep(2, stepped);
+                        rb3 += a.RunStep(3, stepped);
+                        rb4 += a.RunStep(4, stepped);
+                        rb24 += a.RunStep(24, stepped);
+                    }
                 }
             }
         }
@@ -3495,13 +4671,21 @@ namespace Doji.AI.Editor.Tests {
                 int t4 = a.Rank > 0 ? a.Strides[4 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 int tq0 = a.Rank > 0 ? a.Strides[24 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 int CL0 = a.Splits[0], CM0 = a.Splits[1];
+                var runs = new FusedRuns();
+                runs.Start(in a, start / inner);
+                int rb1 = a.Offset(1, start - start % inner);
+                int rb2 = a.Offset(2, start - start % inner);
+                int rb3 = a.Offset(3, start - start % inner);
+                int rb4 = a.Offset(4, start - start % inner);
+                int rb24 = a.Offset(24, start - start % inner);
                 for (int span = start; span < end;) {
                     int spanEnd = min(end, span + inner - span % inner);
-                    float* p1 = x1 + a.Offset(1, span);
-                    float* p2 = x2 + a.Offset(2, span);
-                    float* p3 = x3 + a.Offset(3, span);
-                    float* p4 = x4 + a.Offset(4, span);
-                    int qs0 = a.Offset(24, span);
+                    int sx = span % inner;
+                    float* p1 = x1 + rb1 + sx * t1;
+                    float* p2 = x2 + rb2 + sx * t2;
+                    float* p3 = x3 + rb3 + sx * t3;
+                    float* p4 = x4 + rb4 + sx * t4;
+                    int qs0 = rb24 + sx * tq0;
                     for (int i = span; i < spanEnd; i++) {
                         int t = i - span;
                         int q0 = qs0 + t * tq0;
@@ -3527,6 +4711,14 @@ namespace Doji.AI.Editor.Tests {
                         y0[i] = r18;
                     }
                     span = spanEnd;
+                    if (span < end) {
+                        int stepped = runs.Next(in a);
+                        rb1 += a.RunStep(1, stepped);
+                        rb2 += a.RunStep(2, stepped);
+                        rb3 += a.RunStep(3, stepped);
+                        rb4 += a.RunStep(4, stepped);
+                        rb24 += a.RunStep(24, stepped);
+                    }
                 }
             }
         }
@@ -3560,14 +4752,23 @@ namespace Doji.AI.Editor.Tests {
                 int CL0 = a.Splits[0], CM0 = a.Splits[1];
                 int tq1 = a.Rank > 0 ? a.Strides[25 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 int CL1 = a.Splits[2], CM1 = a.Splits[3];
+                var runs = new FusedRuns();
+                runs.Start(in a, start / inner);
+                int rb1 = a.Offset(1, start - start % inner);
+                int rb2 = a.Offset(2, start - start % inner);
+                int rb3 = a.Offset(3, start - start % inner);
+                int rb4 = a.Offset(4, start - start % inner);
+                int rb24 = a.Offset(24, start - start % inner);
+                int rb25 = a.Offset(25, start - start % inner);
                 for (int span = start; span < end;) {
                     int spanEnd = min(end, span + inner - span % inner);
-                    float* p1 = x1 + a.Offset(1, span);
-                    float* p2 = x2 + a.Offset(2, span);
-                    float* p3 = x3 + a.Offset(3, span);
-                    float* p4 = x4 + a.Offset(4, span);
-                    int qs0 = a.Offset(24, span);
-                    int qs1 = a.Offset(25, span);
+                    int sx = span % inner;
+                    float* p1 = x1 + rb1 + sx * t1;
+                    float* p2 = x2 + rb2 + sx * t2;
+                    float* p3 = x3 + rb3 + sx * t3;
+                    float* p4 = x4 + rb4 + sx * t4;
+                    int qs0 = rb24 + sx * tq0;
+                    int qs1 = rb25 + sx * tq1;
                     for (int i = span; i < spanEnd; i++) {
                         int t = i - span;
                         int q0 = qs0 + t * tq0;
@@ -3587,6 +4788,15 @@ namespace Doji.AI.Editor.Tests {
                         y0[i] = r11;
                     }
                     span = spanEnd;
+                    if (span < end) {
+                        int stepped = runs.Next(in a);
+                        rb1 += a.RunStep(1, stepped);
+                        rb2 += a.RunStep(2, stepped);
+                        rb3 += a.RunStep(3, stepped);
+                        rb4 += a.RunStep(4, stepped);
+                        rb24 += a.RunStep(24, stepped);
+                        rb25 += a.RunStep(25, stepped);
+                    }
                 }
             }
         }
@@ -3626,18 +4836,31 @@ namespace Doji.AI.Editor.Tests {
                 int CL1 = a.Splits[2], CM1 = a.Splits[3];
                 int tq2 = a.Rank > 0 ? a.Strides[26 * FusedArgs.MaxRank + a.Rank - 1] : 0;
                 int CL2 = a.Splits[4], CM2 = a.Splits[5];
+                var runs = new FusedRuns();
+                runs.Start(in a, start / inner);
+                int rb0 = a.Offset(0, start - start % inner);
+                int rb1 = a.Offset(1, start - start % inner);
+                int rb2 = a.Offset(2, start - start % inner);
+                int rb3 = a.Offset(3, start - start % inner);
+                int rb4 = a.Offset(4, start - start % inner);
+                int rb5 = a.Offset(5, start - start % inner);
+                int rb6 = a.Offset(6, start - start % inner);
+                int rb24 = a.Offset(24, start - start % inner);
+                int rb25 = a.Offset(25, start - start % inner);
+                int rb26 = a.Offset(26, start - start % inner);
                 for (int span = start; span < end;) {
                     int spanEnd = min(end, span + inner - span % inner);
-                    float* p0 = x0 + a.Offset(0, span);
-                    float* p1 = x1 + a.Offset(1, span);
-                    float* p2 = x2 + a.Offset(2, span);
-                    float* p3 = x3 + a.Offset(3, span);
-                    float* p4 = x4 + a.Offset(4, span);
-                    float* p5 = x5 + a.Offset(5, span);
-                    float* p6 = x6 + a.Offset(6, span);
-                    int qs0 = a.Offset(24, span);
-                    int qs1 = a.Offset(25, span);
-                    int qs2 = a.Offset(26, span);
+                    int sx = span % inner;
+                    float* p0 = x0 + rb0 + sx * t0;
+                    float* p1 = x1 + rb1 + sx * t1;
+                    float* p2 = x2 + rb2 + sx * t2;
+                    float* p3 = x3 + rb3 + sx * t3;
+                    float* p4 = x4 + rb4 + sx * t4;
+                    float* p5 = x5 + rb5 + sx * t5;
+                    float* p6 = x6 + rb6 + sx * t6;
+                    int qs0 = rb24 + sx * tq0;
+                    int qs1 = rb25 + sx * tq1;
+                    int qs2 = rb26 + sx * tq2;
                     for (int i = span; i < spanEnd; i++) {
                         int t = i - span;
                         int q0 = qs0 + t * tq0;
@@ -3660,6 +4883,19 @@ namespace Doji.AI.Editor.Tests {
                         y0[i] = r13;
                     }
                     span = spanEnd;
+                    if (span < end) {
+                        int stepped = runs.Next(in a);
+                        rb0 += a.RunStep(0, stepped);
+                        rb1 += a.RunStep(1, stepped);
+                        rb2 += a.RunStep(2, stepped);
+                        rb3 += a.RunStep(3, stepped);
+                        rb4 += a.RunStep(4, stepped);
+                        rb5 += a.RunStep(5, stepped);
+                        rb6 += a.RunStep(6, stepped);
+                        rb24 += a.RunStep(24, stepped);
+                        rb25 += a.RunStep(25, stepped);
+                        rb26 += a.RunStep(26, stepped);
+                    }
                 }
             }
         }

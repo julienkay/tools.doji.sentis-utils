@@ -412,20 +412,10 @@ namespace Doji.AI.Fusion {
                     for (int t = 0; t < program.Terms.Count; t++) {
                         sb.Append($"                int ts{t} = a.TermStride[{t}];\n");
                     }
+                    AppendSpanWalk(sb, program, stridedReads, stridedOutputs, "                ");
                     sb.Append("                for (int span = start; span < end;) {\n");
                     sb.Append("                    int spanEnd = min(end, span + inner - span % inner);\n");
-                    foreach (int m in stridedReads) {
-                        sb.Append($"                    float* p{m} = x{m} + a.Offset({m}, span);\n");
-                    }
-                    foreach (int j in stridedOutputs) {
-                        sb.Append($"                    float* pw{j} = y{j} + a.Offset({FusedIndexing.OutputSlot + j}, span);\n");
-                    }
-                    for (int q = 0; q < concatCount; q++) {
-                        sb.Append($"                    int qs{q} = a.Offset({FusedIndexing.ConcatSlot + q}, span);\n");
-                    }
-                    for (int l = 0; l < program.LookupCount; l++) {
-                        sb.Append($"                    int gs{l} = a.Offset({FusedIndexing.LookupSlot + l}, span);\n");
-                    }
+                    AppendSpanStarts(sb, program, stridedReads, stridedOutputs, "                    ");
                     sb.Append("                    for (int i = span; i < spanEnd; i++) {\n");
                     indent += "    ";
                     sb.Append($"{indent}int t = i - span;\n");
@@ -455,7 +445,7 @@ namespace Doji.AI.Fusion {
                     sb.Append($"{indent}{target} = r{program.Outputs[j]};\n");
                 }
                 if (spans) {
-                    sb.Append("                    }\n                    span = spanEnd;\n");
+                    sb.Append("                    }\n                    span = spanEnd;\n" + SpanStep(program, stridedReads, stridedOutputs, "                    ") + "");
                 } else if (tiled) {
                     sb.Append("                    }\n");
                 }
@@ -908,6 +898,57 @@ float FusedGroupMax(float v, uint t)
 }
 ";
 
+        /// <summary>The strided forms of a span loop: the variable of each span's start, its pointer or base, and its form slot.</summary>
+        private static List<(string start, string origin, int slot, string step)> SpanForms(FusedProgram program, List<int> stridedReads, List<int> stridedOutputs) =>
+            stridedReads.Select(m => ($"float* p{m}", $"x{m} + ", m, $"t{m}"))
+                .Concat(stridedOutputs.Select(j => ($"float* pw{j}", $"y{j} + ", FusedIndexing.OutputSlot + j, $"tw{j}")))
+                .Concat(Enumerable.Range(0, program.ConcatCount).Select(q => ($"int qs{q}", "", FusedIndexing.ConcatSlot + q, $"tq{q}")))
+                .Concat(Enumerable.Range(0, program.LookupCount).Select(l => ($"int gs{l}", "", FusedIndexing.LookupSlot + l, $"tg{l}"))).ToList();
+
+        /// <summary>
+        /// Before a span loop: the outer coordinates of the first span (<see cref="FusedRuns"/>) and each strided
+        /// form's value at the start of its run (<c>rb</c>). The spans then step them with a carry, without divisions.
+        /// </summary>
+        private static void AppendSpanWalk(StringBuilder sb, FusedProgram program, List<int> stridedReads, List<int> stridedOutputs, string indent) {
+            var forms = SpanForms(program, stridedReads, stridedOutputs);
+            if (forms.Count == 0) {
+                return;
+            }
+            sb.Append($"{indent}var runs = new FusedRuns();\n");
+            sb.Append($"{indent}runs.Start(in a, start / inner);\n");
+            foreach (var f in forms) {
+                sb.Append($"{indent}int rb{f.slot} = a.Offset({f.slot}, start - start % inner);\n");
+            }
+        }
+
+        /// <summary>At the start of a span: each strided form at the span's first value.</summary>
+        private static void AppendSpanStarts(StringBuilder sb, FusedProgram program, List<int> stridedReads, List<int> stridedOutputs, string indent) {
+            var forms = SpanForms(program, stridedReads, stridedOutputs);
+            if (forms.Count == 0) {
+                return;
+            }
+            sb.Append($"{indent}int sx = span % inner;\n");
+            foreach (var f in forms) {
+                sb.Append($"{indent}{f.start} = {f.origin}rb{f.slot} + sx * {f.step};\n");
+            }
+        }
+
+        /// <summary>After a span: the outer coordinates step to the next run, and each strided form with them.</summary>
+        private static string SpanStep(FusedProgram program, List<int> stridedReads, List<int> stridedOutputs, string indent) {
+            var forms = SpanForms(program, stridedReads, stridedOutputs);
+            if (forms.Count == 0) {
+                return "";
+            }
+            var sb = new StringBuilder();
+            sb.Append($"{indent}if (span < end) {{\n");
+            sb.Append($"{indent}    int stepped = runs.Next(in a);\n");
+            foreach (var f in forms) {
+                sb.Append($"{indent}    rb{f.slot} += a.RunStep({f.slot}, stepped);\n");
+            }
+            sb.Append($"{indent}}}\n");
+            return sb.ToString();
+        }
+
         /// <summary>
         /// The C# loop of one pass over a row, from <c>start</c> to <c>end</c>: reads and instructions at each position,
         /// then <paramref name="tail"/>. With strided forms or Concats it walks spans of the innermost axis.
@@ -919,20 +960,11 @@ float FusedGroupMax(float v, uint t)
             int concatCount = program.ConcatCount;
             string indent;
             if (spans) {
+                sb.Append("                {\n"); // a scope of its own: a row kernel runs several passes
+                AppendSpanWalk(sb, program, stridedReads, stridedOutputs, "                ");
                 sb.Append("                for (int span = start; span < end;) {\n");
                 sb.Append("                    int spanEnd = min(end, span + inner - span % inner);\n");
-                foreach (int m in stridedReads) {
-                    sb.Append($"                    float* p{m} = x{m} + a.Offset({m}, span);\n");
-                }
-                foreach (int j in stridedOutputs) {
-                    sb.Append($"                    float* pw{j} = y{j} + a.Offset({FusedIndexing.OutputSlot + j}, span);\n");
-                }
-                for (int q = 0; q < concatCount; q++) {
-                    sb.Append($"                    int qs{q} = a.Offset({FusedIndexing.ConcatSlot + q}, span);\n");
-                }
-                for (int l = 0; l < program.LookupCount; l++) {
-                    sb.Append($"                    int gs{l} = a.Offset({FusedIndexing.LookupSlot + l}, span);\n");
-                }
+                AppendSpanStarts(sb, program, stridedReads, stridedOutputs, "                    ");
                 sb.Append("                    for (int i = span; i < spanEnd; i++) {\n");
                 indent = "                        ";
                 sb.Append($"{indent}int t = i - span;\n");
@@ -961,7 +993,7 @@ float FusedGroupMax(float v, uint t)
             AppendIndented(sb, Instructions(program, false, 0, program.HasRow ? program.PrologueCount : program.Instructions.Count), indent);
             AppendIndented(sb, tail, indent);
             if (spans) {
-                sb.Append("                    }\n                    span = spanEnd;\n                }\n");
+                sb.Append("                    }\n                    span = spanEnd;\n" + SpanStep(program, stridedReads, stridedOutputs, "                    ") + "                }\n                }\n");
             } else {
                 sb.Append("                }\n");
             }
