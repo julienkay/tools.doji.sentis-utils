@@ -604,14 +604,14 @@ namespace Doji.AI.Fusion {
             return sb.ToString();
         }
 
-        /// <summary>The longest row that a row kernel keeps in fast memory between its passes: groupshared on the GPU, the stack on the CPU.</summary>
+        /// <summary>The longest row that a row kernel keeps in fast memory between its passes: registers or groupshared memory on the GPU, the stack on the CPU.</summary>
         private const int RowCache = 4096;
 
         /// <summary>
         /// A row kernel: one group of 256 threads per row of the reduction's input. The first pass computes the
-        /// reduced values, writes the group's other outputs and keeps the values in groupshared memory when the row
-        /// fits (<see cref="RowCache"/> values); the later passes read them there, or compute them again for a longer
-        /// row. The threads combine their partial results in groupshared memory. The formulas are those of Inference
+        /// reduced values, writes the group's other outputs and keeps the values when the row fits
+        /// (<see cref="RowCache"/> values, see <see cref="RowPassesHlsl"/>); the later passes read them there, or
+        /// compute them again for a longer row. The threads combine their partial results in groupshared memory. The formulas are those of Inference
         /// Engine's kernels: the variance of LayerNormalization is mean(x * x) - mean(x)^2, as its
         /// GlobalAverageVariancePool computes it.
         /// </summary>
@@ -633,95 +633,146 @@ namespace Doji.AI.Fusion {
             sb.Append("    uint row = group.y * GroupsX + group.x;\n");
             sb.Append("    if (row >= Rows)\n        return;\n");
             sb.Append("    uint t = thread.x;\n    uint start = row * RowLength;\n    float n = (float)RowLength;\n");
-            sb.Append($"    bool cached = RowLength <= {RowCache};\n");
             AppendIndented(sb, HlslRowStart(k), "    ");
             string body = HlslPosition(k);
+            var cache = row.Kind switch {
+                FusedReduction.RMSNorm or FusedReduction.LayerNorm or FusedReduction.InstanceNorm => RowCacheKind.Registers,
+                FusedReduction.Softmax or FusedReduction.LogSoftmax => RowCacheKind.Shared,
+                _ => RowCacheKind.None, // one pass: nothing to keep
+            };
+            if (cache != RowCacheKind.None) {
+                sb.Append($"    if (RowLength <= {RowCache})\n    {{\n");
+                AppendIndented(sb, RowPassesHlsl(k, body, cache), "        ");
+                sb.Append("        return;\n    }\n");
+            }
+            AppendIndented(sb, RowPassesHlsl(k, body, RowCacheKind.None), "    ");
+        }
+
+        /// <summary>Where a GPU row kernel keeps a row of up to <see cref="RowCache"/> values between its passes.</summary>
+        private enum RowCacheKind {
+            /// <summary>Nowhere: each pass computes the values again.</summary>
+            None,
+            /// <summary>Groupshared memory (<c>FusedRow</c>).</summary>
+            Shared,
+            /// <summary>Registers: each thread keeps its values of the row, one in 256.</summary>
+            Registers,
+        }
+
+        /// <summary>
+        /// The passes of a row kernel over its row. With a <paramref name="cache"/>, the first pass keeps the values and
+        /// the later passes read them there; without one they compute the values again. In registers, each thread
+        /// keeps its values of the row (one in 256, at most <see cref="RowCache"/> / 256), which an unrolled loop over
+        /// <c>k</c> indexes with constants. The norms keep their rows in registers: groupshared memory takes room from
+        /// the L1 cache on NVIDIA GPUs, which the scale and bias that every row reads need. Softmax keeps its row in
+        /// groupshared memory, which measured faster for it.
+        /// </summary>
+        private static string RowPassesHlsl((string key, string hash, FusedProgram program, string modes) k, string body, RowCacheKind cache) {
+            bool cached = cache != RowCacheKind.None;
+            bool registers = cache == RowCacheKind.Registers;
+            string slot = registers ? "rc[k]" : "FusedRow[c]";
+            var program = k.program;
+            var row = program.Row;
+            int jr = RowOutput(program);
+            string x = $"r{row.Input}";
+            var sb = new StringBuilder();
+            string open = registers
+                ? $"[unroll]\nfor (uint k = 0; k < {RowCache / 256}; k++)\n{{\n    uint c = t + k * 256;\n    if (c < RowLength)\n    {{\n"
+                : "for (uint c = t; c < RowLength; c += 256)\n{\n";
+            string close = registers ? "    }\n}\n" : "}\n";
+            string indent = registers ? "        " : "    ";
+            if (registers) {
+                sb.Append($"float rc[{RowCache / 256}];\n");
+            }
             // The first pass: the values, the other outputs, the cache.
             void First(string tail) {
-                sb.Append("    for (uint c = t; c < RowLength; c += 256)\n    {\n        uint i = start + c;\n");
-                AppendIndented(sb, body, "        ");
+                if (registers) {
+                    sb.Append($"[unroll]\nfor (uint k0 = 0; k0 < {RowCache / 256}; k0++)\n    rc[k0] = 0.0f;\n");
+                }
+                sb.Append(open);
+                sb.Append($"{indent}uint i = start + c;\n");
+                AppendIndented(sb, body, indent);
                 for (int j = 0; j < program.Outputs.Count; j++) {
                     if (j != jr && program.Outputs[j] < program.ReductionRegister) {
                         string index = OutputMode(k, j) == 'F' ? "i" : $"w{j}";
-                        sb.Append($"        O{j}[{index}] = r{program.Outputs[j]};\n");
+                        sb.Append($"{indent}O{j}[{index}] = r{program.Outputs[j]};\n");
                     }
                 }
-                sb.Append($"        float v = {x};\n        if (cached)\n            FusedRow[c] = v;\n");
-                AppendIndented(sb, tail, "        ");
-                sb.Append("    }\n");
+                sb.Append($"{indent}float v = {x};\n");
+                if (cached) {
+                    sb.Append($"{indent}{slot} = v;\n");
+                }
+                AppendIndented(sb, tail, indent);
+                sb.Append(close);
             }
             // A later pass: v is the cached value, or the value computed again. The body also gives the scale and bias.
             void Later(string cachedTail, string tail, bool needsBody) {
-                sb.Append("    for (uint c = t; c < RowLength; c += 256)\n    {\n        uint i = start + c;\n");
-                sb.Append("        if (cached)\n        {\n");
-                if (needsBody) {
-                    AppendIndented(sb, body, "            ");
+                sb.Append(open);
+                sb.Append($"{indent}uint i = start + c;\n");
+                if (!cached || needsBody) {
+                    AppendIndented(sb, body, indent);
                 }
-                sb.Append("            float v = FusedRow[c];\n");
-                AppendIndented(sb, cachedTail, "            ");
-                sb.Append("        }\n        else\n        {\n");
-                AppendIndented(sb, body, "            ");
-                sb.Append($"            float v = {x};\n");
-                AppendIndented(sb, tail, "            ");
-                sb.Append("        }\n    }\n");
+                sb.Append(cached ? $"{indent}float v = {slot};\n" : $"{indent}float v = {x};\n");
+                AppendIndented(sb, cached ? cachedTail : tail, indent);
+                sb.Append(close);
             }
             switch (row.Kind) {
                 case FusedReduction.Sum:
                 case FusedReduction.Mean:
-                    sb.Append("    float acc = 0.0f;\n");
+                    sb.Append("float acc = 0.0f;\n");
                     First("acc += v;");
-                    sb.Append("    acc = FusedGroupSum(acc, t);\n");
-                    sb.Append(row.Kind == FusedReduction.Sum ? $"    if (t == 0)\n        O{jr}[row] = acc;\n" : $"    if (t == 0)\n        O{jr}[row] = acc / n;\n");
+                    sb.Append("acc = FusedGroupSum(acc, t);\n");
+                    sb.Append(row.Kind == FusedReduction.Sum ? $"if (t == 0)\n    O{jr}[row] = acc;\n" : $"if (t == 0)\n    O{jr}[row] = acc / n;\n");
                     break;
                 case FusedReduction.Max:
-                    sb.Append("    float acc = asfloat(0xff800000u);\n");
+                    sb.Append("float acc = asfloat(0xff800000u);\n");
                     First("acc = max(acc, v);");
-                    sb.Append($"    acc = FusedGroupMax(acc, t);\n    if (t == 0)\n        O{jr}[row] = acc;\n");
+                    sb.Append($"acc = FusedGroupMax(acc, t);\nif (t == 0)\n    O{jr}[row] = acc;\n");
                     break;
                 case FusedReduction.Min:
-                    sb.Append("    float acc = asfloat(0x7f800000u);\n");
+                    sb.Append("float acc = asfloat(0x7f800000u);\n");
                     First("acc = min(acc, v);");
-                    sb.Append($"    acc = -FusedGroupMax(-acc, t);\n    if (t == 0)\n        O{jr}[row] = acc;\n");
+                    sb.Append($"acc = -FusedGroupMax(-acc, t);\nif (t == 0)\n    O{jr}[row] = acc;\n");
                     break;
                 case FusedReduction.LogSoftmax:
-                    sb.Append("    float acc = asfloat(0xff800000u);\n");
+                    sb.Append("float acc = asfloat(0xff800000u);\n");
                     First("acc = max(acc, v);");
-                    sb.Append("    float m = FusedGroupMax(acc, t);\n    float acc2 = 0.0f;\n");
+                    sb.Append("float m = FusedGroupMax(acc, t);\nfloat acc2 = 0.0f;\n");
                     Later("acc2 += exp(v - m);", "acc2 += exp(v - m);", false);
-                    sb.Append("    float l = m + log(FusedGroupSum(acc2, t));\n");
+                    sb.Append("float l = m + log(FusedGroupSum(acc2, t));\n");
                     Later(StoreRow(k, "v - l", true), StoreRow(k, "v - l", true), program.HasEpilogue);
                     break;
                 case FusedReduction.RMSNorm: {
-                    sb.Append("    float acc = 0.0f;\n");
+                    sb.Append("float acc = 0.0f;\n");
                     First("acc += v * v;");
-                    sb.Append("    float den = sqrt(FusedGroupSum(acc, t) / n + Epsilon);\n");
+                    sb.Append("float den = sqrt(FusedGroupSum(acc, t) / n + Epsilon);\n");
                     string tail = StoreRow(k, $"r{row.Scale} * (v / den)", true);
                     Later(tail, tail, true);
                     break;
                 }
                 case FusedReduction.InstanceNorm:
                 case FusedReduction.LayerNorm: {
-                    sb.Append("    float acc = 0.0f, acc2 = 0.0f;\n");
+                    sb.Append("float acc = 0.0f, acc2 = 0.0f;\n");
                     First("acc += v;\nacc2 += v * v;");
-                    sb.Append("    float mean = FusedGroupSum(acc, t) / n;\n");
-                    sb.Append("    float variance = FusedGroupSum(acc2, t) / n - mean * mean;\n");
-                    sb.Append("    float den = sqrt(variance + Epsilon);\n");
+                    sb.Append("float mean = FusedGroupSum(acc, t) / n;\n");
+                    sb.Append("float variance = FusedGroupSum(acc2, t) / n - mean * mean;\n");
+                    sb.Append("float den = sqrt(variance + Epsilon);\n");
                     string tail = StoreRow(k, $"r{row.Scale} * ((v - mean) / den) + r{row.Bias}", true);
                     Later(tail, tail, true);
                     break;
                 }
                 case FusedReduction.Softmax:
-                    sb.Append("    float acc = asfloat(0xff800000u);\n");
+                    sb.Append("float acc = asfloat(0xff800000u);\n");
                     First("acc = max(acc, v);");
-                    sb.Append("    float m = FusedGroupMax(acc, t);\n    float acc2 = 0.0f;\n");
+                    sb.Append("float m = FusedGroupMax(acc, t);\nfloat acc2 = 0.0f;\n");
                     // The cache keeps exp(x - max) for the last pass.
-                    Later("float e = exp(v - m);\nFusedRow[c] = e;\nacc2 += e;", "acc2 += exp(v - m);", false);
-                    sb.Append("    float sum = FusedGroupSum(acc2, t);\n");
+                    Later($"float e = exp(v - m);\n{slot} = e;\nacc2 += e;", "acc2 += exp(v - m);", false);
+                    sb.Append("float sum = FusedGroupSum(acc2, t);\n");
                     Later(StoreRow(k, "v / sum", true), StoreRow(k, "exp(v - m) / sum", true), program.HasEpilogue);
                     break;
                 default:
                     throw new NotSupportedException(row.Kind.ToString());
             }
+            return sb.ToString();
         }
 
         /// <summary>
@@ -822,7 +873,7 @@ namespace Doji.AI.Fusion {
         }
 
         private const string HlslRowHelpers = @"
-// Row kernels: the 256 threads of a group combine their partial results, and keep a row of up to 4096 values.
+// Row kernels: the 256 threads of a group combine their partial results; Softmax keeps a row of up to 4096 values.
 groupshared float FusedShared[256];
 groupshared float FusedRow[4096];
 
