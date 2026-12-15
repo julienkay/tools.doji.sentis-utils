@@ -58,7 +58,7 @@ RTX 3060, Unity 6000.6.4f1, Inference Engine 2.6.1, 2026-12-15. The lab's float3
 | + cache, pad, adds | 32.2 ms | 162.0 ms | 41.5 ms | 109.7 ms |
 | + cache, pad, adds, sub-pixel | 32.4 ms | 145.9 ms | 41.4 ms | 85.4 ms |
 
-With the Fourier pass of another branch (generated FFT kernels for the spectral transform, not committed here), in a separate process of the same kind:
+With the Fourier pass ([Fourier](fourier.md), generated FFT kernels for the spectral transform), in a separate process of the same kind:
 
 | Variant | 256, Direct3D 11 | 512, Direct3D 11 | 256, Direct3D 12 | 512, Direct3D 12 |
 |---|---|---|---|---|
