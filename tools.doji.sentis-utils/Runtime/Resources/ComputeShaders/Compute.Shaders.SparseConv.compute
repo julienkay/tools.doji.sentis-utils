@@ -1,0 +1,183 @@
+#pragma kernel HashClear
+#pragma kernel HashInsert
+#pragma kernel HashLookup
+#pragma kernel SubmanifoldConv
+
+// SparseConv of sentis-utils: submanifold sparse 3D convolution with a 3 x 3 x 3 kernel.
+// 1. HashClear, HashInsert: a hash table of the voxel coordinates. Key (x R + y) R + z, value the voxel index. Open
+//    addressing with linear probing; InterlockedCompareExchange claims a slot. The empty key is -1.
+// 2. HashLookup: one thread per voxel n and offset v = 9 a + 3 b + c writes the index of the voxel at
+//    (x + a - 1, y + b - 1, z + c - 1), or -1, to Neighbors[n * 27 + v].
+// 3. SubmanifoldConv: O = A W^T + bias, with A the (N, 27 Ci) matrix of the gathered neighbor features
+//    (A[n, v Ci + ci] = X[Neighbors[n, v], ci], or 0) and W (Co, 27 Ci). A is read through the map, never stored.
+//    Each group computes a tile of 64 voxels by 64 output channels; each thread 4 x 4 of it.
+
+StructuredBuffer<int> Coordsptr;
+RWStructuredBuffer<int> Keysptr;
+RWStructuredBuffer<int> Valuesptr;
+RWStructuredBuffer<int> Neighborsptr;
+uint Count, TableMask, Resolution, GroupsX;
+
+#define THREADS 256
+#define EMPTY -1
+
+uint Hash(uint key)
+{
+    // The finalizer of MurmurHash3.
+    key ^= key >> 16;
+    key *= 0x85ebca6b;
+    key ^= key >> 13;
+    key *= 0xc2b2ae35;
+    key ^= key >> 16;
+    return key;
+}
+
+uint Index(uint3 group, uint3 thread)
+{
+    return (group.y * GroupsX + group.x) * THREADS + thread.x;
+}
+
+[numthreads(THREADS, 1, 1)]
+void HashClear(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+{
+    uint i = Index(group, thread);
+    if (i <= TableMask)
+        Keysptr[i] = EMPTY;
+}
+
+[numthreads(THREADS, 1, 1)]
+void HashInsert(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+{
+    uint n = Index(group, thread);
+    if (n >= Count)
+        return;
+    int key = (int)(((uint)Coordsptr[3 * n] * Resolution + (uint)Coordsptr[3 * n + 1]) * Resolution + (uint)Coordsptr[3 * n + 2]);
+    uint slot = Hash((uint)key) & TableMask;
+    [loop]
+    for (uint probe = 0; probe <= TableMask; probe++)
+    {
+        int previous;
+        InterlockedCompareExchange(Keysptr[slot], EMPTY, key, previous);
+        if (previous == EMPTY || previous == key)
+        {
+            Valuesptr[slot] = (int)n;
+            return;
+        }
+        slot = (slot + 1) & TableMask;
+    }
+}
+
+[numthreads(THREADS, 1, 1)]
+void HashLookup(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+{
+    uint i = Index(group, thread);
+    if (i >= Count * 27)
+        return;
+    uint n = i / 27, v = i % 27;
+    int x = Coordsptr[3 * n] + (int)(v / 9) - 1;
+    int y = Coordsptr[3 * n + 1] + (int)(v / 3 % 3) - 1;
+    int z = Coordsptr[3 * n + 2] + (int)(v % 3) - 1;
+    int found = -1;
+    if (x >= 0 && y >= 0 && z >= 0 && x < (int)Resolution && y < (int)Resolution && z < (int)Resolution)
+    {
+        int key = (int)(((uint)x * Resolution + (uint)y) * Resolution + (uint)z);
+        uint slot = Hash((uint)key) & TableMask;
+        [loop]
+        for (uint probe = 0; probe <= TableMask; probe++)
+        {
+            int k = Keysptr[slot];
+            if (k == key)
+            {
+                found = Valuesptr[slot];
+                break;
+            }
+            if (k == EMPTY)
+                break;
+            slot = (slot + 1) & TableMask;
+        }
+    }
+    Neighborsptr[i] = found;
+}
+
+StructuredBuffer<float> Xptr;
+StructuredBuffer<float> Wptr;
+StructuredBuffer<float> Bptr;
+RWStructuredBuffer<float> Optr;
+uint InChannels, OutChannels, HasBias, RowTilesY;
+
+#define TILE 64
+#define DEPTH 16
+
+groupshared float s_A[DEPTH][TILE + 1];
+groupshared float s_B[DEPTH][TILE + 1];
+
+[numthreads(THREADS, 1, 1)]
+void SubmanifoldConv(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+{
+    uint t = thread.x;
+    uint rowBase = (group.z * RowTilesY + group.y) * TILE;
+    uint colBase = group.x * TILE;
+    if (rowBase >= Count)
+        return;
+    uint K = 27 * InChannels;
+    uint tx = t % 16, ty = t / 16;
+
+    float acc[4][4];
+    [unroll] for (uint i = 0; i < 4; i++)
+        [unroll] for (uint j = 0; j < 4; j++)
+            acc[i][j] = 0;
+
+    for (uint k0 = 0; k0 < K; k0 += DEPTH)
+    {
+        // Each thread loads 4 values of each tile; consecutive threads read consecutive k.
+        [unroll] for (uint e = 0; e < 4; e++)
+        {
+            uint flat = t + e * THREADS;
+            uint kk = flat % DEPTH, r = flat / DEPTH;
+            uint k = k0 + kk;
+            float a = 0, b = 0;
+            uint row = rowBase + r, col = colBase + r;
+            if (k < K)
+            {
+                if (row < Count)
+                {
+                    uint v = k / InChannels, ci = k - v * InChannels;
+                    int neighbor = Neighborsptr[row * 27 + v];
+                    if (neighbor >= 0)
+                        a = Xptr[(uint)neighbor * InChannels + ci];
+                }
+                if (col < OutChannels)
+                    b = Wptr[col * K + k];
+            }
+            s_A[kk][r] = a;
+            s_B[kk][r] = b;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        [unroll] for (uint kk = 0; kk < DEPTH; kk++)
+        {
+            float a[4], b[4];
+            [unroll] for (uint i = 0; i < 4; i++)
+            {
+                a[i] = s_A[kk][ty + 16 * i];
+                b[i] = s_B[kk][tx + 16 * i];
+            }
+            [unroll] for (uint i = 0; i < 4; i++)
+                [unroll] for (uint j = 0; j < 4; j++)
+                    acc[i][j] = mad(a[i], b[j], acc[i][j]);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    [unroll] for (uint i = 0; i < 4; i++)
+    {
+        uint row = rowBase + ty + 16 * i;
+        if (row >= Count)
+            continue;
+        [unroll] for (uint j = 0; j < 4; j++)
+        {
+            uint col = colBase + tx + 16 * j;
+            if (col < OutChannels)
+                Optr[row * OutChannels + col] = acc[i][j] + (HasBias ? Bptr[col] : 0);
+        }
+    }
+}

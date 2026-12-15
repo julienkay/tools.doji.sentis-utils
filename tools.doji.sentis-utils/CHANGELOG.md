@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Added
 
+- `SparseConv.NeighborMap` and `SparseConv.Submanifold3x3x3` run submanifold sparse 3D convolutions with a 3 x 3 x 3 kernel on the features of the occupied voxels of a grid, as the decoders of TRELLIS.2 need, on CPU and GPUCompute.
+
 - `FourierCodegen.Plan` and `FourierCodegen.Write` generate compute kernels for real 2D Fourier transforms. Set `ModelOptimizations.FourierShader` to use these kernels on supported GPUs.
 
 - `Doji.AI.Fusion` (prototype): `FusionGrouping.Plan` finds the groups of elementwise and layout layers in a model that one kernel could run, and `FusionCensus` (Editor only) reports them with an estimate of the bytes fusion would save.

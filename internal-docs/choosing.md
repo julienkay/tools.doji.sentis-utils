@@ -50,6 +50,12 @@ Decode runs hundreds of small layers per token, so the number of layers matters 
 | Transpose of an image of 1024 x 1024 or more between channels first and channels last (any Transpose that swaps two blocks of axes with more than 1048560 values in one) | `LargeTranspose.Apply`, `ModelFile.UseLargeTranspose` | [Dispatch audit](dispatch-audit.md) |
 | Large images | Process in tiles that keep every op under the limits below | [Dispatch audit](dispatch-audit.md) |
 
+### Sparse voxel models (TRELLIS and TRELLIS.2 decoders)
+
+| Need | Use | Page |
+|---|---|---|
+| Submanifold sparse 3 x 3 x 3 convolution of (N, C) voxel features (spconv `SubMConv3d`, flex_gemm `sparse_submanifold_conv3d`) | `SparseConv.NeighborMap` once per set of coordinates, then `SparseConv.Submanifold3x3x3` for each convolution on it | [SparseConv](sparse-conv.md) |
+
 ### Any model
 
 | Need | Use | Page |

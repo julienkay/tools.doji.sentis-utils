@@ -1,0 +1,278 @@
+using System;
+using System.Collections.Generic;
+using Unity.InferenceEngine;
+using UnityEngine;
+using static Unity.InferenceEngine.ComputeTensorData;
+
+namespace Doji.AI {
+
+    /// <summary>
+    /// Submanifold sparse 3D convolution: the convolution of the features of the occupied voxels of a grid, read only
+    /// at those voxels, as the sparse convolutions of the TRELLIS and TRELLIS.2 decoders (spconv's
+    /// <c>SubMConv3d</c>, flex_gemm's <c>sparse_submanifold_conv3d</c>).
+    /// </summary>
+    /// <remarks>
+    /// A sparse tensor is N voxels with integer coordinates (N, 3) and features (N, C). <see cref="NeighborMap"/>
+    /// finds, for each voxel, the index of the voxel at each of the 27 offsets of a 3 x 3 x 3 kernel, or -1. A model
+    /// computes it once per set of coordinates and passes it to every <see cref="Submanifold3x3x3"/> on them.
+    /// </remarks>
+    public static class SparseConv {
+
+        /// <summary>The number of offsets of a 3 x 3 x 3 kernel.</summary>
+        public const int KernelVolume = 27;
+
+        /// <summary>
+        /// The neighbor map of a set of voxels: (N, 27) int, the index of the voxel at offset v of each voxel, or -1
+        /// where there is none. Offset v = 9 a + 3 b + c is (a - 1, b - 1, c - 1) on the three coordinates, as
+        /// flex_gemm orders them.
+        /// </summary>
+        /// <param name="coords">(N, 3) int, the coordinates of the voxels, each in [0, <paramref name="resolution"/>).
+        /// No two voxels may share coordinates.</param>
+        /// <param name="resolution">The side of the grid, at most 1024.</param>
+        public static FunctionalTensor NeighborMap(FunctionalTensor coords, int resolution) {
+            if (resolution < 1 || resolution > SparseNeighborMapLimits.MaxResolution) {
+                throw new ArgumentOutOfRangeException(nameof(resolution), $"The grid side must be in [1, {SparseNeighborMapLimits.MaxResolution}], not {resolution}.");
+            }
+            return FunctionalLayer.SparseNeighborMap(coords, resolution);
+        }
+
+        /// <summary>
+        /// A submanifold 3 x 3 x 3 convolution: <c>output[n] = bias + sum over v of W[v] x[neighbor(n, v)]</c>, with 0
+        /// for a missing neighbor. Cross-correlation, as torch's conv3d.
+        /// </summary>
+        /// <param name="input">(N, Ci) the features of the voxels.</param>
+        /// <param name="neighbors">(N, 27) int from <see cref="NeighborMap"/>.</param>
+        /// <param name="weight">(Co, 27 * Ci): the weight of flex_gemm, (Co, 3, 3, 3, Ci), with the kernel axes
+        /// flattened. A torch Conv3d weight (Co, Ci, 3, 3, 3) is its permute(0, 2, 3, 4, 1).</param>
+        /// <param name="bias">(Co), or null.</param>
+        /// <returns>(N, Co).</returns>
+        public static FunctionalTensor Submanifold3x3x3(FunctionalTensor input, FunctionalTensor neighbors, FunctionalTensor weight,
+            FunctionalTensor bias = null) {
+            return FunctionalLayer.SparseSubmanifoldConv3D(input, neighbors, weight, bias ?? Functional.Constant(new[] { 0f }), bias != null);
+        }
+    }
+
+    internal static class SparseNeighborMapLimits {
+        /// <summary>Keys of (x R + y) R + z stay below 2^30 for R up to 1024, under the empty key 0xFFFFFFFF.</summary>
+        public const int MaxResolution = 1024;
+    }
+}
+
+// In the namespace of the Inference Engine layers: the source generator adds them to the functional API. Do not save
+// models with them.
+namespace Unity.InferenceEngine.Layers {
+
+    /// <summary>
+    /// The neighbor map of <see cref="Doji.AI.SparseConv.NeighborMap"/>: a GPU hash table of the coordinates (open
+    /// addressing, linear probing, filled with atomic compare-exchange), then one lookup per voxel and offset.
+    /// </summary>
+    [Operator(category = "Custom")]
+    [Inputs(names = new[] { "coords" })]
+    [Outputs(names = new[] { "neighbors" })]
+    partial class SparseNeighborMap : Layer {
+
+        public int resolution;
+
+        private const int Threads = 256, GroupsX = 32768;
+        private static ComputeFunction s_Clear, s_Insert, s_Lookup;
+        private static readonly int CoordsID = Shader.PropertyToID("Coordsptr"), KeysID = Shader.PropertyToID("Keysptr"),
+            ValuesID = Shader.PropertyToID("Valuesptr"), NeighborsID = Shader.PropertyToID("Neighborsptr"),
+            CountID = Shader.PropertyToID("Count"), TableMaskID = Shader.PropertyToID("TableMask"),
+            ResolutionID = Shader.PropertyToID("Resolution"), GroupsXID = Shader.PropertyToID("GroupsX");
+
+        internal static PartialTensor InferPartial(PartialTensor coords, int resolution) {
+            if (!coords.shape.hasRank) {
+                return PartialTensor.Create(DataType.Int);
+            }
+            var shape = new DynamicTensorShape(coords.shape);
+            shape[-1] = DynamicTensorDim.Int(Doji.AI.SparseConv.KernelVolume);
+            return PartialTensor.Create(DataType.Int, shape);
+        }
+
+        internal override void Execute(ExecutionContext ctx) {
+            var coords = ctx.storage.GetTensor(inputs[0]) as Tensor<int>;
+            if (coords == null || coords.shape.rank != 2 || coords.shape[1] != 3) {
+                throw new ArgumentException($"SparseNeighborMap needs int coordinates (N, 3), not {ctx.storage.GetTensor(inputs[0])?.shape}.");
+            }
+            int count = coords.shape[0];
+            var output = ctx.storage.AllocateTensorAndStore(outputs[0], new TensorShape(count, Doji.AI.SparseConv.KernelVolume),
+                DataType.Int, ctx.backend.backendType) as Tensor<int>;
+            if (count == 0) {
+                return;
+            }
+            if (ctx.backend is GPUComputeBackend gpu) {
+                ExecuteOnGpu(ctx, gpu, coords, output, count);
+                return;
+            }
+            if (ctx.backend is CPUBackend) {
+                ExecuteOnCpu(coords, output, count);
+                return;
+            }
+            throw new NotSupportedException($"SparseNeighborMap does not support the {ctx.backend.backendType} backend.");
+        }
+
+        private void ExecuteOnGpu(ExecutionContext ctx, GPUComputeBackend gpu, Tensor<int> coords, Tensor<int> output, int count) {
+            const string shader = "ComputeShaders/Compute.Shaders.SparseConv";
+            s_Clear ??= new ComputeFunction(Resources.Load<ComputeShader>(shader), "HashClear");
+            s_Insert ??= new ComputeFunction(Resources.Load<ComputeShader>(shader), "HashInsert");
+            s_Lookup ??= new ComputeFunction(Resources.Load<ComputeShader>(shader), "HashLookup");
+            // A load factor of at most 1/2 keeps the probes short.
+            int table = 64;
+            while (table < 2 * count) {
+                table *= 2;
+            }
+            var keys = ctx.storage.AllocateTensor(new TensorShape(table), DataType.Int, BackendType.GPUCompute) as Tensor<int>;
+            var values = ctx.storage.AllocateTensor(new TensorShape(table), DataType.Int, BackendType.GPUCompute) as Tensor<int>;
+            var cb = gpu.GetCommandBuffer();
+            foreach (var fn in new[] { s_Clear, s_Insert, s_Lookup }) {
+                cb.SetComputeIntParam(fn.shader, CountID, count);
+                cb.SetComputeIntParam(fn.shader, TableMaskID, table - 1);
+                cb.SetComputeIntParam(fn.shader, ResolutionID, resolution);
+            }
+            Dispatch(cb, s_Clear, table, fn => cb.SetTensorAsBuffer(fn, KeysID, Pin(keys)));
+            Dispatch(cb, s_Insert, count, fn => {
+                cb.SetTensorAsBuffer(fn, CoordsID, Pin(coords));
+                cb.SetTensorAsBuffer(fn, KeysID, Pin(keys));
+                cb.SetTensorAsBuffer(fn, ValuesID, Pin(values));
+            });
+            Dispatch(cb, s_Lookup, count * Doji.AI.SparseConv.KernelVolume, fn => {
+                cb.SetTensorAsBuffer(fn, CoordsID, Pin(coords));
+                cb.SetTensorAsBuffer(fn, KeysID, Pin(keys));
+                cb.SetTensorAsBuffer(fn, ValuesID, Pin(values));
+                cb.SetTensorAsBuffer(fn, NeighborsID, Pin(output));
+            });
+            ctx.storage.Dispose(keys);
+            ctx.storage.Dispose(values);
+        }
+
+        /// <summary>Dispatches one thread per item, in groups of <see cref="Threads"/> spread over two axes.</summary>
+        private static void Dispatch(UnityEngine.Rendering.CommandBuffer cb, ComputeFunction fn, int items, Action<ComputeFunction> bind) {
+            bind(fn);
+            int groups = (items + Threads - 1) / Threads;
+            int groupsX = Math.Min(groups, GroupsX);
+            cb.SetComputeIntParam(fn.shader, GroupsXID, groupsX);
+            cb.Dispatch(fn, groupsX * Threads, (groups + groupsX - 1) / groupsX, 1);
+        }
+
+        private void ExecuteOnCpu(Tensor<int> coords, Tensor<int> output, int count) {
+            int[] c = coords.DownloadToArray();
+            long Key(int x, int y, int z) => ((long)x * resolution + y) * resolution + z;
+            var index = new Dictionary<long, int>(count);
+            for (int n = 0; n < count; n++) {
+                index[Key(c[3 * n], c[3 * n + 1], c[3 * n + 2])] = n;
+            }
+            var neighbors = new int[count * Doji.AI.SparseConv.KernelVolume];
+            for (int n = 0; n < count; n++) {
+                for (int v = 0; v < Doji.AI.SparseConv.KernelVolume; v++) {
+                    int x = c[3 * n] + v / 9 - 1, y = c[3 * n + 1] + v / 3 % 3 - 1, z = c[3 * n + 2] + v % 3 - 1;
+                    bool inside = x >= 0 && y >= 0 && z >= 0 && x < resolution && y < resolution && z < resolution;
+                    neighbors[n * Doji.AI.SparseConv.KernelVolume + v] = inside && index.TryGetValue(Key(x, y, z), out int i) ? i : -1;
+                }
+            }
+            output.Upload(neighbors);
+        }
+    }
+
+    /// <summary>
+    /// The convolution of <see cref="Doji.AI.SparseConv.Submanifold3x3x3"/>: a tiled matrix product of the (N, 27 Ci)
+    /// matrix of the gathered neighbor features, which is never stored, with the transposed weight. Each group
+    /// computes 64 voxels by 64 output channels; the tile of the gathered matrix is read through the neighbor map.
+    /// </summary>
+    [Operator(category = "Custom")]
+    [Inputs(names = new[] { "input", "neighbors", "weight", "bias" })]
+    [Outputs(names = new[] { "output" })]
+    partial class SparseSubmanifoldConv3D : Layer {
+
+        public bool hasBias;
+
+        private const int Tile = 64, MaxGroups = 65535;
+        private static ComputeFunction s_Conv;
+        private static readonly int XID = Shader.PropertyToID("Xptr"), NeighborsID = Shader.PropertyToID("Neighborsptr"),
+            WID = Shader.PropertyToID("Wptr"), BID = Shader.PropertyToID("Bptr"), OID = Shader.PropertyToID("Optr"),
+            CountID = Shader.PropertyToID("Count"), InChannelsID = Shader.PropertyToID("InChannels"),
+            OutChannelsID = Shader.PropertyToID("OutChannels"), HasBiasID = Shader.PropertyToID("HasBias"),
+            RowTilesYID = Shader.PropertyToID("RowTilesY");
+
+        internal static PartialTensor InferPartial(PartialTensor input, PartialTensor neighbors, PartialTensor weight, PartialTensor bias, bool hasBias) {
+            if (!input.shape.hasRank || !weight.shape.hasRank) {
+                return PartialTensor.Create(DataType.Float);
+            }
+            var shape = new DynamicTensorShape(input.shape);
+            shape[-1] = weight.shape[0];
+            return PartialTensor.Create(DataType.Float, shape);
+        }
+
+        internal override void Execute(ExecutionContext ctx) {
+            var x = ctx.storage.GetTensor(inputs[0]) as Tensor<float>;
+            var neighbors = ctx.storage.GetTensor(inputs[1]) as Tensor<int>;
+            var weight = ctx.storage.GetTensor(inputs[2]) as Tensor<float>;
+            var bias = ctx.storage.GetTensor(inputs[3]) as Tensor<float>;
+            if (x == null || neighbors == null || weight == null || bias == null) {
+                throw new ArgumentException("SparseSubmanifoldConv3D needs float features, weight and bias and an int neighbor map.");
+            }
+            int volume = Doji.AI.SparseConv.KernelVolume;
+            if (x.shape.rank != 2 || neighbors.shape.rank != 2 || neighbors.shape[0] != x.shape[0] || neighbors.shape[1] != volume) {
+                throw new ArgumentException($"SparseSubmanifoldConv3D needs features (N, Ci) and a neighbor map (N, {volume}), not {x.shape} and {neighbors.shape}.");
+            }
+            int count = x.shape[0], inChannels = x.shape[1], outChannels = weight.shape[0];
+            if (weight.shape.rank != 2 || weight.shape[1] != volume * inChannels) {
+                throw new ArgumentException($"SparseSubmanifoldConv3D needs a weight ({outChannels}, {volume * inChannels}), not {weight.shape}.");
+            }
+            if (hasBias && bias.shape.length != outChannels) {
+                throw new ArgumentException($"SparseSubmanifoldConv3D needs a bias of {outChannels} values, not {bias.shape}.");
+            }
+            var output = ctx.storage.AllocateTensorAndStore(outputs[0], new TensorShape(count, outChannels), DataType.Float,
+                ctx.backend.backendType) as Tensor<float>;
+            if (count == 0 || outChannels == 0) {
+                return;
+            }
+            if (ctx.backend is GPUComputeBackend gpu) {
+                int rowTiles = (count + Tile - 1) / Tile;
+                int rowTilesY = Math.Min(rowTiles, MaxGroups);
+                s_Conv ??= new ComputeFunction(Resources.Load<ComputeShader>("ComputeShaders/Compute.Shaders.SparseConv"), "SubmanifoldConv");
+                var cb = gpu.GetCommandBuffer();
+                cb.SetComputeIntParam(s_Conv.shader, CountID, count);
+                cb.SetComputeIntParam(s_Conv.shader, InChannelsID, inChannels);
+                cb.SetComputeIntParam(s_Conv.shader, OutChannelsID, outChannels);
+                cb.SetComputeIntParam(s_Conv.shader, HasBiasID, hasBias ? 1 : 0);
+                cb.SetComputeIntParam(s_Conv.shader, RowTilesYID, rowTilesY);
+                cb.SetTensorAsBuffer(s_Conv, XID, Pin(x));
+                cb.SetTensorAsBuffer(s_Conv, NeighborsID, Pin(neighbors));
+                cb.SetTensorAsBuffer(s_Conv, WID, Pin(weight));
+                cb.SetTensorAsBuffer(s_Conv, BID, Pin(bias));
+                cb.SetTensorAsBuffer(s_Conv, OID, Pin(output));
+                cb.Dispatch(s_Conv, (outChannels + Tile - 1) / Tile * 256, rowTilesY, (rowTiles + rowTilesY - 1) / rowTilesY);
+                return;
+            }
+            if (ctx.backend is CPUBackend) {
+                ExecuteOnCpu(x, neighbors, weight, bias, output, count, inChannels, outChannels);
+                return;
+            }
+            throw new NotSupportedException($"SparseSubmanifoldConv3D does not support the {ctx.backend.backendType} backend.");
+        }
+
+        private void ExecuteOnCpu(Tensor<float> x, Tensor<int> neighbors, Tensor<float> weight, Tensor<float> bias, Tensor<float> output,
+            int count, int inChannels, int outChannels) {
+            float[] xs = x.DownloadToArray(), w = weight.DownloadToArray(), b = bias.DownloadToArray();
+            int[] nb = neighbors.DownloadToArray();
+            int volume = Doji.AI.SparseConv.KernelVolume, k = volume * inChannels;
+            var o = new float[count * outChannels];
+            for (int n = 0; n < count; n++) {
+                for (int co = 0; co < outChannels; co++) {
+                    float sum = hasBias ? b[co] : 0f;
+                    for (int v = 0; v < volume; v++) {
+                        int i = nb[n * volume + v];
+                        if (i < 0) {
+                            continue;
+                        }
+                        for (int ci = 0; ci < inChannels; ci++) {
+                            sum += w[co * k + v * inChannels + ci] * xs[i * inChannels + ci];
+                        }
+                    }
+                    o[n * outChannels + co] = sum;
+                }
+            }
+            output.Upload(o);
+        }
+    }
+}
