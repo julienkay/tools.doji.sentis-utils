@@ -2,6 +2,8 @@
 #pragma kernel WinogradInput
 #pragma kernel WinogradOutput
 #pragma multi_compile_local _ USEBIAS
+#pragma multi_compile_local _ REFLECT
+#pragma multi_compile_local _ RESIDUAL
 
 // WinogradConv of sentis-utils: a 3 x 3 Conv with stride 1 and dilation 1 as Winograd F(4 x 4, 3 x 3) (Lavin and
 // Gray, "Fast Algorithms for Convolutional Neural Networks"). The output is cut into tiles of 4 x 4; each tile reads
@@ -16,14 +18,17 @@ StructuredBuffer<float> Xptr;
 StructuredBuffer<float> Wptr;
 StructuredBuffer<float> Bptr;
 StructuredBuffer<float> Mptr;
+StructuredBuffer<float> Rptr;
 RWStructuredBuffer<float> Uptr;
 RWStructuredBuffer<float> Vptr;
 RWStructuredBuffer<float> Optr;
 
 uint InChannels, OutChannels;
 uint InHeight, InWidth, OutHeight, OutWidth;
-int PadY, PadX;
+int PadY, PadX, PadEndY, PadEndX;
 uint TilesX, TilesPerImage, TileCount, FirstTile, TotalTiles;
+// The input channels of U and V that this dispatch fills: a convolution summed with another has the channels of both.
+uint WeightChannels, WeightOffset, SourceChannels, ChannelOffset;
 float MinValue;
 
 #define THREADS 64
@@ -39,15 +44,15 @@ void TransformKernel3(float g0, float g1, float g2, out float u[6])
     u[5] = g2;
 }
 
-// One thread per (output channel, input channel).
+// One thread per (output channel, input channel of W): W has WeightChannels input channels, at WeightOffset in U.
 [numthreads(THREADS, 1, 1)]
 void WinogradWeights(uint3 id : SV_DispatchThreadID)
 {
     uint pair = id.x + id.y * 65535 * THREADS;
-    if (pair >= OutChannels * InChannels)
+    if (pair >= OutChannels * WeightChannels)
         return;
-    uint co = pair / InChannels;
-    uint ci = pair - co * InChannels;
+    uint co = pair / WeightChannels;
+    uint ci = pair - co * WeightChannels;
     float g[9];
     [unroll] for (uint i = 0; i < 9; i++)
         g[i] = Wptr[pair * 9 + i];
@@ -66,11 +71,11 @@ void WinogradWeights(uint3 id : SV_DispatchThreadID)
         float u[6];
         TransformKernel3(t[r * 3], t[r * 3 + 1], t[r * 3 + 2], u);
         [unroll] for (uint q = 0; q < 6; q++)
-            Uptr[(r * 6 + q) * plane + pair] = u[q];
+            Uptr[(r * 6 + q) * plane + co * InChannels + WeightOffset + ci] = u[q];
     }
 }
 
-// One thread per (tile, input channel): V = B^T d B.
+// One thread per (tile, input channel of X): V = B^T d B. X has SourceChannels channels, at ChannelOffset in V.
 [numthreads(THREADS, 1, 1)]
 void WinogradInput(uint3 id : SV_DispatchThreadID)
 {
@@ -80,7 +85,7 @@ void WinogradInput(uint3 id : SV_DispatchThreadID)
         return;
     uint tile = FirstTile + local;
     uint plane = InChannels * TileCount;
-    uint vIndex = ci * TileCount + local;
+    uint vIndex = (ChannelOffset + ci) * TileCount + local;
     if (tile >= TotalTiles)
     {
         [unroll] for (uint i = 0; i < 36; i++)
@@ -92,17 +97,32 @@ void WinogradInput(uint3 id : SV_DispatchThreadID)
     uint ty = inImage / TilesX;
     int y0 = (int)(ty * 4) - PadY;
     int x0 = (int)((inImage - ty * TilesX) * 4) - PadX;
-    uint channel = (n * InChannels + ci) * InHeight * InWidth;
+    uint channel = (n * SourceChannels + ci) * InHeight * InWidth;
 
     float d[36];
     [unroll] for (int r = 0; r < 6; r++)
     {
         int y = y0 + r;
+#if defined(REFLECT)
+        // Inside the reflect-padded input: the reflected row. Outside it, as a zero pad (tiles past the output edge).
+        bool rowValid = y >= -PadY && y < (int)InHeight + PadEndY;
+        y = abs(y);
+        y = y >= (int)InHeight ? 2 * ((int)InHeight - 1) - y : y;
+        rowValid = rowValid && y >= 0;
+#else
         bool rowValid = y >= 0 && y < (int)InHeight;
+#endif
         [unroll] for (int q = 0; q < 6; q++)
         {
             int x = x0 + q;
+#if defined(REFLECT)
+            bool valid = rowValid && x >= -PadX && x < (int)InWidth + PadEndX;
+            x = abs(x);
+            x = x >= (int)InWidth ? 2 * ((int)InWidth - 1) - x : x;
+            valid = valid && x >= 0;
+#else
             bool valid = rowValid && x >= 0 && x < (int)InWidth;
+#endif
             float v = Xptr[valid ? channel + (uint)y * InWidth + (uint)x : 0];
             d[r * 6 + q] = valid ? v : 0;
         }
@@ -186,7 +206,13 @@ void WinogradOutput(uint3 id : SV_DispatchThreadID)
         [unroll] for (uint q = 0; q < 4; q++)
         {
             if (x0 + q < OutWidth)
+            {
+#if defined(RESIDUAL)
+                Optr[rowIndex + q] = o[q] + Rptr[rowIndex + q];
+#else
                 Optr[rowIndex + q] = o[q];
+#endif
+            }
         }
     }
 }

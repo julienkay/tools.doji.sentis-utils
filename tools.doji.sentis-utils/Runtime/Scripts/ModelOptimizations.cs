@@ -21,7 +21,9 @@ namespace Doji.AI {
     /// </summary>
     /// <remarks>
     /// The order: attention, <see cref="Attention.UseUpdateCache"/>, <see cref="HalfPrecision.Apply"/>,
-    /// <see cref="FunctionalResize.UseFastResize"/>, <see cref="Doji.AI.WinogradConv.Apply"/>, <see cref="Doji.AI.NarrowConv.Apply"/>, <see cref="Doji.AI.LargeConv.Apply"/>, <see cref="Doji.AI.LargeTranspose.Apply"/>, <see cref="Doji.AI.RadixTopK.Apply"/>, <see cref="Doji.AI.ZeroCopyReshape.Apply"/>. UpdateCache looks
+    /// <see cref="FunctionalResize.UseFastResize"/>, <see cref="Doji.AI.SubPixelConvTranspose.Apply"/>, <see cref="Doji.AI.WinogradConv.Apply"/>,
+    /// <see cref="Doji.AI.WinogradConv.FuseReflectPadding"/>, <see cref="Doji.AI.WinogradConv.FuseOutputs"/>,
+    /// <see cref="Doji.AI.WinogradConv.CacheTransformedWeights"/>, <see cref="Doji.AI.NarrowConv.Apply"/>, <see cref="Doji.AI.LargeConv.Apply"/>, <see cref="Doji.AI.LargeTranspose.Apply"/>, <see cref="Doji.AI.RadixTopK.Apply"/>, <see cref="Doji.AI.ZeroCopyReshape.Apply"/>. UpdateCache looks
     /// for a Concat that reads a cache input, and HalfPrecision puts a cast between the two, so UpdateCache goes first.
     /// Do not save the model afterwards with <c>ModelWriter.Save</c>.
     /// </remarks>
@@ -48,8 +50,31 @@ namespace Doji.AI {
         /// <summary>Replace the Resize layers with the faster GPU kernel of <see cref="FunctionalResize"/>.</summary>
         public bool FastResize { get; set; }
 
+        /// <summary>Rewrite the strided ConvTranspose layers as a Conv and a DepthToSpace (<see cref="Doji.AI.SubPixelConvTranspose"/>).</summary>
+        public bool SubPixelConvTranspose { get; set; }
+
         /// <summary>Run the 3 x 3 Conv layers with stride 1 and at least 32 input and output channels as Winograd F(4 x 4, 3 x 3) (<see cref="Doji.AI.WinogradConv"/>).</summary>
         public bool WinogradConv { get; set; }
+
+        /// <summary>
+        /// The most bytes of GPU memory that the Winograd convolutions may keep their transformed weights in, so that
+        /// they transform them once instead of in each run (<see cref="Doji.AI.WinogradConv.CacheTransformedWeights"/>).
+        /// 0, the default, keeps none: the transformed weights take 4 times the memory of the weights, in addition to them.
+        /// </summary>
+        public long TransformedWeightCacheBytes { get; set; }
+
+        /// <summary>
+        /// Fold the reflect Pads that only Winograd convolutions read into them (<see cref="Doji.AI.WinogradConv.FuseReflectPadding"/>).
+        /// Needs <see cref="WinogradConv"/>.
+        /// </summary>
+        public bool FuseConvolutionPadding { get; set; }
+
+        /// <summary>
+        /// Fold the Adds that read a Winograd convolution into it: two summed convolutions become one over the input
+        /// channels of both, and another added tensor is added in the output transform (<see cref="Doji.AI.WinogradConv.FuseOutputs"/>).
+        /// Needs <see cref="WinogradConv"/>.
+        /// </summary>
+        public bool FuseConvolutionOutputs { get; set; }
 
         /// <summary>Run the Conv layers with 1 to 32 output channels with GPU kernels made for them (<see cref="Doji.AI.NarrowConv"/>).</summary>
         public bool NarrowConv { get; set; }
@@ -86,8 +111,20 @@ namespace Doji.AI {
             if (FastResize) {
                 result.Resizes = FunctionalResize.UseFastResize(model);
             }
+            if (SubPixelConvTranspose) {
+                result.ConvTransposes = Doji.AI.SubPixelConvTranspose.Apply(model);
+            }
             if (WinogradConv) {
                 result.WinogradConvs = Doji.AI.WinogradConv.Apply(model);
+            }
+            if (FuseConvolutionPadding) {
+                result.ConvolutionPads = Doji.AI.WinogradConv.FuseReflectPadding(model);
+            }
+            if (FuseConvolutionOutputs) {
+                result.ConvolutionOutputs = Doji.AI.WinogradConv.FuseOutputs(model);
+            }
+            if (TransformedWeightCacheBytes > 0) {
+                result.TransformedWeightBytes = Doji.AI.WinogradConv.CacheTransformedWeights(model, TransformedWeightCacheBytes);
             }
             if (NarrowConv) {
                 result.NarrowConvs = Doji.AI.NarrowConv.Apply(model);
@@ -124,14 +161,22 @@ namespace Doji.AI {
         public int Convs;
         /// <summary>Conv layers with 1 to 32 output channels replaced.</summary>
         public int NarrowConvs;
+        /// <summary>ConvTranspose layers rewritten as a Conv and a DepthToSpace.</summary>
+        public int ConvTransposes;
         /// <summary>3 x 3 Conv layers replaced with Winograd.</summary>
         public int WinogradConvs;
+        /// <summary>Pad layers folded into the convolutions that read them.</summary>
+        public int ConvolutionPads;
+        /// <summary>Add layers folded into the convolutions that they read.</summary>
+        public int ConvolutionOutputs;
+        /// <summary>The bytes of GPU memory that the cached transformed weights of the Winograd convolutions take.</summary>
+        public long TransformedWeightBytes;
         /// <summary>Transpose layers replaced.</summary>
         public int Transposes;
         /// <summary>TopK layers replaced.</summary>
         public int TopKs;
 
         public override string ToString() =>
-            $"attentions {Attentions}, cache updates {CacheUpdates}, half precision {HalfPrecision}, resizes {Resizes}, winograd convs {WinogradConvs}, narrow convs {NarrowConvs}, convs {Convs}, transposes {Transposes}, topks {TopKs}, zero-copy views {ZeroCopyViews}";
+            $"attentions {Attentions}, cache updates {CacheUpdates}, half precision {HalfPrecision}, resizes {Resizes}, conv transposes {ConvTransposes}, winograd convs {WinogradConvs}, convolution pads {ConvolutionPads}, convolution outputs {ConvolutionOutputs}, transformed weight bytes {TransformedWeightBytes}, narrow convs {NarrowConvs}, convs {Convs}, transposes {Transposes}, topks {TopKs}, zero-copy views {ZeroCopyViews}";
     }
 }

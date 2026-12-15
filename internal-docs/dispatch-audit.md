@@ -163,7 +163,7 @@ What this says:
 
 `WinogradConv` cuts the output in tiles of 4 x 4. Each tile reads 6 x 6 input values. Four passes (`Compute.Shaders.WinogradConv`, then `LargeConvKernels.BatchedMatMul`):
 
-1. `WinogradWeights`: U = G g G^T for each pair of output and input channel, as (36, output channels, input channels). It runs in each run of the layer, so the layer keeps no copy of the weights: the transformed weights are 4 times as large (36 values for 9).
+1. `WinogradWeights`: U = G g G^T for each pair of output and input channel, as (36, output channels, input channels). It runs in each run of the layer, so the layer keeps no copy of the weights: the transformed weights are 4 times as large (36 values for 9). An opt-in cache keeps them, and reflect pads and the following Add can fold into the layer: see [Convolution edits](convolution-edits.md).
 2. `WinogradInput`: V = B^T d B for each tile and input channel, as (36, input channels, tiles).
 3. 36 matrix products M = U V over the input channels, as (36, output channels, tiles): one dispatch of the copied 1 x 1 Conv kernel of Inference Engine (`Conv2D_1x1` on Direct3D, `Conv2D_1x1_Generic` elsewhere) with a batch of 36, where batch z reads its weights at z * `_WeightBatchStride`.
 4. `WinogradOutput`: A^T M A, plus bias and the fused Relu, written to the 4 x 4 output positions of the tile.

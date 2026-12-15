@@ -167,6 +167,165 @@ namespace Doji.AI.Editor.Tests {
             AssertClose(expected, Run(model, input, BackendType.GPUCompute));
         }
 
+        /// <summary>
+        /// Cached transformed weights: the second and third runs reuse them, and a second worker of the same model keeps
+        /// its own copy. A budget below the first layer's transformed weights caches only the layers that fit.
+        /// </summary>
+        [Test]
+        public void CacheTransformedWeights_MatchesConv() {
+            var input = new TensorShape(1, 64, 33, 35);
+            var graph = new FunctionalGraph();
+            var x = graph.AddInput<float>(input);
+            var model = graph.Compile(Conv(Conv(x, new TensorShape(96, 64, 3, 3), true, 1, 1), new TensorShape(64, 96, 3, 3), false, 1, 1));
+            var expected = Run(model, input, BackendType.CPU);
+            Assert.That(WinogradConv.Apply(model), Is.EqualTo(2));
+            long one = 36L * 96 * 64 * sizeof(float);
+            Assert.That(WinogradConv.CacheTransformedWeights(model, one), Is.EqualTo(one), "only one layer fits the budget");
+            Assert.That(WinogradConv.CacheTransformedWeights(model, 2 * one), Is.EqualTo(one), "the other layer is cached by a second call");
+            using var a = new Worker(model, BackendType.GPUCompute);
+            using var b = new Worker(model, BackendType.GPUCompute);
+            using var t = new Tensor<float>(input, Values(input.length, 3));
+            for (int run = 0; run < 3; run++) {
+                foreach (var worker in new[] { a, b }) {
+                    worker.Schedule(t);
+                    var output = worker.PeekOutput() as Tensor<float>;
+                    var values = new float[output.shape.length];
+                    ((ComputeTensorData)output.dataOnBackend).buffer.GetData(values, 0, 0, values.Length);
+                    AssertClose(expected, values);
+                }
+            }
+        }
+
+        private static Model BuildReflect(TensorShape input, int pad, int convs, int channels) {
+            var graph = new FunctionalGraph();
+            var x = graph.AddInput<float>(input);
+            var padded = x.Pad(new[] { pad, pad, pad, pad }, "reflect");
+            FunctionalTensor y = null;
+            for (int i = 0; i < convs; i++) {
+                var w = F.Constant(new Tensor<float>(new TensorShape(channels, input[1], 3, 3), Values(channels * input[1] * 9, 10 + i)));
+                var b = F.Constant(new Tensor<float>(new TensorShape(channels), Values(channels, 20 + i)));
+                var c = F.Conv2D(padded, w, b, 1, 0);
+                y = y == null ? c : y + c;
+            }
+            return graph.Compile(y);
+        }
+
+        /// <summary>A reflect Pad read by one or two Winograd convolutions, folded into them, on the GPU and in the fallbacks.</summary>
+        [TestCase(1, 1, 1, 37, 45)]
+        [TestCase(1, 2, 1, 37, 45)]
+        [TestCase(2, 1, 1, 30, 29)]
+        [TestCase(1, 2, 1, 4, 4)]
+        public void FuseReflectPadding_MatchesPadAndConv(int pad, int convs, int batch, int height, int width) {
+            var input = new TensorShape(batch, 48, height, width);
+            var model = BuildReflect(input, pad, convs, 40);
+            var expected = Run(model, input, BackendType.CPU);
+            Assert.That(WinogradConv.Apply(model), Is.EqualTo(convs));
+            Assert.That(WinogradConv.FuseReflectPadding(model), Is.EqualTo(1));
+            Assert.That(model.layers.Exists(l => l.GetType().Name == "Pad"), Is.False);
+            AssertClose(expected, Run(model, input, BackendType.GPUCompute));
+            AssertClose(expected, Run(model, input, BackendType.CPU), 1e-6f);
+        }
+
+        /// <summary>A reflect Pad that another layer reads too stays.</summary>
+        [Test]
+        public void FuseReflectPadding_KeepsPadWithOtherReaders() {
+            var input = new TensorShape(1, 32, 20, 20);
+            var graph = new FunctionalGraph();
+            var x = graph.AddInput<float>(input);
+            var padded = x.Pad(new[] { 1, 1, 1, 1 }, "reflect");
+            var model = graph.Compile(Conv(padded, new TensorShape(32, 32, 3, 3), true, 1, 0), padded);
+            Assert.That(WinogradConv.Apply(model), Is.EqualTo(1));
+            Assert.That(WinogradConv.FuseReflectPadding(model), Is.EqualTo(0));
+        }
+
+        private static FunctionalTensor ReflectConv(FunctionalTensor x, int inChannels, int outChannels, int seed, bool bias) {
+            var w = F.Constant(new Tensor<float>(new TensorShape(outChannels, inChannels, 3, 3), Values(outChannels * inChannels * 9, seed)));
+            var b = bias ? F.Constant(new Tensor<float>(new TensorShape(outChannels), Values(outChannels, seed + 1))) : null;
+            return F.Conv2D(x.Pad(new[] { 1, 1, 1, 1 }, "reflect"), w, b, 1, 0);
+        }
+
+        /// <summary>
+        /// The block of a fast Fourier convolution: out_l = conv(x_l) + conv(x_g), out_g = conv(x_l) + y, with reflect
+        /// pads. The first sum becomes one layer over the channels of both inputs, the second adds y in the output transform.
+        /// </summary>
+        [TestCase(1, 37, 45, false)]
+        [TestCase(2, 20, 24, false)]
+        [TestCase(1, 37, 45, true)]
+        [TestCase(1, 4, 4, false)]
+        public void FuseOutputs_MatchesConvAndAdd(int batch, int height, int width, bool cache) {
+            var local = new TensorShape(batch, 48, height, width);
+            var global = new TensorShape(batch, 40, height, width);
+            var graph = new FunctionalGraph();
+            var xl = graph.AddInput<float>(local);
+            var xg = graph.AddInput<float>(global);
+            var outLocal = ReflectConv(xl, 48, 48, 1, true) + ReflectConv(xg, 40, 48, 3, false);
+            var outGlobal = ReflectConv(xl, 48, 40, 5, true) + F.Sin(xg);
+            var model = graph.Compile(outLocal, outGlobal);
+            var expected = RunAll(model, local, global, BackendType.CPU);
+            Assert.That(WinogradConv.Apply(model), Is.EqualTo(3));
+            Assert.That(WinogradConv.FuseReflectPadding(model), Is.EqualTo(2), "the graph shares the pad of x_l");
+            Assert.That(WinogradConv.FuseOutputs(model), Is.EqualTo(2));
+            Assert.That(model.layers.Exists(l => l.GetType().Name == "Add"), Is.False);
+            if (cache) {
+                Assert.That(WinogradConv.CacheTransformedWeights(model, long.MaxValue), Is.EqualTo(36L * 4 * (48 * 88 + 40 * 48)));
+            }
+            for (int run = 0; run < (cache ? 2 : 1); run++) {
+                var gpu = RunAll(model, local, global, BackendType.GPUCompute);
+                AssertClose(expected[0], gpu[0]);
+                AssertClose(expected[1], gpu[1]);
+            }
+            var cpu = RunAll(model, local, global, BackendType.CPU);
+            AssertClose(expected[0], cpu[0], 1e-6f);
+            AssertClose(expected[1], cpu[1], 1e-6f);
+        }
+
+        /// <summary>A residual that broadcasts (one value per channel) is added in the fallback, with the same output.</summary>
+        [Test]
+        public void FuseOutputs_BroadcastResidual_MatchesConvAndAdd() {
+            var input = new TensorShape(1, 32, 20, 20);
+            var graph = new FunctionalGraph();
+            var x = graph.AddInput<float>(input);
+            var channels = new TensorShape(1, 48, 1, 1);
+            var perChannel = graph.AddInput<float>(channels);
+            var model = graph.Compile(Conv(x, new TensorShape(48, 32, 3, 3), true, 1, 1) + perChannel);
+            var expected = RunAll(model, input, channels, BackendType.CPU);
+            Assert.That(WinogradConv.Apply(model), Is.EqualTo(1));
+            Assert.That(WinogradConv.FuseOutputs(model), Is.EqualTo(1));
+            AssertClose(expected[0], RunAll(model, input, channels, BackendType.GPUCompute)[0]);
+            AssertClose(expected[0], RunAll(model, input, channels, BackendType.CPU)[0], 1e-6f);
+        }
+
+        /// <summary>A Winograd output that another layer reads too, or with an activation, keeps its Add.</summary>
+        [Test]
+        public void FuseOutputs_KeepsSharedOutputs() {
+            var input = new TensorShape(1, 32, 16, 16);
+            var graph = new FunctionalGraph();
+            var x = graph.AddInput<float>(input);
+            var shared = Conv(x, new TensorShape(32, 32, 3, 3), true, 1, 1);
+            var relu = F.Relu(Conv(x, new TensorShape(32, 32, 3, 3), true, 1, 1));
+            var model = graph.Compile(shared + x, shared, relu + x);
+            Assert.That(WinogradConv.Apply(model), Is.EqualTo(2));
+            Assert.That(WinogradConv.FuseOutputs(model), Is.EqualTo(0));
+        }
+
+        private static float[][] RunAll(Model model, TensorShape a, TensorShape b, BackendType backend) {
+            using var worker = new Worker(model, backend);
+            using var x = new Tensor<float>(a, Values(a.length, 3));
+            using var y = new Tensor<float>(b, Values(b.length, 4));
+            worker.Schedule(x, y);
+            var results = new float[model.outputs.Count][];
+            for (int i = 0; i < results.Length; i++) {
+                var output = worker.PeekOutput(model.outputs[i].name) as Tensor<float>;
+                if (output.dataOnBackend is ComputeTensorData gpu) {
+                    results[i] = new float[output.shape.length];
+                    gpu.buffer.GetData(results[i], 0, 0, results[i].Length);
+                } else {
+                    results[i] = output.DownloadToArray();
+                }
+            }
+            return results;
+        }
+
         [Test]
         public void Apply_ReplacesOnly3x3Stride1() {
             var input = new TensorShape(1, 32, 16, 16);

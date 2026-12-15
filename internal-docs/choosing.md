@@ -43,6 +43,7 @@ Decode runs hundreds of small layers per token, so the number of layers matters 
 | Nearest or bilinear upsample | `FunctionalResize.Interpolate` (graph in code), `FunctionalResize.UseFastResize` (loaded model) | [Dispatch audit](dispatch-audit.md) |
 | Pixel shuffle, DepthToSpace | `FunctionalReshape.PixelShuffle` (torch order), `FunctionalReshape.DepthToSpace` (ONNX DCR) | [Dispatch audit](dispatch-audit.md) |
 | 3 x 3 Conv with stride 1 and at least 32 input and output channels (VAE decoder, UNet, ESRGAN) | `WinogradConv.Apply`, `ModelFile.UseWinogradConv`: 2 to 3.6 times faster on the GPU for wide Convs on Direct3D 11 and Vulkan, 1.3 to 1.7 times on Direct3D 12; error up to 1e-4 of the largest output value | [Dispatch audit](dispatch-audit.md) |
+| Reflect Pad before a 3 x 3 Conv, a sum of two convolutions or a convolution plus a residual (fast Fourier convolutions, LaMa, ResNet blocks), strided ConvTranspose (decoders) | `ModelOptimizations.FuseConvolutionPadding`, `FuseConvolutionOutputs`, `SubPixelConvTranspose`, opt-in `TransformedWeightCacheBytes` (4 times the Winograd weights in VRAM): Big-LaMa 165 to 139 ms at 512 on Direct3D 11, 122 to 85 ms on Direct3D 12 | [Convolution edits](convolution-edits.md) |
 | Conv with 1 to 32 output channels (conv_out of a VAE decoder, last Conv of an upscaler, dense blocks of ESRGAN) | `NarrowConv.Apply`, `ModelFile.UseNarrowConv`: 6 to 7 times faster on the GPU with 1 to 4 output channels, 1.4 times with 32 (3 x 3); on Direct3D 12, 2.4 times with 1 to 4 and none with 5 to 32 | [Dispatch audit](dispatch-audit.md) |
 | Conv or ConvTranspose with more than 4194240 output positions (2048 x 2048) | `LargeConv.Apply`, `ModelFile.UseLargeConv` | [Dispatch audit](dispatch-audit.md) |
 | Transpose of an image of 1024 x 1024 or more between channels first and channels last (any Transpose that swaps two blocks of axes with more than 1048560 values in one) | `LargeTranspose.Apply`, `ModelFile.UseLargeTranspose` | [Dispatch audit](dispatch-audit.md) |
@@ -67,7 +68,7 @@ Several edits look for patterns of Inference Engine layers, and an earlier edit 
 2. `UseUpdateCache`. It looks for a Concat that reads a cache input.
 3. `UseHalfPrecision`. It puts a cast after each float16 input, which hides the Concat from `UseUpdateCache`: so after it.
 4. `UseFastResize`. No other edit looks for Resize.
-5. `UseWinogradConv`. Before `UseNarrowConv`, so a 3 x 3 Conv with 32 output channels runs as Winograd.
+5. `UseWinogradConv`. Before `UseNarrowConv`, so a 3 x 3 Conv with 32 output channels runs as Winograd. `ModelOptimizations.SubPixelConvTranspose` goes just before it, so the Conv it makes can become Winograd or NarrowConv; `FuseConvolutionPadding`, `FuseConvolutionOutputs` and `TransformedWeightCacheBytes` go just after it, in that order, since each looks for the Winograd layers and a cached layer is not folded.
 6. `UseNarrowConv`. Both also replace the layers of `UseLargeConv`, but go first by habit.
 7. `UseLargeConv`. No other edit looks for Conv or ConvTranspose.
 8. `UseLargeTranspose`. After `ElementwiseFusion.Apply`, which fuses only Inference Engine's Transpose.

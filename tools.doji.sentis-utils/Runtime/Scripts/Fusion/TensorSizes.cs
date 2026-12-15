@@ -92,6 +92,39 @@ namespace Doji.AI.Fusion {
         /// size or the same named dynamic size. An unknown axis matches nothing.
         /// </summary>
         public bool SameShape(int a, int b) {
+            return SameShapeOf(a, b);
+        }
+
+        /// <summary>
+        /// Whether broadcasting <paramref name="other"/> to <paramref name="tensor"/> cannot change the shape of
+        /// <paramref name="tensor"/>, as far as the shapes are known: <paramref name="other"/> has no more axes, no
+        /// known size differs from a known size of <paramref name="tensor"/> other than 1, and no axis of
+        /// <paramref name="tensor"/> is known to be 1 unless <paramref name="other"/> is 1 there too. With unknown
+        /// sizes, a broadcast can still change the shape when the model runs.
+        /// </summary>
+        public bool KeepsShape(int tensor, int other) {
+            if (tensor < 0 || other < 0 || !_ctx.m_PartialTensors.TryGetValue(tensor, out var pt) || !_ctx.m_PartialTensors.TryGetValue(other, out var po)) {
+                return false;
+            }
+            var st = pt.shape;
+            var so = po.shape;
+            if (st.isRankDynamic || so.isRankDynamic || so.rank > st.rank) {
+                return false;
+            }
+            for (int i = 1; i <= so.rank; i++) {
+                var dt = st[st.rank - i];
+                var dO = so[so.rank - i];
+                if (dt.isValue && dO.isValue && dt.value != dO.value && dO.value != 1) {
+                    return false;
+                }
+                if (dt.isValue && dt.value == 1 && !(dO.isValue && dO.value == 1)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private bool SameShapeOf(int a, int b) {
             if (a < 0 || b < 0 || !_ctx.m_PartialTensors.TryGetValue(a, out var pa) || !_ctx.m_PartialTensors.TryGetValue(b, out var pb)) {
                 return false;
             }
