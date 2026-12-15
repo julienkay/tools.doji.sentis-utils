@@ -1,0 +1,25 @@
+{
+    "name": "Doji.AI.Crisp.Benchmark",
+    "rootNamespace": "",
+    "references": [
+        "Doji.AI.Crisp",
+        "Doji.Gguf",
+        "Doji.Safetensors",
+        "Unity.InferenceEngine",
+        "Unity.InferenceEngine.Editor",
+        "Unity.Burst",
+        "Unity.Mathematics",
+        "Unity.Collections"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": true,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": false,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

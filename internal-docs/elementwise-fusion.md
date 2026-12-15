@@ -205,6 +205,10 @@ The outputs match Crisp's within 1.8e-7; Crisp with its network compiled gives C
 - **Open: keys at generation against keys at run time.** `FusionCodegen.Keys` on this graph missed 3 keys that the run asked for (the groups of the network's last Add, the tile Concats and the first mean of the fidelity lock, `BBBBBBBB/BR` and `BBBB/FF`). The probe generated them from the run's `FusionKernels.MissingKeys`. Not investigated.
 - **D3D12 device removal.** 3 of about 20 D3D12 runs of this day ended with `887a0006`, twice while running a graph without fused kernels. Not reproduced on demand; not investigated.
 
+### The probe
+
+The measurements of this page with Crisp and SeedVR2 come from the probe project [`projects/FusionProbe`](../projects/FusionProbe/README.md): the census, the SeedVR2 DiT and VAE end to end, the GroupNorm microbenchmark, `crisp`, `gpupipe`, `crispmodel` and `crispfull`. It needs a checkout of `tools.doji.crisp` next to this repository and the models in the Hugging Face cache. Its README lists the modes and their environment variables. Run `E2E_MODE=gen` first: the generated kernels are not committed.
+
 ### Diagnostics
 
 - `ElementwiseFusion.LastSkipped`: the groups the last `Apply` left as layers, by reason and layer types ("no index math through Reshape ((6, 24, 160, 60) from (6, 24, 160, 30, 2)): ...").
