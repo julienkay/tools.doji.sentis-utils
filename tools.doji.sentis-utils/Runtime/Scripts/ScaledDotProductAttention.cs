@@ -39,6 +39,17 @@ namespace Unity.InferenceEngine.Layers {
         internal const int SplitMaxQueries = 8;
         private const int MaxSize = 128, Threads = 256, FlashQueries = 64;
 
+        /// <summary>
+        /// The flash attention shader for the graphics API. Both shaders have the kernels FlashAttention and
+        /// FlashAttentionHalf, with the same parameters, the same tiles and the same output. On Direct3D 12 the kernels
+        /// of Compute.Shaders.FlashAttentionPrefetch are faster; on Direct3D 11 those of Compute.Shaders.FlashAttention
+        /// are. The other graphics APIs use Compute.Shaders.FlashAttention.
+        /// </summary>
+        internal static ComputeShader FlashShader => Resources.Load<ComputeShader>(
+            SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Direct3D12
+                ? "ComputeShaders/Compute.Shaders.FlashAttentionPrefetch"
+                : "ComputeShaders/Compute.Shaders.FlashAttention");
+
         private static ComputeFunction s_Split, s_SplitHalf, s_Combine, s_Flash, s_FlashHalf;
         private static readonly int QID = Shader.PropertyToID("Qptr"), KID = Shader.PropertyToID("Kptr"),
             VID = Shader.PropertyToID("Vptr"), MID = Shader.PropertyToID("Mptr"), OID = Shader.PropertyToID("Optr"),
@@ -199,8 +210,8 @@ namespace Unity.InferenceEngine.Layers {
         private static void Flash(GPUComputeBackend gpu, Tensor<float> query, Tensor key, Tensor value, Tensor<float> mask,
             int maskBatchStride, int maskRowStride, Tensor<float> output, float scale, bool mergeHeads) {
             TensorShape q = query.shape;
-            var shader = Resources.Load<ComputeShader>("ComputeShaders/Compute.Shaders.FlashAttention");
-            s_Flash ??= new ComputeFunction(shader, "FlashAttention");
+            var shader = FlashShader;
+            s_Flash ??=new ComputeFunction(shader, "FlashAttention");
             s_FlashHalf ??= new ComputeFunction(shader, "FlashAttentionHalf");
             var fn = key.dataType == DataType.Short ? s_FlashHalf : s_Flash;
             var cb = gpu.GetCommandBuffer();

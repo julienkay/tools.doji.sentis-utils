@@ -170,7 +170,7 @@ namespace Doji.AI {
         public bool flash;
 
         private static readonly ComputeFunction FlashFunction = new ComputeFunction(
-            Resources.Load<ComputeShader>("ComputeShaders/Compute.Shaders.FlashAttention"), "FlashAttention");
+            Layers.ScaledDotProductAttention.FlashShader, "FlashAttention");
         private const int FlashQueries = 64, FlashThreads = 256, FlashMaxHeadSize = 128;
         private static readonly int QID = Shader.PropertyToID("Qptr"), KID = Shader.PropertyToID("Kptr"),
             VID = Shader.PropertyToID("Vptr"), MID = Shader.PropertyToID("Mptr"), OID = Shader.PropertyToID("Optr"),

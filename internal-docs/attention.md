@@ -24,6 +24,27 @@ Inference Engine has no attention operator. An exported model spells attention o
    - Sliced: the layer computes the same operations with the backend's own MatMul and Softmax, but for a block of query rows at a time.
    - Flash: on the GPU backend, it dispatches our `FlashAttention` compute shader (64 queries per thread group, online softmax over tiles of keys). Shapes the kernel can't handle fall back to slicing: a head size above 128, broadcast between query, key and value, or other backends.
 
+### Two flash kernels
+
+`Compute.Shaders.FlashAttention` and `Compute.Shaders.FlashAttentionPrefetch` have the same kernels (`FlashAttention`, `FlashAttentionHalf`), parameters and tiles, and give the same output up to float rounding. `ScaledDotProductAttention.FlashShader` picks one by graphics API: the prefetch shader on Direct3D 12, the first one everywhere else.
+
+The prefetch kernel differs in three ways:
+
+- The threads of 4 queries share the softmax: each keeps the running maximum in registers and a partial sum of its own keys. The first kernel keeps the maximum and sum in groupshared memory.
+- It loads the next chunk of queries and keys, and the values of the tile, to registers before the products of the current chunk.
+- Each thread loads one float at a time, so the 32 lanes of a warp read 32 consecutive floats of the keys and values. With `keyRows` (keys not transposed, as `ScaledDotProductAttention` passes them) the first kernel reads each key with a stride.
+
+The same compiled kernel ran at very different speeds on the two APIs (RTX 3060, `FlashAttentionBenchmark`, 2 x 12 heads, 4096 queries and keys, head size 128):
+
+| Kernel | Direct3D 11 | Direct3D 12 |
+| --- | --- | --- |
+| `FlashAttention` | 55 ms | 81 ms |
+| Shared softmax only | 66 ms | 71 ms |
+| Shared softmax, prefetch | 57 ms | 78 ms |
+| `FlashAttentionPrefetch` | 67 ms | 65 ms |
+
+Compiling with DXC (`#pragma use_dxc`) did not change the Direct3D 12 time. 32 queries per group with the queries kept in groupshared memory was 5 times slower. Without the products (only loads, barriers and softmax), the prefetch kernel took about half of its time on Direct3D 12: the kernel is limited by its loads, and more queries per group (fewer loads of each key) is the next step, within the 32 KB of groupshared memory.
+
 ## ScaledDotProductAttention
 
 The GGUF graphs of tools.doji.transformers wrote attention as MatMul(query, keyᵀ), scale, mask, Softmax and MatMul with the value, with the query heads of each key head as one more axis. In decode, each step has one query and thousands of keys. The Transpose of the key copied the whole cache in every layer and step, and Inference Engine's MatMul and Softmax are slow for one row against many columns. At a long context, the attention took most of the step.

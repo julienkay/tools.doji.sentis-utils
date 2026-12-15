@@ -1,0 +1,287 @@
+#pragma kernel FlashAttention
+#pragma kernel FlashAttentionHalf KV_HALF
+
+// softmax(scale * (Q x K) + bias + M) x V without the scores in memory, as flash attention computes it: each group
+// takes BQ queries of one batch and head, walks the keys in tiles of BK, and keeps a running maximum and sum of each
+// softmax row. Q is (bh, Nq, D), K is transposed (bh, D, Nk), V is (bh, Nk, DV) and O is (bh, Nq, DV). With keyRows,
+// K is (bh, Nk, D). With groupSize above 1, bh = batch * heads + head, and query head h reads the key and value head
+// h / groupSize of heads / groupSize, as grouped-query attention.
+//
+// Each thread computes 4 queries x 2 keys of the scores and 4 queries x 8 columns of the output in registers, and
+// reads groupshared memory as float4, so that it does several multiply-adds for each value it reads. The 16 threads
+// of 4 queries share the softmax: each one keeps the running maximum of the rows in registers and a partial sum of
+// its own keys, which the threads add up once at the end. The loads of the next chunk of queries and keys, and of the
+// values of the tile, go to registers before the products of the current chunk, so that their latency overlaps the
+// arithmetic.
+//
+// FlashAttentionHalf reads float16 keys and values.
+//
+// This is the variant of Compute.Shaders.FlashAttention for Direct3D 12: the same output and the same tiles, with a
+// different order of loads and softmax. Each thread loads one float at a time, so the 32 lanes of a warp read 32
+// consecutive floats of the keys and values, also with keyRows. On Direct3D 12 this is faster than the kernel of
+// Compute.Shaders.FlashAttention; on Direct3D 11 it is slower, so ScaledDotProductAttention.FlashShader picks the
+// kernel for the graphics API.
+
+#define BQ 64
+#define BK 32
+#define DC 32
+#define THREADS 256
+#define MAX_D 128
+// The float4 stride of a row of 64 queries, with one more float4 so that rows start in different banks.
+#define Q4_STRIDE (BQ / 4 + 1)
+
+StructuredBuffer<float> Qptr;
+#ifdef KV_HALF
+// The keys and values are float16, two in each 32-bit value: element i is in the low 16 bits of value i / 2 for an
+// even i, and in the high 16 bits for an odd i, as Inference Engine stores DataType.Short.
+StructuredBuffer<uint> Kptr;
+StructuredBuffer<uint> Vptr;
+float LoadK(uint i) { uint w = Kptr[i >> 1]; return f16tof32((i & 1) ? (w >> 16) : (w & 0xffff)); }
+float LoadV(uint i) { uint w = Vptr[i >> 1]; return f16tof32((i & 1) ? (w >> 16) : (w & 0xffff)); }
+#else
+StructuredBuffer<float> Kptr;
+StructuredBuffer<float> Vptr;
+float LoadK(uint i) { return Kptr[i]; }
+float LoadV(uint i) { return Vptr[i]; }
+#endif
+StructuredBuffer<float> Mptr;
+RWStructuredBuffer<float> Optr;
+
+uint Nq, Nk, D, DV;
+float scale, bias;
+uint hasMask, maskBatchStride, maskRowStride;
+uint keyRows, heads, groupSize;
+// With mergeHeads, O is (batch, Nq, heads, DV) instead, as transformers' attention output after transpose(1, 2).
+uint mergeHeads;
+
+uint OutIndex(uint bh, uint r, uint c)
+{
+    if (mergeHeads)
+        return (((bh / heads) * Nq + r) * heads + bh % heads) * DV + c;
+    return (bh * Nq + r) * DV + c;
+}
+
+// A chunk of DC dimensions of the queries, transposed: [c][query / 4], then of the keys: [c][key / 4]. The value
+// tile [key][column / 4] uses the same memory after the scores of a tile are done.
+#define K4_OFFSET (DC * Q4_STRIDE)
+// The float4 stride of a dimension of the keys of a chunk, padded.
+#define K4_STRIDE (BK / 4 + 1)
+#define K_LOADS (DC * BK / THREADS)
+#define V_LOADS (BK * MAX_D / THREADS)
+groupshared float4 tile4[BK * MAX_D / 4];
+// The scores and then the probabilities of the tile, transposed: [key][query / 4].
+groupshared float4 P4[BK * Q4_STRIDE];
+// The maximum, then the sum, of the scores of each thread for its 4 queries: [key pair][query / 4].
+groupshared float4 part4[16 * Q4_STRIDE];
+
+// 4 queries of one dimension, 2 times: the part of thread t of the chunk of DC dimensions from c0. Consecutive
+// threads read consecutive dimensions.
+void LoadQueries(uint t, uint qBase, uint q0, uint c0, out float4 q[DC * BQ / 4 / THREADS])
+{
+    [unroll] for (uint nq = 0; nq < DC * BQ / 4 / THREADS; nq++)
+    {
+        uint i = t + nq * THREADS;
+        uint c = i % DC, r4 = i / DC;
+        q[nq] = 0;
+        if (c0 + c < D)
+        {
+            [unroll] for (uint e = 0; e < 4; e++)
+            {
+                uint r = q0 + r4 * 4 + e;
+                q[nq][e] = r < Nq ? Qptr[qBase + r * D + c0 + c] : 0;
+            }
+        }
+    }
+}
+
+// Key value n of thread t in the chunk: with keyRows, the lanes of a warp take consecutive dimensions of one key;
+// otherwise consecutive keys of one dimension.
+void KeyPosition(uint t, uint n, out uint c, out uint j)
+{
+    uint i = t + n * THREADS;
+    c = keyRows ? i % DC : i / BK;
+    j = keyRows ? i / DC : i % BK;
+}
+
+void LoadKeys(uint t, uint kBase, uint k0, uint c0, out float k[K_LOADS])
+{
+    [unroll] for (uint n = 0; n < K_LOADS; n++)
+    {
+        uint c, j;
+        KeyPosition(t, n, c, j);
+        k[n] = c0 + c < D && k0 + j < Nk ? LoadK(kBase + (keyRows ? (k0 + j) * D + c0 + c : (c0 + c) * Nk + k0 + j)) : 0;
+    }
+}
+
+// The values of the tile: consecutive threads read consecutive columns.
+void LoadValues(uint t, uint vBase, uint k0, out float v[V_LOADS])
+{
+    [unroll] for (uint n = 0; n < V_LOADS; n++)
+    {
+        uint i = t + n * THREADS;
+        uint j = i / MAX_D, c = i % MAX_D;
+        v[n] = k0 + j < Nk && c < DV ? LoadV(vBase + (k0 + j) * DV + c) : 0;
+    }
+}
+
+[numthreads(THREADS, 1, 1)]
+#ifdef KV_HALF
+void FlashAttentionHalf(uint3 groupID
+#else
+void FlashAttention(uint3 groupID
+#endif
+     : SV_GroupID, uint t : SV_GroupIndex)
+{
+    const float negativeInfinity = asfloat(0xff800000);
+    uint bh = groupID.y;
+    uint q0 = groupID.x * BQ;
+    uint qBase = bh * Nq * D;
+    uint kvbh = (bh / heads) * (heads / groupSize) + (bh % heads) / groupSize;
+    uint kBase = kvbh * D * Nk;
+    uint vBase = kvbh * Nk * DV;
+    uint mBase = bh * maskBatchStride;
+
+    // Scores: queries 4 * sq to 4 * sq + 3, keys 2 * sk and 2 * sk + 1.
+    uint sq = t / 16;
+    uint sk = t % 16;
+    // Output: queries 4 * oq to 4 * oq + 3, columns 8 * oc to 8 * oc + 7.
+    uint oq = t / 16;
+    uint oc = t % 16;
+
+    // The lowest float, not -inf: a row whose keys are all masked with it gives equal weights, as softmax does.
+    float4 rowMax = -3.402823466e+38f;
+    float4 rowSum = 0;
+    float4 acc0[4], acc1[4];
+    uint a;
+    [unroll] for (a = 0; a < 4; a++)
+    {
+        acc0[a] = 0;
+        acc1[a] = 0;
+    }
+
+    float4 nextQ[DC * BQ / 4 / THREADS];
+    LoadQueries(t, qBase, q0, 0, nextQ);
+    float nextK[K_LOADS];
+    LoadKeys(t, kBase, 0, 0, nextK);
+    for (uint k0 = 0; k0 < Nk; k0 += BK)
+    {
+        float values[V_LOADS];
+        LoadValues(t, vBase, k0, values);
+        float4 s0 = 0, s1 = 0;
+        for (uint c0 = 0; c0 < D; c0 += DC)
+        {
+            GroupMemoryBarrierWithGroupSync();
+            [unroll] for (uint nq = 0; nq < DC * BQ / 4 / THREADS; nq++)
+            {
+                uint i = t + nq * THREADS;
+                tile4[(i % DC) * Q4_STRIDE + i / DC] = nextQ[nq];
+            }
+            [unroll] for (uint nk = 0; nk < K_LOADS; nk++)
+            {
+                uint c, j;
+                KeyPosition(t, nk, c, j);
+                tile4[K4_OFFSET + c * K4_STRIDE + j / 4][j % 4] = nextK[nk];
+            }
+            GroupMemoryBarrierWithGroupSync();
+
+            // The next chunk: of this tile, or the first one of the next tile.
+            uint nextC = c0 + DC < D ? c0 + DC : 0;
+            uint nextK0 = c0 + DC < D ? k0 : k0 + BK;
+            if (nextK0 < Nk)
+            {
+                LoadQueries(t, qBase, q0, nextC, nextQ);
+                LoadKeys(t, kBase, nextK0, nextC, nextK);
+            }
+
+            for (uint c = 0; c < DC; c++)
+            {
+                float4 q = tile4[c * Q4_STRIDE + sq];
+                float4 k = tile4[K4_OFFSET + c * K4_STRIDE + sk / 2];
+                float2 kk = (sk & 1) ? k.zw : k.xy;
+                s0 += q * kk.x;
+                s1 += q * kk.y;
+            }
+        }
+
+        // Scale and mask the scores.
+        [unroll] for (uint n = 0; n < 2; n++)
+        {
+            uint j = sk * 2 + n;
+            float4 s = (n == 0 ? s0 : s1) * scale + bias;
+            [unroll] for (uint e = 0; e < 4; e++)
+            {
+                uint r = sq * 4 + e;
+                if (k0 + j >= Nk)
+                    s[e] = negativeInfinity;
+                else if (hasMask && q0 + r < Nq)
+                    s[e] += Mptr[mBase + (q0 + r) * maskRowStride + k0 + j];
+            }
+            if (n == 0)
+                s0 = s;
+            else
+                s1 = s;
+        }
+        part4[sk * Q4_STRIDE + sq] = max(s0, s1);
+        // Also waits until all threads are done with the key tile, whose memory the values take next.
+        GroupMemoryBarrierWithGroupSync();
+
+        // The softmax of the tile: the maximum of the 16 threads of the same queries, then the weights of this
+        // thread's keys.
+        float4 m = rowMax;
+        [unroll] for (uint p16 = 0; p16 < 16; p16++)
+            m = max(m, part4[p16 * Q4_STRIDE + sq]);
+        float4 rescale = exp(rowMax - m);
+        rowMax = m;
+        float4 p0 = exp(s0 - m), p1 = exp(s1 - m);
+        rowSum = rowSum * rescale + p0 + p1;
+        P4[(sk * 2) * Q4_STRIDE + sq] = p0;
+        P4[(sk * 2 + 1) * Q4_STRIDE + sq] = p1;
+
+        // The values, loaded before the scores.
+        [unroll] for (uint nv = 0; nv < V_LOADS; nv++)
+        {
+            uint i = t + nv * THREADS;
+            tile4[(i / MAX_D) * (MAX_D / 4) + (i % MAX_D) / 4][i % 4] = values[nv];
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        [unroll] for (a = 0; a < 4; a++)
+        {
+            acc0[a] *= rescale[a];
+            acc1[a] *= rescale[a];
+        }
+        for (uint j = 0; j < BK; j++)
+        {
+            float4 p = P4[j * Q4_STRIDE + oq];
+            float4 v0 = tile4[j * (MAX_D / 4) + oc * 2];
+            float4 v1 = tile4[j * (MAX_D / 4) + oc * 2 + 1];
+            [unroll] for (a = 0; a < 4; a++)
+            {
+                acc0[a] += p[a] * v0;
+                acc1[a] += p[a] * v1;
+            }
+        }
+    }
+
+    // The sum of each row over the 16 threads of its queries.
+    GroupMemoryBarrierWithGroupSync();
+    part4[sk * Q4_STRIDE + sq] = rowSum;
+    GroupMemoryBarrierWithGroupSync();
+    float4 sum = 0;
+    [unroll] for (uint s16 = 0; s16 < 16; s16++)
+        sum += part4[s16 * Q4_STRIDE + oq];
+    [unroll] for (a = 0; a < 4; a++)
+    {
+        uint r = q0 + oq * 4 + a;
+        if (r < Nq)
+        {
+            [unroll] for (uint e = 0; e < 8; e++)
+            {
+                uint c = oc * 8 + e;
+                if (c < DV)
+                    // A row whose keys are all masked with -inf has a sum of 0: give 0, as the NaN guard of torch.export does.
+                    Optr[OutIndex(bh, r, c)] =(e < 4 ? acc0[a][e] : acc1[a][e - 4]) / (sum[a] > 0 ? sum[a] : 1);
+            }
+        }
+    }
+}
