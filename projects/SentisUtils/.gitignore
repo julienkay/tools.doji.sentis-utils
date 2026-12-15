@@ -88,3 +88,5 @@ Thumbs.db
 # ====== #
 # custom #
 # ====== #
+# Probes and benchmarks of maintainers (see the model-perf-run skill): local only, never committed.
+/[Aa]ssets/
