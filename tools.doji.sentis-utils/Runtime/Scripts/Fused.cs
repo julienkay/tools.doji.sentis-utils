@@ -180,14 +180,15 @@ namespace Unity.InferenceEngine.Layers {
     }
 
     /// <summary>
-    /// The gated residual addition of an adaLN-Zero block (DiT, MMDiT), and the RMSNorm with the modulation of the
-    /// next sublayer, in one layer.
+    /// The gated residual addition of an adaLN-Zero block (DiT, MMDiT), and the RMSNorm or LayerNorm with the
+    /// modulation of the next sublayer, in one layer.
     /// </summary>
     /// <remarks>
     /// The first output is <c>residual + gate * (input + bias)</c>, the residual stream after the sublayer. The second
-    /// is <c>scale * sum / sqrt(mean(sum^2) + epsilon) + shift</c> over the last axis. gate, bias, scale and shift have
-    /// the size of the last axis. One layer and one GPU dispatch do what otherwise takes an Add, a Mul, an Add, an
-    /// RMSNormalization (three dispatches for a hidden size above 256), a Mul and an Add.
+    /// is <c>scale * sum / sqrt(mean(sum^2) + epsilon) + shift</c> over the last axis, or with <see cref="layerNorm"/>
+    /// <c>scale * (sum - mean) / sqrt(variance + epsilon) + shift</c>, as Inference Engine's LayerNormalization. gate,
+    /// bias, scale and shift have the size of the last axis. One layer and one GPU dispatch do what otherwise takes an
+    /// Add, a Mul, an Add, a norm (several dispatches for a hidden size above 256), a Mul and an Add.
     /// </remarks>
     [Operator(category = "Custom")]
     [Inputs(names = new[] { "input", "residual", "gate", "bias", "scale", "shift" })]
@@ -195,11 +196,13 @@ namespace Unity.InferenceEngine.Layers {
     partial class GatedAddRMSNormalization : Layer {
 
         public float epsilon;
+        /// <summary>Whether the norm is a LayerNorm (the mean subtracted), not an RMSNorm.</summary>
+        public bool layerNorm;
 
         private const int Threads = 256;
         private const int GroupsX = 32768;
 
-        private static ComputeFunction s_Function;
+        private static ComputeFunction s_Function, s_LayerNormFunction;
         private static readonly int XID = Shader.PropertyToID("Xptr"), RID = Shader.PropertyToID("Rptr"),
             GID = Shader.PropertyToID("Gptr"), BID = Shader.PropertyToID("Bptr"), SID = Shader.PropertyToID("Sptr"),
             HID = Shader.PropertyToID("Hptr"), SumID = Shader.PropertyToID("SumPtr"), OID = Shader.PropertyToID("Optr"),
@@ -209,7 +212,7 @@ namespace Unity.InferenceEngine.Layers {
         internal override int OutputCount => 2;
 
         internal static PartialTensor[] InferPartial(PartialTensor input, PartialTensor residual, PartialTensor gate, PartialTensor bias,
-            PartialTensor scale, PartialTensor shift, float epsilon) {
+            PartialTensor scale, PartialTensor shift, float epsilon, bool layerNorm) {
             var shape = DynamicTensorShape.DynamicRank;
             if (input.shape.hasRank) {
                 shape = new DynamicTensorShape(input.shape);
@@ -245,8 +248,12 @@ namespace Unity.InferenceEngine.Layers {
             }
             int size = s[-1], rows = s.length / size;
             if (ctx.backend is GPUComputeBackend gpu) {
-                s_Function ??= new ComputeFunction(Resources.Load<ComputeShader>("ComputeShaders/Compute.Shaders.Fused"), "GatedAddRMSNorm");
-                var fn = s_Function;
+                ComputeFunction fn;
+                if (layerNorm) {
+                    fn = s_LayerNormFunction ??= new ComputeFunction(Resources.Load<ComputeShader>("ComputeShaders/Compute.Shaders.Fused"), "GatedAddLayerNorm");
+                } else {
+                    fn = s_Function ??= new ComputeFunction(Resources.Load<ComputeShader>("ComputeShaders/Compute.Shaders.Fused"), "GatedAddRMSNorm");
+                }
                 int groupsX = Math.Min(rows, GroupsX);
                 var cb = gpu.GetCommandBuffer();
                 cb.SetComputeIntParam(fn.shader, RowsID, rows);
@@ -277,15 +284,21 @@ namespace Unity.InferenceEngine.Layers {
             float* sc = Doji.AI.Fused.Data(scale), h = Doji.AI.Fused.Data(shift), sp = Doji.AI.Fused.Data(sum), o = Doji.AI.Fused.Data(output);
             for (int row = 0; row < rows; row++) {
                 int start = row * size;
-                float squares = 0;
+                float mean = 0;
                 for (int d = 0; d < size; d++) {
                     float v = r[start + d] + g[d] * (xp[start + d] + b[d]);
                     sp[start + d] = v;
+                    mean += v;
+                }
+                mean = layerNorm ? mean / size : 0;
+                float squares = 0;
+                for (int d = 0; d < size; d++) {
+                    float v = sp[start + d] - mean;
                     squares += v * v;
                 }
                 float inv = 1f / MathF.Sqrt(squares / size + epsilon);
                 for (int d = 0; d < size; d++) {
-                    o[start + d] = sc[d] * (sp[start + d] * inv) + h[d];
+                    o[start + d] = sc[d] * ((sp[start + d] - mean) * inv) + h[d];
                 }
             }
         }
@@ -415,7 +428,28 @@ namespace Doji.AI {
         /// <returns>The sum, the new residual stream, and the modulated RMSNorm of it.</returns>
         public static (FunctionalTensor sum, FunctionalTensor normed) GatedAddRMSNorm(FunctionalTensor input, FunctionalTensor residual,
             FunctionalTensor gate, FunctionalTensor bias, FunctionalTensor scale, FunctionalTensor shift, float epsilon) {
-            var outputs = FunctionalLayer.GatedAddRMSNormalization(input, residual, gate, bias, scale, shift, epsilon);
+            var outputs = FunctionalLayer.GatedAddRMSNormalization(input, residual, gate, bias, scale, shift, epsilon, false);
+            return (outputs[0], outputs[1]);
+        }
+
+        /// <summary>
+        /// The gated residual addition of an adaLN-Zero block and the modulated LayerNorm of the next sublayer in one
+        /// layer, as <see cref="GatedAddRMSNorm"/> with a LayerNorm: <c>sum = residual + gate * (input + bias)</c>, and
+        /// <c>LayerNorm(sum) * scale + shift</c>. The blocks of TRELLIS.2 and DiT use a LayerNorm without affine
+        /// parameters and the modulation <c>norm(x) * (1 + scale) + shift</c>: pass <c>1 + scale</c> as
+        /// <paramref name="scale"/>.
+        /// </summary>
+        /// <param name="input">The output of a sublayer before its bias, float.</param>
+        /// <param name="residual">The residual stream, the shape of <paramref name="input"/>.</param>
+        /// <param name="gate">The gate, (size of the last axis).</param>
+        /// <param name="bias">The bias of the sublayer's last linear layer, (size of the last axis).</param>
+        /// <param name="scale">The scale of the norm, (size of the last axis).</param>
+        /// <param name="shift">The shift after the norm, (size of the last axis).</param>
+        /// <param name="epsilon">The epsilon of the norm.</param>
+        /// <returns>The sum, the new residual stream, and the modulated LayerNorm of it.</returns>
+        public static (FunctionalTensor sum, FunctionalTensor normed) GatedAddLayerNorm(FunctionalTensor input, FunctionalTensor residual,
+            FunctionalTensor gate, FunctionalTensor bias, FunctionalTensor scale, FunctionalTensor shift, float epsilon) {
+            var outputs = FunctionalLayer.GatedAddRMSNormalization(input, residual, gate, bias, scale, shift, epsilon, true);
             return (outputs[0], outputs[1]);
         }
 

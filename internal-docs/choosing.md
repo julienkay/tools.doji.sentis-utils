@@ -29,7 +29,7 @@ Decode runs hundreds of small layers per token, so the number of layers matters 
 
 | Need | Use | Page |
 |---|---|---|
-| adaLN-Zero residual and modulated norm | `Fused.GatedAddRMSNorm` | [Fused](fused.md) |
+| adaLN-Zero residual and modulated norm | `Fused.GatedAddRMSNorm`, `Fused.GatedAddLayerNorm` for a LayerNorm (DiT, TRELLIS.2) | [Fused](fused.md) |
 | GELU tanh with a bias | `Fused.BiasGeluTanh` | [Fused](fused.md) |
 | Attention over many image or video tokens | `ModelFile.UseFlashAttention`, or `SliceAttention` when flash does not apply | [Attention](attention.md) |
 | Model larger than VRAM | `ModelFile.CreateStreamingWorker` (much slower: all weights upload on every run) | [StreamingWorker](streaming-worker.md) |

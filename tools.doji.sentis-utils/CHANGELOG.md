@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 - `BlockQuant.ExpertMatMul` applies selected expert matrices per token on CPU and GPUCompute. It reads the weights from packed blocks.
 
+- `Fused.GatedAddLayerNorm` is `Fused.GatedAddRMSNorm` with a LayerNorm: the gated residual add of an adaLN-Zero block and the modulated LayerNorm of the next sublayer in one layer, as the blocks of DiT and TRELLIS.2 need.
+
 - `Attention.ApplyRotaryPosEmb` applies the rotary position embedding to a query or a key in one layer, as `apply_rotary_pos_emb` of transformers. It also transposes the input from (batch, tokens, heads, head size) to (batch, heads, tokens, head size). It supports half and neighbor pairing and partial rotary embedding.
 
 - `Fused.AddRMSNorm` adds the output of a sublayer to the residual stream and applies an RMSNorm to the sum in one layer, as `fused_add_rms_norm` of vLLM. It returns the sum and the norm.

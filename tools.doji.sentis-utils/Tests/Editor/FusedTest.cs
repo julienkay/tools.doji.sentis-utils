@@ -67,7 +67,7 @@ namespace Doji.AI.Editor.Tests {
         }
 
         /// <returns>The sum and the modulated norm.</returns>
-        private static (float[], float[]) RunGatedAddRMSNorm(TensorShape shape, bool fused, BackendType backend) {
+        private static (float[], float[]) RunGatedAddNorm(TensorShape shape, bool fused, bool layerNorm, BackendType backend) {
             int size = shape[-1];
             var graph = new FunctionalGraph();
             var x = graph.AddInput<float>(shape);
@@ -79,10 +79,12 @@ namespace Doji.AI.Editor.Tests {
             var shift = graph.AddInput<float>(vector);
             FunctionalTensor sum, normed;
             if (fused) {
-                (sum, normed) = Fused.GatedAddRMSNorm(x, residual, gate, bias, scale, shift, Epsilon);
+                (sum, normed) = layerNorm
+                    ? Fused.GatedAddLayerNorm(x, residual, gate, bias, scale, shift, Epsilon)
+                    : Fused.GatedAddRMSNorm(x, residual, gate, bias, scale, shift, Epsilon);
             } else {
                 sum = residual + gate * (x + bias);
-                normed = F.RMSNorm(sum, scale, Epsilon) + shift;
+                normed = layerNorm ? F.LayerNorm(sum, scale, shift, Epsilon) : F.RMSNorm(sum, scale, Epsilon) + shift;
             }
             var model = graph.Compile(sum, normed);
             using var worker = new Worker(model, backend);
@@ -99,8 +101,17 @@ namespace Doji.AI.Editor.Tests {
         [Test]
         public void GatedAddRMSNorm_GivesTheGatedSumAndTheModulatedNorm([ValueSource(nameof(Backends))] BackendType backend,
             [ValueSource(nameof(NormShapes))] TensorShape shape) {
-            var (expectedSum, expectedNorm) = RunGatedAddRMSNorm(shape, false, BackendType.CPU);
-            var (sum, norm) = RunGatedAddRMSNorm(shape, true, backend);
+            var (expectedSum, expectedNorm) = RunGatedAddNorm(shape, false, false, BackendType.CPU);
+            var (sum, norm) = RunGatedAddNorm(shape, true, false, backend);
+            Assert.That(sum, Is.EqualTo(expectedSum).Within(1e-5f));
+            Assert.That(norm, Is.EqualTo(expectedNorm).Within(1e-4f));
+        }
+
+        [Test]
+        public void GatedAddLayerNorm_GivesTheGatedSumAndTheModulatedLayerNorm([ValueSource(nameof(Backends))] BackendType backend,
+            [ValueSource(nameof(NormShapes))] TensorShape shape) {
+            var (expectedSum, expectedNorm) = RunGatedAddNorm(shape, false, true, BackendType.CPU);
+            var (sum, norm) = RunGatedAddNorm(shape, true, true, backend);
             Assert.That(sum, Is.EqualTo(expectedSum).Within(1e-5f));
             Assert.That(norm, Is.EqualTo(expectedNorm).Within(1e-4f));
         }
