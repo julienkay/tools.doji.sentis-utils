@@ -45,6 +45,8 @@ StructuredBuffer<uint> QXptr;
 RWStructuredBuffer<uint> QXout;
 RWStructuredBuffer<float> Optr;
 uint M, K, N, GroupsX;
+// The rows of the groups along y of QuantizeRowsQ8_1: rows past it continue along z.
+uint RowsY;
 
 #include "BlockQuantShared.hlsl"
 
@@ -371,11 +373,12 @@ DP4A_KERNELS(IQ2_XXS, LoadTablesIQ2_XXS)
 // llama.cpp (mul_mat_q) do with dp4a ----
 
 // M rows of X as block_q8_1, laid out for the tiled kernels: M x K / 4 words of int8 values (row by row), then
-// M x K / 32 scales d, then M x K / 32 values d * sum. One thread per block of 32 values.
+// M x K / 32 scales d, then M x K / 32 values d * sum. One thread per block of 32 values. Row y + z * RowsY, so that
+// more rows than the 65535 groups of one dispatch axis fit.
 [numthreads(64, 1, 1)]
 void QuantizeRowsQ8_1(uint3 id : SV_DispatchThreadID)
 {
-    uint b = id.x, row = id.y, i;
+    uint b = id.x, row = id.y + id.z * RowsY, i;
     if (b >= K / 32 || row >= M) return;
     uint x0 = row * K + 32 * b;
     float4 v[8];

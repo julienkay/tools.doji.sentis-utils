@@ -283,6 +283,8 @@ namespace Unity.InferenceEngine.Layers {
         internal static bool UseDp4aTiled = true;
 
         private static ComputeFunction s_QuantizeRows;
+        private const int MaxGroupsPerAxis = 65535;
+        private static readonly int RowsYID = Shader.PropertyToID("RowsY");
         private static readonly ComputeFunction[] s_Dp4aTiled = new ComputeFunction[FormatCount];
         private static readonly ComputeFunction[] s_Dp4aTiledTall = new ComputeFunction[FormatCount];
 
@@ -316,9 +318,12 @@ namespace Unity.InferenceEngine.Layers {
             var cb = gpu.GetCommandBuffer();
             cb.SetComputeIntParam(s_QuantizeRows.shader, MID, m);
             cb.SetComputeIntParam(s_QuantizeRows.shader, KID, k);
+            // One group row per input row: above 65535 rows, the rows continue along z.
+            int rowsY = Math.Min(m, MaxGroupsPerAxis);
+            cb.SetComputeIntParam(s_QuantizeRows.shader, RowsYID, rowsY);
             cb.SetTensorAsBuffer(s_QuantizeRows, XID, Pin(input));
             cb.SetTensorAsBuffer(s_QuantizeRows, QXOutID, Pin(qx));
-            cb.DispatchCompute(s_QuantizeRows.shader, s_QuantizeRows.kernelIndex, (k / 32 + 63) / 64, m, 1);
+            cb.DispatchCompute(s_QuantizeRows.shader, s_QuantizeRows.kernelIndex, (k / 32 + 63) / 64, rowsY, (m + rowsY - 1) / rowsY);
             cb.SetComputeIntParam(fn.shader, MID, m);
             cb.SetComputeIntParam(fn.shader, KID, k);
             cb.SetComputeIntParam(fn.shader, NID, n);

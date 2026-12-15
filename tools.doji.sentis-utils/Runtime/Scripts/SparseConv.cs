@@ -48,8 +48,35 @@ namespace Doji.AI {
         /// <returns>(N, Co).</returns>
         public static FunctionalTensor Submanifold3x3x3(FunctionalTensor input, FunctionalTensor neighbors, FunctionalTensor weight,
             FunctionalTensor bias = null) {
-            return FunctionalLayer.SparseSubmanifoldConv3D(input, neighbors, weight, bias ?? Functional.Constant(new[] { 0f }), bias != null);
+            return FunctionalLayer.SparseSubmanifoldConv3D(input, neighbors, weight, bias ?? Functional.Constant(new[] { 0f }), bias != null, -1, 0);
         }
+
+        /// <summary>
+        /// <see cref="Submanifold3x3x3(FunctionalTensor, FunctionalTensor, FunctionalTensor, FunctionalTensor)"/> with
+        /// the weight packed by <see cref="BlockQuant"/>: the (Co, 27 Ci) weight in <see cref="BlockQuantFormat.F16"/>
+        /// or <see cref="BlockQuantFormat.Q8_0"/>, as <see cref="BlockQuant.Pack(BlockQuantFormat, byte[], int, int)"/>
+        /// packs it with rows of 27 Ci values. The kernel reads it as it is: the weight takes 2 or about 1.06 bytes per
+        /// value on the GPU, and no float32 copy exists.
+        /// </summary>
+        /// <remarks>
+        /// A ggml tensor of shape (Co, 3, 3, 3, Ci) packs to the same ints as one of (Co, 27 Ci), with rows of Ci
+        /// values, when Ci is a multiple of the block size (2 for F16, 32 for Q8_0).
+        /// </remarks>
+        /// <param name="weight">The packed weight, of <see cref="BlockQuant.PackedShape"/>(format, 27 Ci, Co).</param>
+        /// <param name="outChannels">Co.</param>
+        public static FunctionalTensor Submanifold3x3x3(FunctionalTensor input, FunctionalTensor neighbors, FunctionalTensor weight,
+            BlockQuantFormat format, int outChannels, FunctionalTensor bias = null) {
+            if (format != BlockQuantFormat.F16 && format != BlockQuantFormat.Q8_0) {
+                throw new ArgumentException($"The sparse convolution reads F16 and Q8_0 weights, not {format}.", nameof(format));
+            }
+            return FunctionalLayer.SparseSubmanifoldConv3D(input, neighbors, weight, bias ?? Functional.Constant(new[] { 0f }), bias != null,
+                (int)format, outChannels);
+        }
+
+        /// <summary>Whether <see cref="Submanifold3x3x3(FunctionalTensor, FunctionalTensor, FunctionalTensor, BlockQuantFormat, int, FunctionalTensor)"/>
+        /// reads weights of <paramref name="format"/> with <paramref name="inChannels"/> input channels.</summary>
+        public static bool Supports(BlockQuantFormat format, int inChannels) =>
+            (format == BlockQuantFormat.F16 || format == BlockQuantFormat.Q8_0) && BlockQuant.Fits(format, 27 * inChannels);
     }
 
     internal static class SparseNeighborMapLimits {
@@ -177,6 +204,8 @@ namespace Unity.InferenceEngine.Layers {
     /// The convolution of <see cref="Doji.AI.SparseConv.Submanifold3x3x3"/>: a tiled matrix product of the (N, 27 Ci)
     /// matrix of the gathered neighbor features, which is never stored, with the transposed weight. Each group
     /// computes 64 voxels by 64 output channels; the tile of the gathered matrix is read through the neighbor map.
+    /// With <see cref="format"/> -1 the weight is float (Co, 27 Ci); else it is packed by BlockQuant in that format
+    /// (F16 or Q8_0), with <see cref="outChannels"/> rows of 27 Ci values.
     /// </summary>
     [Operator(category = "Custom")]
     [Inputs(names = new[] { "input", "neighbors", "weight", "bias" })]
@@ -184,39 +213,52 @@ namespace Unity.InferenceEngine.Layers {
     partial class SparseSubmanifoldConv3D : Layer {
 
         public bool hasBias;
+        public int format;
+        public int outChannels;
 
         private const int Tile = 64, MaxGroups = 65535;
-        private static ComputeFunction s_Conv;
+        private static ComputeFunction s_Conv, s_ConvF16, s_ConvQ8;
         private static readonly int XID = Shader.PropertyToID("Xptr"), NeighborsID = Shader.PropertyToID("Neighborsptr"),
             WID = Shader.PropertyToID("Wptr"), BID = Shader.PropertyToID("Bptr"), OID = Shader.PropertyToID("Optr"),
             CountID = Shader.PropertyToID("Count"), InChannelsID = Shader.PropertyToID("InChannels"),
             OutChannelsID = Shader.PropertyToID("OutChannels"), HasBiasID = Shader.PropertyToID("HasBias"),
             RowTilesYID = Shader.PropertyToID("RowTilesY");
 
-        internal static PartialTensor InferPartial(PartialTensor input, PartialTensor neighbors, PartialTensor weight, PartialTensor bias, bool hasBias) {
-            if (!input.shape.hasRank || !weight.shape.hasRank) {
+        internal static PartialTensor InferPartial(PartialTensor input, PartialTensor neighbors, PartialTensor weight, PartialTensor bias,
+            bool hasBias, int format, int outChannels) {
+            if (!input.shape.hasRank || (format < 0 && !weight.shape.hasRank)) {
                 return PartialTensor.Create(DataType.Float);
             }
             var shape = new DynamicTensorShape(input.shape);
-            shape[-1] = weight.shape[0];
+            shape[-1] = format < 0 ? weight.shape[0] : DynamicTensorDim.Int(outChannels);
             return PartialTensor.Create(DataType.Float, shape);
         }
 
         internal override void Execute(ExecutionContext ctx) {
             var x = ctx.storage.GetTensor(inputs[0]) as Tensor<float>;
             var neighbors = ctx.storage.GetTensor(inputs[1]) as Tensor<int>;
-            var weight = ctx.storage.GetTensor(inputs[2]) as Tensor<float>;
+            var weightTensor = ctx.storage.GetTensor(inputs[2]);
+            var weight = weightTensor as Tensor<float>;
+            var packed = weightTensor as Tensor<int>;
             var bias = ctx.storage.GetTensor(inputs[3]) as Tensor<float>;
-            if (x == null || neighbors == null || weight == null || bias == null) {
-                throw new ArgumentException("SparseSubmanifoldConv3D needs float features, weight and bias and an int neighbor map.");
+            if (x == null || neighbors == null || (format < 0 ? weight == null : packed == null) || bias == null) {
+                throw new ArgumentException("SparseSubmanifoldConv3D needs float features and bias, an int neighbor map, and a float weight or an int packed one.");
             }
             int volume = Doji.AI.SparseConv.KernelVolume;
             if (x.shape.rank != 2 || neighbors.shape.rank != 2 || neighbors.shape[0] != x.shape[0] || neighbors.shape[1] != volume) {
                 throw new ArgumentException($"SparseSubmanifoldConv3D needs features (N, Ci) and a neighbor map (N, {volume}), not {x.shape} and {neighbors.shape}.");
             }
-            int count = x.shape[0], inChannels = x.shape[1], outChannels = weight.shape[0];
-            if (weight.shape.rank != 2 || weight.shape[1] != volume * inChannels) {
-                throw new ArgumentException($"SparseSubmanifoldConv3D needs a weight ({outChannels}, {volume * inChannels}), not {weight.shape}.");
+            int count = x.shape[0], inChannels = x.shape[1], outChannels = format < 0 ? weight.shape[0] : this.outChannels;
+            if (format < 0) {
+                if (weight.shape.rank != 2 || weight.shape[1] != volume * inChannels) {
+                    throw new ArgumentException($"SparseSubmanifoldConv3D needs a weight ({outChannels}, {volume * inChannels}), not {weight.shape}.");
+                }
+            } else {
+                var f = (Doji.AI.BlockQuantFormat)format;
+                if (!Doji.AI.SparseConv.Supports(f, inChannels) ||
+                    packed.shape != Doji.AI.BlockQuant.PackedShape(f, volume * inChannels, outChannels)) {
+                    throw new ArgumentException($"SparseSubmanifoldConv3D needs a {f} weight of {outChannels} rows of {volume * inChannels} values, not {packed.shape} ints.");
+                }
             }
             if (hasBias && bias.shape.length != outChannels) {
                 throw new ArgumentException($"SparseSubmanifoldConv3D needs a bias of {outChannels} values, not {bias.shape}.");
@@ -229,31 +271,58 @@ namespace Unity.InferenceEngine.Layers {
             if (ctx.backend is GPUComputeBackend gpu) {
                 int rowTiles = (count + Tile - 1) / Tile;
                 int rowTilesY = Math.Min(rowTiles, MaxGroups);
-                s_Conv ??= new ComputeFunction(Resources.Load<ComputeShader>("ComputeShaders/Compute.Shaders.SparseConv"), "SubmanifoldConv");
+                const string shader = "ComputeShaders/Compute.Shaders.SparseConv";
+                ComputeFunction fn;
+                switch ((Doji.AI.BlockQuantFormat)format) {
+                    case Doji.AI.BlockQuantFormat.F16 when format >= 0:
+                        fn = s_ConvF16 ??= new ComputeFunction(Resources.Load<ComputeShader>(shader), "SubmanifoldConvF16");
+                        break;
+                    case Doji.AI.BlockQuantFormat.Q8_0 when format >= 0:
+                        fn = s_ConvQ8 ??= new ComputeFunction(Resources.Load<ComputeShader>(shader), "SubmanifoldConvQ8_0");
+                        break;
+                    default:
+                        fn = s_Conv ??= new ComputeFunction(Resources.Load<ComputeShader>(shader), "SubmanifoldConv");
+                        break;
+                }
                 var cb = gpu.GetCommandBuffer();
-                cb.SetComputeIntParam(s_Conv.shader, CountID, count);
-                cb.SetComputeIntParam(s_Conv.shader, InChannelsID, inChannels);
-                cb.SetComputeIntParam(s_Conv.shader, OutChannelsID, outChannels);
-                cb.SetComputeIntParam(s_Conv.shader, HasBiasID, hasBias ? 1 : 0);
-                cb.SetComputeIntParam(s_Conv.shader, RowTilesYID, rowTilesY);
-                cb.SetTensorAsBuffer(s_Conv, XID, Pin(x));
-                cb.SetTensorAsBuffer(s_Conv, NeighborsID, Pin(neighbors));
-                cb.SetTensorAsBuffer(s_Conv, WID, Pin(weight));
-                cb.SetTensorAsBuffer(s_Conv, BID, Pin(bias));
-                cb.SetTensorAsBuffer(s_Conv, OID, Pin(output));
-                cb.Dispatch(s_Conv, (outChannels + Tile - 1) / Tile * 256, rowTilesY, (rowTiles + rowTilesY - 1) / rowTilesY);
+                cb.SetComputeIntParam(fn.shader, CountID, count);
+                cb.SetComputeIntParam(fn.shader, InChannelsID, inChannels);
+                cb.SetComputeIntParam(fn.shader, OutChannelsID, outChannels);
+                cb.SetComputeIntParam(fn.shader, HasBiasID, hasBias ? 1 : 0);
+                cb.SetComputeIntParam(fn.shader, RowTilesYID, rowTilesY);
+                cb.SetTensorAsBuffer(fn, XID, Pin(x));
+                cb.SetTensorAsBuffer(fn, NeighborsID, Pin(neighbors));
+                cb.SetTensorAsBuffer(fn, WID, format < 0 ? Pin(weight) : Pin(packed));
+                cb.SetTensorAsBuffer(fn, BID, Pin(bias));
+                cb.SetTensorAsBuffer(fn, OID, Pin(output));
+                cb.Dispatch(fn, (outChannels + Tile - 1) / Tile * 256, rowTilesY, (rowTiles + rowTilesY - 1) / rowTilesY);
                 return;
             }
             if (ctx.backend is CPUBackend) {
-                ExecuteOnCpu(x, neighbors, weight, bias, output, count, inChannels, outChannels);
+                ExecuteOnCpu(x, neighbors, format < 0 ? weight.DownloadToArray() : Dequantize(packed, volume * inChannels, outChannels),
+                    bias, output, count, inChannels, outChannels);
                 return;
             }
             throw new NotSupportedException($"SparseSubmanifoldConv3D does not support the {ctx.backend.backendType} backend.");
         }
 
-        private void ExecuteOnCpu(Tensor<float> x, Tensor<int> neighbors, Tensor<float> weight, Tensor<float> bias, Tensor<float> output,
+        /// <summary>The packed weight as float32, (n, k) row by row.</summary>
+        private unsafe float[] Dequantize(Tensor<int> packed, int k, int n) {
+            int[] ints = packed.DownloadToArray();
+            var w = new float[(long)n * k];
+            fixed (int* p = ints) {
+                fixed (float* d = w) {
+                    for (int row = 0; row < n; row++) {
+                        Doji.AI.BlockQuant.DequantizeRow((Doji.AI.BlockQuantFormat)format, (byte*)p, k, n, row, d + (long)row * k);
+                    }
+                }
+            }
+            return w;
+        }
+
+        private void ExecuteOnCpu(Tensor<float> x, Tensor<int> neighbors, float[] w, Tensor<float> bias, Tensor<float> output,
             int count, int inChannels, int outChannels) {
-            float[] xs = x.DownloadToArray(), w = weight.DownloadToArray(), b = bias.DownloadToArray();
+            float[] xs = x.DownloadToArray(), b = bias.DownloadToArray();
             int[] nb = neighbors.DownloadToArray();
             int volume = Doji.AI.SparseConv.KernelVolume, k = volume * inChannels;
             var o = new float[count * outChannels];

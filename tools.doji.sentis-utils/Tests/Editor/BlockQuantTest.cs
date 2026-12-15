@@ -588,6 +588,21 @@ namespace Doji.AI.Editor.Tests {
             AssertMatMul(BackendType.GPUCompute, format, m, k, n, quantizeInput: true);
         }
 
+        /// <summary>
+        /// More rows than one dispatch axis holds (65535 groups): the quantization of the input rows for the tiled
+        /// integer kernels continues along z.
+        /// </summary>
+        [Test]
+        public void MatMul_WithIntegerDotProductsAndMoreRowsThanADispatchAxis_GivesTheProductWithTheQuantizedInput() {
+            const BlockQuantFormat format = BlockQuantFormat.Q8_0;
+            const int m = 70000, k = 64, n = 7;
+            var usesTiled = Kernels.GetMethod("UsesDp4aTiled", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            if (!(bool)usesTiled.Invoke(null, new object[] { format, m, k })) {
+                Assert.Ignore($"No tiled integer kernel for {format} on {SystemInfo.graphicsDeviceType}.");
+            }
+            AssertMatMul(BackendType.GPUCompute, format, m, k, n, quantizeInput: true);
+        }
+
         /// <summary>The input quantized as block_q8_1 of ggml (quantize_q8_1), and the largest scale of its blocks.</summary>
         private static float[] QuantizeQ8_1(float[] x, out float maxScale) {
             var q = new float[x.Length];

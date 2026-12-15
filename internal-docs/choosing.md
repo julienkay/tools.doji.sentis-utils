@@ -54,7 +54,7 @@ Decode runs hundreds of small layers per token, so the number of layers matters 
 
 | Need | Use | Page |
 |---|---|---|
-| Submanifold sparse 3 x 3 x 3 convolution of (N, C) voxel features (spconv `SubMConv3d`, flex_gemm `sparse_submanifold_conv3d`) | `SparseConv.NeighborMap` once per set of coordinates, then `SparseConv.Submanifold3x3x3` for each convolution on it | [SparseConv](sparse-conv.md) |
+| Submanifold sparse 3 x 3 x 3 convolution of (N, C) voxel features (spconv `SubMConv3d`, flex_gemm `sparse_submanifold_conv3d`) | `SparseConv.NeighborMap` once per set of coordinates, then `SparseConv.Submanifold3x3x3` for each convolution on it, with a float32 weight or an F16 or Q8_0 one packed by `BlockQuant` (`GgufWeights.PackedWeight` of tools.doji.transformers gives it from a GGUF file) | [SparseConv](sparse-conv.md) |
 
 ### Any model
 

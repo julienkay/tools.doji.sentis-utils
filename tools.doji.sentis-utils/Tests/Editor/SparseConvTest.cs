@@ -158,6 +158,79 @@ namespace Doji.AI.Editor.Tests {
             AssertClose(output, Reference(coords, x, w, bias, ci, co, resolution), 2e-4f);
         }
 
+        /// <summary>
+        /// The ggml bytes of <paramref name="w"/> (n rows of k values) in <paramref name="format"/>, and the values they
+        /// hold: F16 rounds each value to a half; Q8_0 keeps a half scale and 32 int8 values per block, as ggml's
+        /// quantize_row_q8_0.
+        /// </summary>
+        private static (byte[] ggml, float[] values) Quantize(BlockQuantFormat format, float[] w) {
+            var values = new float[w.Length];
+            if (format == BlockQuantFormat.F16) {
+                var bytes = new byte[w.Length * 2];
+                for (int i = 0; i < w.Length; i++) {
+                    ushort h = (ushort)Unity.Mathematics.math.f32tof16(w[i]);
+                    bytes[2 * i] = (byte)h;
+                    bytes[2 * i + 1] = (byte)(h >> 8);
+                    values[i] = Unity.Mathematics.math.f16tof32(h);
+                }
+                return (bytes, values);
+            }
+            var q8 = new byte[w.Length / 32 * 34];
+            for (int b = 0; b < w.Length / 32; b++) {
+                float max = 0;
+                for (int i = 0; i < 32; i++) {
+                    max = Math.Max(max, Math.Abs(w[b * 32 + i]));
+                }
+                float d = max / 127f;
+                ushort dh = (ushort)Unity.Mathematics.math.f32tof16(d);
+                float dq = Unity.Mathematics.math.f16tof32(dh);
+                q8[b * 34] = (byte)dh;
+                q8[b * 34 + 1] = (byte)(dh >> 8);
+                for (int i = 0; i < 32; i++) {
+                    int q = d == 0 ? 0 : (int)MathF.Round(w[b * 32 + i] / d);
+                    q8[b * 34 + 2 + i] = (byte)(sbyte)q;
+                    values[b * 32 + i] = dq * q;
+                }
+            }
+            return (q8, values);
+        }
+
+        private static float[] RunPacked(int[] coords, float[] x, int[] packed, BlockQuantFormat format, float[] bias, int ci, int co,
+            int resolution, BackendType backend) {
+            int count = coords.Length / 3;
+            var graph = new FunctionalGraph();
+            var c = graph.AddInput<int>(new TensorShape(count, 3));
+            var input = graph.AddInput<float>(new TensorShape(count, ci));
+            var weightShape = BlockQuant.PackedShape(format, 27 * ci, co);
+            var weight = graph.AddInput<int>(weightShape);
+            var b = graph.AddInput<float>(new TensorShape(co));
+            var output = SparseConv.Submanifold3x3x3(input, SparseConv.NeighborMap(c, resolution), weight, format, co, b);
+            using var worker = new Worker(graph.Compile(output), backend);
+            using var tc = new Tensor<int>(new TensorShape(count, 3), coords);
+            using var tx = new Tensor<float>(new TensorShape(count, ci), x);
+            using var tw = new Tensor<int>(weightShape, packed);
+            using var tb = new Tensor<float>(new TensorShape(co), bias);
+            worker.Schedule(tc, tx, tw, tb);
+            using var o = (worker.PeekOutput() as Tensor<float>).ReadbackAndClone();
+            return o.DownloadToArray();
+        }
+
+        /// <summary>
+        /// Packed weights: the kernel reads F16 and Q8_0 blocks as they are, and matches the convolution with the values
+        /// the blocks hold.
+        /// </summary>
+        [Test]
+        public void PackedWeights_MatchTheReference([ValueSource(nameof(Backends))] BackendType backend,
+            [Values(BlockQuantFormat.F16, BlockQuantFormat.Q8_0)] BlockQuantFormat format, [Values(32, 64)] int ci) {
+            const int count = 700, resolution = 16, co = 72;
+            int[] coords = Voxels(count, resolution, 11);
+            float[] x = Values(count * ci, 12), bias = Values(co, 13);
+            var (ggml, w) = Quantize(format, Values(co * 27 * ci, 14));
+            int[] packed = BlockQuant.Pack(format, ggml, 27 * ci, co);
+            float[] output = RunPacked(coords, x, packed, format, bias, ci, co, resolution, backend);
+            AssertClose(output, Reference(coords, x, w, bias, ci, co, resolution), 2e-4f);
+        }
+
         /// <summary>The surface of a sphere, where most voxels have 8 or 9 of their 26 neighbors.</summary>
         [Test]
         public void MatchesTheReferenceOnASurface([ValueSource(nameof(Backends))] BackendType backend) {

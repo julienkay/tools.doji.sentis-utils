@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Added
 
-- `SparseConv.NeighborMap` and `SparseConv.Submanifold3x3x3` run submanifold sparse 3D convolutions with a 3 x 3 x 3 kernel on the features of the occupied voxels of a grid, as the decoders of TRELLIS.2 need, on CPU and GPUCompute.
+- `SparseConv.NeighborMap` and `SparseConv.Submanifold3x3x3` run submanifold sparse 3D convolutions with a 3 x 3 x 3 kernel on the features of the occupied voxels of a grid, as the decoders of TRELLIS.2 need, on CPU and GPUCompute. The weight can be float32, or F16 or Q8_0 blocks packed by `BlockQuant`, which the GPU kernel reads without a float32 copy.
 
 - `FourierCodegen.Plan` and `FourierCodegen.Write` generate compute kernels for real 2D Fourier transforms. Set `ModelOptimizations.FourierShader` to use these kernels on supported GPUs.
 
@@ -76,6 +76,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Fixed
 
+- `BlockQuant.MatMul` on the GPU gave wrong values with the tiled integer kernels (Q4_K, Q5_K, Q6_K and Q8_0 on Direct3D 12 and Vulkan) for more than 65535 rows of input.
 - `BlockQuant.MatMul` on the GPU gave wrong values for F16 weights with many rows of input when k was not a multiple of 16.
 - `FunctionalReshape.PixelShuffle` on the GPU gave a wrong output when the output had more than 524280 pixels (for example 768 x 768). It now uses the layer of `FunctionalReshape.DepthToSpace`.
 

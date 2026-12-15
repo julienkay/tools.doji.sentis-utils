@@ -2,6 +2,8 @@
 #pragma kernel HashInsert
 #pragma kernel HashLookup
 #pragma kernel SubmanifoldConv
+#pragma kernel SubmanifoldConvF16 SubmanifoldConv=SubmanifoldConvF16 WEIGHT_F16
+#pragma kernel SubmanifoldConvQ8_0 SubmanifoldConv=SubmanifoldConvQ8_0 WEIGHT_Q8_0
 
 // SparseConv of sentis-utils: submanifold sparse 3D convolution with a 3 x 3 x 3 kernel.
 // 1. HashClear, HashInsert: a hash table of the voxel coordinates. Key (x R + y) R + z, value the voxel index. Open
@@ -11,6 +13,9 @@
 // 3. SubmanifoldConv: O = A W^T + bias, with A the (N, 27 Ci) matrix of the gathered neighbor features
 //    (A[n, v Ci + ci] = X[Neighbors[n, v], ci], or 0) and W (Co, 27 Ci). A is read through the map, never stored.
 //    Each group computes a tile of 64 voxels by 64 output channels; each thread 4 x 4 of it.
+//    SubmanifoldConvF16 and SubmanifoldConvQ8_0 read W from the packed weights of BlockQuant: F16 is the halves
+//    of W row by row, two per word; Q8_0 is the int8 values of W row by row, four per word, then one half scale per
+//    block of 32 values of a row, in the order of the blocks.
 
 StructuredBuffer<int> Coordsptr;
 RWStructuredBuffer<int> Keysptr;
@@ -100,10 +105,38 @@ void HashLookup(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 }
 
 StructuredBuffer<float> Xptr;
+#if defined(WEIGHT_F16) || defined(WEIGHT_Q8_0)
+StructuredBuffer<uint> Wptr;
+#else
 StructuredBuffer<float> Wptr;
+#endif
 StructuredBuffer<float> Bptr;
 RWStructuredBuffer<float> Optr;
 uint InChannels, OutChannels, HasBias, RowTilesY;
+
+// A half to float, with subnormals (f16tof32 may flush them to zero). Only the low 16 bits of h count.
+float Half(uint h)
+{
+    float v = (h & 0x7C00) != 0 ? asfloat(((h & 0x7FFF) << 13) + 0x38000000) : (h & 0x3FF) * 5.9604645e-8;
+    return asfloat(asuint(v) | ((h & 0x8000) << 16));
+}
+
+// W[col, k] of the weight, (OutChannels, K) row by row.
+float Weight(uint col, uint k, uint K)
+{
+    uint i = col * K + k;
+#if defined(WEIGHT_F16)
+    uint word = Wptr[i >> 1];
+    return Half((i & 1) ? word >> 16 : word);
+#elif defined(WEIGHT_Q8_0)
+    int q = ((int)(Wptr[i >> 2] << (24 - 8 * (i & 3)))) >> 24;
+    uint s = OutChannels * K / 2 + (i >> 5);
+    uint word = Wptr[s >> 1];
+    return Half((s & 1) ? word >> 16 : word) * q;
+#else
+    return Wptr[i];
+#endif
+}
 
 #define TILE 64
 #define DEPTH 16
@@ -121,10 +154,11 @@ void SubmanifoldConv(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         return;
     uint K = 27 * InChannels;
     uint tx = t % 16, ty = t / 16;
+    uint i, j;
 
     float acc[4][4];
-    [unroll] for (uint i = 0; i < 4; i++)
-        [unroll] for (uint j = 0; j < 4; j++)
+    [unroll] for (i = 0; i < 4; i++)
+        [unroll] for (j = 0; j < 4; j++)
             acc[i][j] = 0;
 
     for (uint k0 = 0; k0 < K; k0 += DEPTH)
@@ -147,7 +181,7 @@ void SubmanifoldConv(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
                         a = Xptr[(uint)neighbor * InChannels + ci];
                 }
                 if (col < OutChannels)
-                    b = Wptr[col * K + k];
+                    b = Weight(col, k, K);
             }
             s_A[kk][r] = a;
             s_B[kk][r] = b;
@@ -156,24 +190,24 @@ void SubmanifoldConv(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         [unroll] for (uint kk = 0; kk < DEPTH; kk++)
         {
             float a[4], b[4];
-            [unroll] for (uint i = 0; i < 4; i++)
+            [unroll] for (i = 0; i < 4; i++)
             {
                 a[i] = s_A[kk][ty + 16 * i];
                 b[i] = s_B[kk][tx + 16 * i];
             }
-            [unroll] for (uint i = 0; i < 4; i++)
-                [unroll] for (uint j = 0; j < 4; j++)
+            [unroll] for (i = 0; i < 4; i++)
+                [unroll] for (j = 0; j < 4; j++)
                     acc[i][j] = mad(a[i], b[j], acc[i][j]);
         }
         GroupMemoryBarrierWithGroupSync();
     }
 
-    [unroll] for (uint i = 0; i < 4; i++)
+    [unroll] for (i = 0; i < 4; i++)
     {
         uint row = rowBase + ty + 16 * i;
         if (row >= Count)
             continue;
-        [unroll] for (uint j = 0; j < 4; j++)
+        [unroll] for (j = 0; j < 4; j++)
         {
             uint col = colBase + tx + 16 * j;
             if (col < OutChannels)
