@@ -39,6 +39,7 @@ Decode runs hundreds of small layers per token, so the number of layers matters 
 
 | Need | Use | Page |
 |---|---|---|
+| Real 2D DFT expressed as separable FP32 matrix products, as in LaMa | `FourierCodegen.Plan` and `Write`, then `ModelOptimizations.FourierShader` | [Fourier](fourier.md) |
 | GroupNorm, GroupNorm + SiLU | `Fused.GroupNorm(input, scale, bias, groups, epsilon, silu)` | [Fused](fused.md) |
 | Nearest or bilinear upsample | `FunctionalResize.Interpolate` (graph in code), `FunctionalResize.UseFastResize` (loaded model) | [Dispatch audit](dispatch-audit.md) |
 | Pixel shuffle, DepthToSpace | `FunctionalReshape.PixelShuffle` (torch order), `FunctionalReshape.DepthToSpace` (ONNX DCR) | [Dispatch audit](dispatch-audit.md) |
@@ -67,7 +68,7 @@ Several edits look for patterns of Inference Engine layers, and an earlier edit 
 1. Attention: one of `UseScaledDotProductAttention`, `UseFlashAttention` or `SliceAttention`. They are alternatives: all three take the MatMul, Softmax, MatMul pattern, and the first one applied wins.
 2. `UseUpdateCache`. It looks for a Concat that reads a cache input.
 3. `UseHalfPrecision`. It puts a cast after each float16 input, which hides the Concat from `UseUpdateCache`: so after it.
-4. `UseFastResize`. No other edit looks for Resize.
+4. `UseFastResize`, then `FourierShader`. Match the Fourier layout before zero-copy views and elementwise fusion.
 5. `UseWinogradConv`. Before `UseNarrowConv`, so a 3 x 3 Conv with 32 output channels runs as Winograd. `ModelOptimizations.SubPixelConvTranspose` goes just before it, so the Conv it makes can become Winograd or NarrowConv; `FuseConvolutionPadding`, `FuseConvolutionOutputs` and `TransformedWeightCacheBytes` go just after it, in that order, since each looks for the Winograd layers and a cached layer is not folded.
 6. `UseNarrowConv`. Both also replace the layers of `UseLargeConv`, but go first by habit.
 7. `UseLargeConv`. No other edit looks for Conv or ConvTranspose.

@@ -21,7 +21,7 @@ namespace Doji.AI {
     /// </summary>
     /// <remarks>
     /// The order: attention, <see cref="Attention.UseUpdateCache"/>, <see cref="HalfPrecision.Apply"/>,
-    /// <see cref="FunctionalResize.UseFastResize"/>, <see cref="Doji.AI.SubPixelConvTranspose.Apply"/>, <see cref="Doji.AI.WinogradConv.Apply"/>,
+    /// <see cref="FunctionalResize.UseFastResize"/>, the Fourier pass (<see cref="FourierShader"/>), <see cref="Doji.AI.SubPixelConvTranspose.Apply"/>, <see cref="Doji.AI.WinogradConv.Apply"/>,
     /// <see cref="Doji.AI.WinogradConv.FuseReflectPadding"/>, <see cref="Doji.AI.WinogradConv.FuseOutputs"/>,
     /// <see cref="Doji.AI.WinogradConv.CacheTransformedWeights"/>, <see cref="Doji.AI.NarrowConv.Apply"/>, <see cref="Doji.AI.LargeConv.Apply"/>, <see cref="Doji.AI.LargeTranspose.Apply"/>, <see cref="Doji.AI.RadixTopK.Apply"/>, <see cref="Doji.AI.ZeroCopyReshape.Apply"/>. UpdateCache looks
     /// for a Concat that reads a cache input, and HalfPrecision puts a cast between the two, so UpdateCache goes first.
@@ -55,6 +55,9 @@ namespace Doji.AI {
 
         /// <summary>Run the 3 x 3 Conv layers with stride 1 and at least 32 input and output channels as Winograd F(4 x 4, 3 x 3) (<see cref="Doji.AI.WinogradConv"/>).</summary>
         public bool WinogradConv { get; set; }
+
+        /// <summary>Generated shader for verified orthonormal 2D real Fourier transforms. Null disables the pass.</summary>
+        public UnityEngine.ComputeShader FourierShader { get; set; }
 
         /// <summary>
         /// The most bytes of GPU memory that the Winograd convolutions may keep their transformed weights in, so that
@@ -93,7 +96,9 @@ namespace Doji.AI {
 
         /// <summary>Applies the chosen edits to <paramref name="model"/> in their order.</summary>
         /// <returns>What each edit changed.</returns>
-        public ModelOptimizationResult Apply(Model model) {
+        public ModelOptimizationResult Apply(Model model) => Apply(model, null);
+
+        internal ModelOptimizationResult Apply(Model model, System.Func<int, byte[]> readWeight) {
             var result = new ModelOptimizationResult {
                 Attentions = Attention switch {
                     AttentionMode.ScaledDotProduct => Doji.AI.Attention.UseScaledDotProductAttention(model),
@@ -110,6 +115,9 @@ namespace Doji.AI {
             }
             if (FastResize) {
                 result.Resizes = FunctionalResize.UseFastResize(model);
+            }
+            if (FourierShader != null) {
+                result.FourierTransforms = Fusion.Fourier.Rewrite(model, FourierShader, null, readWeight);
             }
             if (SubPixelConvTranspose) {
                 result.ConvTransposes = Doji.AI.SubPixelConvTranspose.Apply(model);
@@ -171,12 +179,14 @@ namespace Doji.AI {
         public int ConvolutionOutputs;
         /// <summary>The bytes of GPU memory that the cached transformed weights of the Winograd convolutions take.</summary>
         public long TransformedWeightBytes;
+        /// <summary>Number of forward and inverse Fourier transforms replaced.</summary>
+        public int FourierTransforms;
         /// <summary>Transpose layers replaced.</summary>
         public int Transposes;
         /// <summary>TopK layers replaced.</summary>
         public int TopKs;
 
         public override string ToString() =>
-            $"attentions {Attentions}, cache updates {CacheUpdates}, half precision {HalfPrecision}, resizes {Resizes}, conv transposes {ConvTransposes}, winograd convs {WinogradConvs}, convolution pads {ConvolutionPads}, convolution outputs {ConvolutionOutputs}, transformed weight bytes {TransformedWeightBytes}, narrow convs {NarrowConvs}, convs {Convs}, transposes {Transposes}, topks {TopKs}, zero-copy views {ZeroCopyViews}";
+            $"attentions {Attentions}, cache updates {CacheUpdates}, half precision {HalfPrecision}, resizes {Resizes}, fourier transforms {FourierTransforms}, conv transposes {ConvTransposes}, winograd convs {WinogradConvs}, convolution pads {ConvolutionPads}, convolution outputs {ConvolutionOutputs}, transformed weight bytes {TransformedWeightBytes}, narrow convs {NarrowConvs}, convs {Convs}, transposes {Transposes}, topks {TopKs}, zero-copy views {ZeroCopyViews}";
     }
 }

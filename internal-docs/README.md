@@ -6,6 +6,7 @@ To pick the features for a model, start at [Choosing optimizations](choosing.md)
 
 | Page | In one line | Similar to |
 |---|---|---|
+| [Fourier](fourier.md) | Recognizes separable real DFTs and generates single-dispatch GPU kernels. | Radix-2 FFT |
 | [ModelFile](model-file.md) | Weights stay in the `.sentis` file until a worker needs them. | safetensors lazy loading, `low_cpu_mem_usage` |
 | [ExternalWeights](external-weights.md) | A model built in code takes its weights from any source, such as a GGUF file. | transformers `from_pretrained(gguf_file=...)`, accelerate `init_empty_weights` |
 | [GpuUpload](gpu-upload.md) | Uploads data through two small reused staging buffers. | Upload ring buffers in D3D12/Vulkan engines |

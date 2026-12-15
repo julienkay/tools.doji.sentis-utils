@@ -232,7 +232,16 @@ namespace Doji.AI {
         /// </summary>
         public ModelOptimizationResult Optimize(ModelOptimizations optimizations) {
             ThrowIfDisposed();
-            return optimizations.Apply(_model);
+            return optimizations.Apply(_model, ReadMatrix);
+        }
+
+        // Only the small Fourier basis matrices selected by the matcher are needed for validation.
+        private byte[] ReadMatrix(int index) {
+            var bytes = new byte[Padded(_model.constants[index].lengthBytes)];
+            fixed (byte* pointer = bytes) {
+                Copy(index, pointer);
+            }
+            return bytes;
         }
 
         /// <summary>
