@@ -22,7 +22,15 @@ namespace Unity.InferenceEngine.Layers {
             MergeHeadsID = Shader.PropertyToID("mergeHeads"), ScaleID = Shader.PropertyToID("scale");
         private static readonly int XID = Shader.PropertyToID("Xptr"), QXOutID = Shader.PropertyToID("QXout"),
             RowsID = Shader.PropertyToID("Rows"), GroupsXID = Shader.PropertyToID("GroupsX"),
-            QRowsID = Shader.PropertyToID("QRows"), KRowsID = Shader.PropertyToID("KRows");
+            QRowsID = Shader.PropertyToID("QRows"), KRowsID = Shader.PropertyToID("KRows"),
+            FirstHeadID = Shader.PropertyToID("firstHead");
+
+        /// <summary>
+        /// The most pairs of a query and a key in one dispatch, except that a dispatch computes at least one head. An
+        /// RTX 3060 computes about 10^10 pairs per second, and Windows resets the GPU when it works on one submission for
+        /// 2 seconds.
+        /// </summary>
+        internal static long MaxPairsPerDispatch { get; set; } = 2000000000;
 
         /// <summary>Whether the GPU and the graphics API have integer dot products.</summary>
         public static bool Supported() {
@@ -47,19 +55,28 @@ namespace Unity.InferenceEngine.Layers {
             var quantizedKey = QuantizeHeads(ctx, gpu, key);
             var cb = gpu.GetCommandBuffer();
             var fn = s_Attention;
-            cb.SetComputeIntParam(fn.shader, NqID, q[2]);
-            cb.SetComputeIntParam(fn.shader, NkID, k[2]);
-            cb.SetComputeIntParam(fn.shader, HeadsID, q[1]);
-            cb.SetComputeIntParam(fn.shader, GroupSizeID, q[1] / k[1]);
-            cb.SetComputeIntParam(fn.shader, MergeHeadsID, mergeHeads ? 1 : 0);
-            cb.SetComputeIntParam(fn.shader, QRowsID, q[0] * q[1] * q[2]);
-            cb.SetComputeIntParam(fn.shader, KRowsID, k[0] * k[1] * k[2]);
-            cb.SetComputeFloatParam(fn.shader, ScaleID, scale);
-            cb.SetTensorAsBuffer(fn, QID, Pin(quantizedQuery));
-            cb.SetTensorAsBuffer(fn, KID, Pin(quantizedKey));
-            cb.SetTensorAsBuffer(fn, VID, Pin(value));
-            cb.SetTensorAsBuffer(fn, OID, Pin(output));
-            cb.DispatchCompute(fn.shader, fn.kernelIndex, (q[2] + QueriesPerGroup - 1) / QueriesPerGroup, q[0] * q[1], 1);
+            int allHeads = q[0] * q[1];
+            int headsPerDispatch = (int)Math.Clamp(MaxPairsPerDispatch / Math.Max(1, (long)q[2] * k[2]), 1, allHeads);
+            for (int first = 0; first < allHeads; first += headsPerDispatch) {
+                int count = Math.Min(headsPerDispatch, allHeads - first);
+                if (headsPerDispatch < allHeads) {
+                    Doji.AI.WorkerScheduling.SubmitWithinLayer(cb);
+                }
+                cb.SetComputeIntParam(fn.shader, FirstHeadID, first);
+                cb.SetComputeIntParam(fn.shader, NqID, q[2]);
+                cb.SetComputeIntParam(fn.shader, NkID, k[2]);
+                cb.SetComputeIntParam(fn.shader, HeadsID, q[1]);
+                cb.SetComputeIntParam(fn.shader, GroupSizeID, q[1] / k[1]);
+                cb.SetComputeIntParam(fn.shader, MergeHeadsID, mergeHeads ? 1 : 0);
+                cb.SetComputeIntParam(fn.shader, QRowsID, q[0] * q[1] * q[2]);
+                cb.SetComputeIntParam(fn.shader, KRowsID, k[0] * k[1] * k[2]);
+                cb.SetComputeFloatParam(fn.shader, ScaleID, scale);
+                cb.SetTensorAsBuffer(fn, QID, Pin(quantizedQuery));
+                cb.SetTensorAsBuffer(fn, KID, Pin(quantizedKey));
+                cb.SetTensorAsBuffer(fn, VID, Pin(value));
+                cb.SetTensorAsBuffer(fn, OID, Pin(output));
+                cb.DispatchCompute(fn.shader, fn.kernelIndex, (q[2] + QueriesPerGroup - 1) / QueriesPerGroup, count, 1);
+            }
             ctx.storage.Dispose(quantizedQuery);
             ctx.storage.Dispose(quantizedKey);
         }

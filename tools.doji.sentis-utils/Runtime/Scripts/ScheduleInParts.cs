@@ -63,13 +63,37 @@ namespace Doji.AI {
         }
 
         private static IEnumerator Run(CommandBuffer commandBuffer, IEnumerator schedule, Func<bool> endPart) {
-            while (schedule.MoveNext()) {
+            while (MoveNext(schedule, commandBuffer)) {
                 if (endPart()) {
                     Execute(commandBuffer);
                     yield return null;
                 }
             }
             Execute(commandBuffer);
+        }
+
+        private static bool MoveNext(IEnumerator schedule, CommandBuffer commandBuffer) {
+            var outer = s_Scheduling;
+            s_Scheduling = commandBuffer;
+            try {
+                return schedule.MoveNext();
+            } finally {
+                s_Scheduling = outer;
+            }
+        }
+
+        /// <summary>The command buffer of the run whose layer executes now, or null.</summary>
+        private static CommandBuffer s_Scheduling;
+
+        /// <summary>
+        /// For a layer that takes seconds of GPU time: sends the work recorded so far to the GPU, so that the layer is
+        /// more than one submission. It does nothing outside <c>ScheduleInParts</c>, where the caller owns
+        /// <paramref name="commandBuffer"/>. Set the parameters and buffers of a shader again after it.
+        /// </summary>
+        internal static void SubmitWithinLayer(CommandBuffer commandBuffer) {
+            if (commandBuffer != null && commandBuffer == s_Scheduling) {
+                Execute(commandBuffer);
+            }
         }
 
         private static void Execute(CommandBuffer commandBuffer) {

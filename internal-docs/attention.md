@@ -104,6 +104,8 @@ Set `ModelOptimizations.IntegerAttention = true` for a model with `ScaledDotProd
 
 The gain comes from shared memory. 64 queries of 128 channels take 8 KiB in int8 and all 32 KiB in float32, so the int8 queries stay in shared memory for all keys, and a score takes a quarter of the reads.
 
+One dispatch computes at most 2 x 10^9 pairs of a query and a key (`IntegerAttention.MaxPairsPerDispatch`), or one head if a head has more. With 28000 tokens, the 12 heads of a TRELLIS.2 flow take six dispatches. In a run with [ScheduleInParts](schedule-in-parts.md) each of them is its own submission, because Windows resets the GPU when one submission runs for about 2 seconds.
+
 On random data the output of one layer differs from the float32 kernel by 0.4 to 0.5 % (relative RMS). In a whole model, compare this error with the error of the quantized weights on real inputs: random inputs overstate it. In the shape flow of tools.doji.blip-3d it is much smaller than the error of Q4_K weights (see `porting-plan.md` there). Run `ScaledDotProductAttentionTest.IntegerAttention_IsCloseToTheStandardKernel` for the comparison of the kernels.
 
 ## ProjectedHeads

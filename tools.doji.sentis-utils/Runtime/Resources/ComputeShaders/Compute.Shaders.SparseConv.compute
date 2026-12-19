@@ -113,6 +113,8 @@ StructuredBuffer<float> Wptr;
 StructuredBuffer<float> Bptr;
 RWStructuredBuffer<float> Optr;
 uint InChannels, OutChannels, HasBias, RowTilesY;
+// The first tile of 64 voxels of the dispatch.
+uint FirstRowTile;
 
 // A half to float, with subnormals (f16tof32 may flush them to zero). Only the low 16 bits of h count.
 float Half(uint h)
@@ -148,7 +150,7 @@ groupshared float s_B[DEPTH][TILE + 1];
 void SubmanifoldConv(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
     uint t = thread.x;
-    uint rowBase = (group.z * RowTilesY + group.y) * TILE;
+    uint rowBase = (FirstRowTile + group.z * RowTilesY + group.y) * TILE;
     uint colBase = group.x * TILE;
     if (rowBase >= Count)
         return;

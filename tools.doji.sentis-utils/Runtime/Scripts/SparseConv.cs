@@ -222,7 +222,13 @@ namespace Unity.InferenceEngine.Layers {
             WID = Shader.PropertyToID("Wptr"), BID = Shader.PropertyToID("Bptr"), OID = Shader.PropertyToID("Optr"),
             CountID = Shader.PropertyToID("Count"), InChannelsID = Shader.PropertyToID("InChannels"),
             OutChannelsID = Shader.PropertyToID("OutChannels"), HasBiasID = Shader.PropertyToID("HasBias"),
-            RowTilesYID = Shader.PropertyToID("RowTilesY");
+            RowTilesYID = Shader.PropertyToID("RowTilesY"), FirstRowTileID = Shader.PropertyToID("FirstRowTile");
+
+        /// <summary>
+        /// The most multiply-adds in one dispatch, except that a dispatch computes at least 64 voxels. An RTX 3060
+        /// computes about 10^12 per second, and Windows resets the GPU when it works on one submission for 2 seconds.
+        /// </summary>
+        internal static long MaxProductsPerDispatch { get; set; } = 250000000000;
 
         internal static PartialTensor InferPartial(PartialTensor input, PartialTensor neighbors, PartialTensor weight, PartialTensor bias,
             bool hasBias, int format, int outChannels) {
@@ -270,7 +276,8 @@ namespace Unity.InferenceEngine.Layers {
             }
             if (ctx.backend is GPUComputeBackend gpu) {
                 int rowTiles = (count + Tile - 1) / Tile;
-                int rowTilesY = Math.Min(rowTiles, MaxGroups);
+                long productsPerTile = (long)Tile * volume * inChannels * outChannels;
+                int tilesPerDispatch = (int)Math.Clamp(MaxProductsPerDispatch / productsPerTile, 1, rowTiles);
                 const string shader = "ComputeShaders/Compute.Shaders.SparseConv";
                 ComputeFunction fn;
                 switch ((Doji.AI.BlockQuantFormat)format) {
@@ -285,17 +292,24 @@ namespace Unity.InferenceEngine.Layers {
                         break;
                 }
                 var cb = gpu.GetCommandBuffer();
-                cb.SetComputeIntParam(fn.shader, CountID, count);
-                cb.SetComputeIntParam(fn.shader, InChannelsID, inChannels);
-                cb.SetComputeIntParam(fn.shader, OutChannelsID, outChannels);
-                cb.SetComputeIntParam(fn.shader, HasBiasID, hasBias ? 1 : 0);
-                cb.SetComputeIntParam(fn.shader, RowTilesYID, rowTilesY);
-                cb.SetTensorAsBuffer(fn, XID, Pin(x));
-                cb.SetTensorAsBuffer(fn, NeighborsID, Pin(neighbors));
-                cb.SetTensorAsBuffer(fn, WID, format < 0 ? Pin(weight) : Pin(packed));
-                cb.SetTensorAsBuffer(fn, BID, Pin(bias));
-                cb.SetTensorAsBuffer(fn, OID, Pin(output));
-                cb.Dispatch(fn, (outChannels + Tile - 1) / Tile * 256, rowTilesY, (rowTiles + rowTilesY - 1) / rowTilesY);
+                for (int first = 0; first < rowTiles; first += tilesPerDispatch) {
+                    int tiles = Math.Min(tilesPerDispatch, rowTiles - first), rowTilesY = Math.Min(tiles, MaxGroups);
+                    if (tilesPerDispatch < rowTiles) {
+                        Doji.AI.WorkerScheduling.SubmitWithinLayer(cb);
+                    }
+                    cb.SetComputeIntParam(fn.shader, CountID, count);
+                    cb.SetComputeIntParam(fn.shader, InChannelsID, inChannels);
+                    cb.SetComputeIntParam(fn.shader, OutChannelsID, outChannels);
+                    cb.SetComputeIntParam(fn.shader, HasBiasID, hasBias ? 1 : 0);
+                    cb.SetComputeIntParam(fn.shader, RowTilesYID, rowTilesY);
+                    cb.SetComputeIntParam(fn.shader, FirstRowTileID, first);
+                    cb.SetTensorAsBuffer(fn, XID, Pin(x));
+                    cb.SetTensorAsBuffer(fn, NeighborsID, Pin(neighbors));
+                    cb.SetTensorAsBuffer(fn, WID, format < 0 ? Pin(weight) : Pin(packed));
+                    cb.SetTensorAsBuffer(fn, BID, Pin(bias));
+                    cb.SetTensorAsBuffer(fn, OID, Pin(output));
+                    cb.Dispatch(fn, (outChannels + Tile - 1) / Tile * 256, rowTilesY, (tiles + rowTilesY - 1) / rowTilesY);
+                }
                 return;
             }
             if (ctx.backend is CPUBackend) {

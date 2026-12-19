@@ -57,6 +57,8 @@ StructuredBuffer<uint> Qptr, Kptr;
 StructuredBuffer<float> Vptr;
 RWStructuredBuffer<float> Optr;
 uint Nq, Nk, heads, groupSize, mergeHeads;
+// The first head of the dispatch, counted over the batch.
+uint firstHead;
 // The rows of all query heads and of all key heads: the scales follow the words.
 uint QRows, KRows;
 float scale;
@@ -73,7 +75,7 @@ groupshared float4 g_P[BK * BQ / 4];
 void IntegerAttention(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
 {
     const float negativeInfinity = asfloat(0xff800000);
-    uint q0 = group.x * BQ, bh = group.y;
+    uint q0 = group.x * BQ, bh = firstHead + group.y;
     uint qRow = bh * Nq + q0;
     uint kvRow = ((bh / heads) * (heads / groupSize) + (bh % heads) / groupSize) * Nk;
     // Scores: queries 4 r to 4 r + 3, keys 4 lane to 4 lane + 3.

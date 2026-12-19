@@ -158,6 +158,21 @@ namespace Doji.AI.Editor.Tests {
             AssertClose(output, Reference(coords, x, w, bias, ci, co, resolution), 2e-4f);
         }
 
+        /// <summary>A convolution with too many products for one dispatch computes 64 or more voxels in each of several.</summary>
+        [TestCase(1L)]
+        [TestCase(3L * 64 * 27 * 40 * 130)]
+        public void InSeveralDispatches_MatchesTheReference(long productsPerDispatch) {
+            var limit = typeof(SparseConv).Assembly.GetType("Unity.InferenceEngine.Layers.SparseSubmanifoldConv3D")
+                .GetProperty("MaxProductsPerDispatch", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            object before = limit.GetValue(null);
+            limit.SetValue(null, productsPerDispatch);
+            try {
+                MatchesTheReference(BackendType.GPUCompute, 3);
+            } finally {
+                limit.SetValue(null, before);
+            }
+        }
+
         /// <summary>
         /// The ggml bytes of <paramref name="w"/> (n rows of k values) in <paramref name="format"/>, and the values they
         /// hold: F16 rounds each value to a half; Q8_0 keeps a half scale and 32 int8 values per block, as ggml's

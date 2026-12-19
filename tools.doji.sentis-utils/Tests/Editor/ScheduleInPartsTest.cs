@@ -105,6 +105,54 @@ namespace Doji.AI.Editor.Tests {
             File.Delete(path);
         }
 
+        /// <summary>
+        /// Integer attention over many tokens takes several dispatches, each its own submission in a run in parts. The output
+        /// is that of one dispatch.
+        /// </summary>
+        [TestCase(1)]
+        [TestCase(3)]
+        [TestCase(5)]
+        public void IntegerAttention_InSeveralDispatches_MatchesOne(int headsPerDispatch) {
+            if (SystemInfo.graphicsDeviceType is not (GraphicsDeviceType.Direct3D12 or GraphicsDeviceType.Vulkan)) {
+                Assert.Ignore("The kernels need Direct3D 12 or Vulkan.");
+            }
+            const int batch = 2, heads = 4, queries = 200, keys = 130, size = 128;
+            var graph = new FunctionalGraph();
+            var q = graph.AddInput<float>(new TensorShape(batch, heads, queries, size));
+            var k = graph.AddInput<float>(new TensorShape(batch, heads, keys, size));
+            var model = graph.Compile(Attention.ScaledDotProductAttention(q, k, k * 0.5f, null, 0.25f, true) + 1f);
+            new ModelOptimizations { IntegerAttention = true }.Apply(model);
+            var random = new System.Random(5);
+            Tensor<float> Input(int tokens) {
+                var values = new float[batch * heads * tokens * size];
+                for (int i = 0; i < values.Length; i++) {
+                    values[i] = (float)random.NextDouble() * 2 - 1;
+                }
+                return new Tensor<float>(new TensorShape(batch, heads, tokens, size), values);
+            }
+            using var query = Input(queries);
+            using var key = Input(keys);
+            var limit = typeof(ModelOptimizations).Assembly.GetType("Unity.InferenceEngine.Layers.IntegerAttention")
+                .GetProperty("MaxPairsPerDispatch", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            object before = limit.GetValue(null);
+            try {
+                using var worker = new Worker(model, BackendType.GPUCompute);
+                worker.Schedule(query, key);
+                float[] expected = Read(worker.PeekOutput());
+                limit.SetValue(null, (long)headsPerDispatch * queries * keys);
+                worker.Schedule(query, key);
+                Assert.That(Read(worker.PeekOutput()), Is.EqualTo(expected), "Schedule");
+                using var commandBuffer = new CommandBuffer();
+                worker.SetInput(0, query);
+                worker.SetInput(1, key);
+                IEnumerator run = commandBuffer.ScheduleInParts(worker, 1e6);
+                while (run.MoveNext()) { }
+                Assert.That(Read(worker.PeekOutput()), Is.EqualTo(expected), "ScheduleInParts");
+            } finally {
+                limit.SetValue(null, before);
+            }
+        }
+
         private static float[] Read(Tensor tensor) {
             using var cpu = ((Tensor<float>)tensor).ReadbackAndClone();
             return cpu.DownloadToArray();

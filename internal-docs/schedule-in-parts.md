@@ -10,6 +10,7 @@
 
 - It wraps Inference Engine's `commandBuffer.ScheduleWorkerIterable(worker)`. That call sets the command buffer of the worker's GPU backend (`GPUComputeBackend.SetCommandBuffer`), so the backend no longer has an internal command buffer.
 - `Worker.ScheduleIterable` yields after every GPU layer. With an internal command buffer it executes the buffer after every layer. A language model has thousands of small layers, and each execute has a fixed cost (D3D12 command submission), so that costs more than spreading the run saves. With an external command buffer it executes nothing: the layers collect in the command buffer.
+- A layer that takes seconds of GPU time can end a submission between its own dispatches with `WorkerScheduling.SubmitWithinLayer`. `IntegerAttention` does so for many tokens, and [SparseConv](sparse-conv.md) for many voxels and channels.
 - After each layer, `ScheduleInParts` asks whether the part ends. At the end of a part it executes and clears the command buffer (`Graphics.ExecuteCommandBuffer`).
 - The layers run as in `Worker.Schedule()`, so the outputs are the same. CPU fallback layers that read GPU outputs still flush first: `ExecuteCommandBufferAndClear` executes the backend's current command buffer, which is the external one. A worker of `ModelFile.CreateWorker` frees given inputs after the layers that read them, as in `Schedule()`.
 - On the CPU backend it iterates `Worker.ScheduleIterable` and ignores the command buffer.

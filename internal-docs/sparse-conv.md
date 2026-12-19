@@ -32,6 +32,7 @@ The CPU backend runs the same arithmetic in C#, for the tests.
 
 - The classes are `Unity.InferenceEngine.Layers.SparseNeighborMap` and `SparseSubmanifoldConv3D`, with the `[Operator]` attributes, so the source generator of Inference Engine writes `FunctionalLayer.SparseNeighborMap` and `FunctionalLayer.SparseSubmanifoldConv3D`. Do not save a model with these layers: see "Custom layers" in the [README](README.md).
 - `Doji.AI.SparseConv` is the public functional API. The weight of a torch `Conv3d` (Co, Ci, 3, 3, 3) is `permute(0, 2, 3, 4, 1)` of it, reshaped to (Co, 27 Ci). The overload with a `BlockQuantFormat` takes the packed weight and the number of output channels; `SparseConv.Supports` says which formats and channel counts it reads.
+- One dispatch of the convolution computes at most 2.5 x 10^11 multiply-adds (`SparseSubmanifoldConv3D.MaxProductsPerDispatch`). In a run with [ScheduleInParts](schedule-in-parts.md) each dispatch of a larger convolution is its own submission. A convolution of the TRELLIS.2 shape decoder from 1024 to 4096 channels on 30000 voxels would otherwise take about 3 seconds in one submission, and Windows resets the GPU after about 2.
 - The dispatches spread over two or three axes, so they stay under the limit of 65535 groups per axis for millions of voxels.
 
 ## Limits
