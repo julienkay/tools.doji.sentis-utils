@@ -1,0 +1,207 @@
+// softmax(scale * Q x Kt) x V for heads of 128 channels, with the scores from integer dot products of 4 int8 pairs
+// (dot4add_i8packed, Shader Model 6.4). QuantizeHeads quantizes each row of the queries and keys to int8 with one float
+// scale per row. IntegerAttention is flash attention on these rows: the softmax and the sum of the values stay float32.
+//
+// 64 queries of 128 int8 channels take 8 KiB, so they stay in shared memory for all keys. In float32 they would take
+// all 32 KiB of it.
+//
+// DXC only, as Compute.Shaders.BlockQuantDp4a: the requirement raises the shader model for Direct3D 12, and on
+// Direct3D 11 the kernels are not supported.
+#pragma use_dxc
+#pragma require Int64BufferAtomics
+#pragma only_renderers d3d11 vulkan
+
+#pragma kernel QuantizeHeads
+#pragma kernel IntegerAttention
+
+#define D 128
+// The words of 4 int8 channels of one row.
+#define WORDS 32
+#define BQ 64
+#define BK 32
+
+// ---- QuantizeHeads: Rows x 32 words of int8 values, then one float scale per row ----
+
+StructuredBuffer<float> Xptr;
+RWStructuredBuffer<uint> QXout;
+uint Rows, GroupsX;
+
+groupshared float g_Max[128];
+
+// 4 rows per group, 4 channels per thread.
+[numthreads(128, 1, 1)]
+void QuantizeHeads(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
+{
+    uint row = (group.x + group.y * GroupsX) * 4 + t / WORDS;
+    uint word = t % WORDS;
+    bool valid = row < Rows;
+    uint i = row * D + word * 4;
+    float4 v = valid ? float4(Xptr[i], Xptr[i + 1], Xptr[i + 2], Xptr[i + 3]) : 0;
+    float4 a = abs(v);
+    g_Max[t] = max(max(a.x, a.y), max(a.z, a.w));
+    GroupMemoryBarrierWithGroupSync();
+    float amax = 0;
+    [unroll] for (uint n = 0; n < WORDS; n++)
+        amax = max(amax, g_Max[t - word + n]);
+    if (!valid)
+        return;
+    uint4 q = (uint4)(int4)round(v * (amax > 0 ? 127.0 / amax : 0)) & 0xFF;
+    QXout[row * WORDS + word] = q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);
+    if (word == 0)
+        QXout[Rows * WORDS + row] = asuint(amax / 127.0);
+}
+
+// ---- IntegerAttention ----
+
+StructuredBuffer<uint> Qptr, Kptr;
+StructuredBuffer<float> Vptr;
+RWStructuredBuffer<float> Optr;
+uint Nq, Nk, heads, groupSize, mergeHeads;
+// The rows of all query heads and of all key heads: the scales follow the words.
+uint QRows, KRows;
+float scale;
+
+// [word][query / 4], with the 4 queries of each entry in x to w. The XOR in the index spreads the threads over the
+// banks of the shared memory.
+groupshared uint4 g_Q[WORDS * BQ / 4];
+// The keys of a tile as [word][key / 4], then its values as [key][channel / 4].
+groupshared uint4 g_KV[BK * D / 4];
+// The largest score of each thread, then the weights as [key][query / 4].
+groupshared float4 g_P[BK * BQ / 4];
+
+[numthreads(128, 1, 1)]
+void IntegerAttention(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
+{
+    const float negativeInfinity = asfloat(0xff800000);
+    uint q0 = group.x * BQ, bh = group.y;
+    uint qRow = bh * Nq + q0;
+    uint kvRow = ((bh / heads) * (heads / groupSize) + (bh % heads) / groupSize) * Nk;
+    // Scores: queries 4 r to 4 r + 3, keys 4 lane to 4 lane + 3.
+    uint r = t >> 3, lane = t & 7;
+    // Output: queries 8 o to 8 o + 7, channels 8 c to 8 c + 7.
+    uint o = t >> 4, c = t & 15;
+    uint a, e, u, j;
+
+    [unroll] for (u = 0; u < 4; u++)
+    {
+        uint i = t + u * 128, word = i % WORDS, r4 = i / WORDS;
+        uint4 v;
+        [unroll] for (e = 0; e < 4; e++)
+            v[e] = q0 + r4 * 4 + e < Nq ? Qptr[(qRow + r4 * 4 + e) * WORDS + word] : 0;
+        g_Q[word * 16 + (r4 ^ (word & 15))] = v;
+    }
+    float4 qScale;
+    [unroll] for (e = 0; e < 4; e++)
+        qScale[e] = q0 + r * 4 + e < Nq ? asfloat(Qptr[QRows * WORDS + qRow + r * 4 + e]) * scale : 0;
+
+    float4 acc[16];
+    [unroll] for (a = 0; a < 16; a++)
+        acc[a] = 0;
+    // The running maximum and sum of the softmax of queries 8 o to 8 o + 3, then 8 o + 4 to 8 o + 7.
+    float4 m0 = negativeInfinity, m1 = negativeInfinity, sum0 = 0, sum1 = 0;
+
+    [loop] for (uint k0 = 0; k0 < Nk; k0 += BK)
+    {
+        uint4 keys[2];
+        [unroll] for (u = 0; u < 2; u++)
+        {
+            uint i = t + u * 128, word = i % WORDS, k4 = i / WORDS;
+            [unroll] for (e = 0; e < 4; e++)
+            {
+                uint k = k0 + k4 * 4 + e;
+                keys[u][e] = k < Nk ? Kptr[(kvRow + k) * WORDS + word] : 0;
+            }
+        }
+        float4 values[8];
+        [unroll] for (u = 0; u < 8; u++)
+        {
+            uint i = t + u * 128, k = k0 + i / 32, v = (kvRow + k) * D + i % 32 * 4;
+            values[u] = k < Nk ? float4(Vptr[v], Vptr[v + 1], Vptr[v + 2], Vptr[v + 3]) : 0;
+        }
+        uint first = k0 + lane * 4;
+        float4 kScale;
+        [unroll] for (e = 0; e < 4; e++)
+            kScale[e] = first + e < Nk ? asfloat(Kptr[KRows * WORDS + kvRow + first + e]) : 0;
+        GroupMemoryBarrierWithGroupSync();
+        [unroll] for (u = 0; u < 2; u++)
+        {
+            uint i = t + u * 128, word = i % WORDS;
+            g_KV[word * 8 + ((i / WORDS) ^ (word & 7))] = keys[u];
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        int4 d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+        [unroll] for (uint w = 0; w < WORDS; w++)
+        {
+            uint4 q = g_Q[w * 16 + (r ^ (w & 15))];
+            uint4 k = g_KV[w * 8 + (lane ^ (w & 7))];
+            [unroll] for (e = 0; e < 4; e++)
+            {
+                d0[e] = dot4add_i8packed(q[e], k.x, d0[e]);
+                d1[e] = dot4add_i8packed(q[e], k.y, d1[e]);
+                d2[e] = dot4add_i8packed(q[e], k.z, d2[e]);
+                d3[e] = dot4add_i8packed(q[e], k.w, d3[e]);
+            }
+        }
+        float4 s0 = first     < Nk ? (float4)d0 * qScale * kScale.x : negativeInfinity;
+        float4 s1 = first + 1 < Nk ? (float4)d1 * qScale * kScale.y : negativeInfinity;
+        float4 s2 = first + 2 < Nk ? (float4)d2 * qScale * kScale.z : negativeInfinity;
+        float4 s3 = first + 3 < Nk ? (float4)d3 * qScale * kScale.w : negativeInfinity;
+        g_P[t] = max(max(s0, s1), max(s2, s3));
+        GroupMemoryBarrierWithGroupSync();
+
+        float4 old0 = m0, old1 = m1;
+        [unroll] for (j = 0; j < 8; j++)
+        {
+            m0 = max(m0, g_P[o * 16 + j]);
+            m1 = max(m1, g_P[o * 16 + 8 + j]);
+        }
+        [unroll] for (u = 0; u < 8; u++)
+            g_KV[t + u * 128] = asuint(values[u]);
+        GroupMemoryBarrierWithGroupSync();
+
+        float4 m = (r & 1) ? m1 : m0;
+        g_P[(lane * 4    ) * 16 + r] = exp(s0 - m);
+        g_P[(lane * 4 + 1) * 16 + r] = exp(s1 - m);
+        g_P[(lane * 4 + 2) * 16 + r] = exp(s2 - m);
+        g_P[(lane * 4 + 3) * 16 + r] = exp(s3 - m);
+        GroupMemoryBarrierWithGroupSync();
+
+        float4 rescale0 = exp(old0 - m0), rescale1 = exp(old1 - m1);
+        sum0 *= rescale0;
+        sum1 *= rescale1;
+        [unroll] for (a = 0; a < 4; a++)
+        {
+            acc[2 * a] *= rescale0[a];
+            acc[2 * a + 1] *= rescale0[a];
+            acc[2 * a + 8] *= rescale1[a];
+            acc[2 * a + 9] *= rescale1[a];
+        }
+        [unroll] for (j = 0; j < BK; j++)
+        {
+            float4 p0 = g_P[j * 16 + 2 * o], p1 = g_P[j * 16 + 2 * o + 1];
+            float4 v0 = asfloat(g_KV[j * 32 + 2 * c]), v1 = asfloat(g_KV[j * 32 + 2 * c + 1]);
+            sum0 += p0;
+            sum1 += p1;
+            [unroll] for (a = 0; a < 4; a++)
+            {
+                acc[2 * a] += p0[a] * v0;
+                acc[2 * a + 1] += p0[a] * v1;
+                acc[2 * a + 8] += p1[a] * v0;
+                acc[2 * a + 9] += p1[a] * v1;
+            }
+        }
+    }
+
+    [unroll] for (a = 0; a < 8; a++)
+    {
+        uint row = q0 + o * 8 + a;
+        if (row < Nq)
+        {
+            uint outRow = mergeHeads ? ((bh / heads) * Nq + row) * heads + bh % heads : bh * Nq + row;
+            float total = a < 4 ? sum0[a % 4] : sum1[a % 4];
+            [unroll] for (e = 0; e < 8; e++)
+                Optr[outRow * D + c * 8 + e] = acc[2 * a + e / 4][e % 4] / total;
+        }
+    }
+}

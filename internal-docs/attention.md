@@ -88,6 +88,22 @@ So a decode step neither transposes nor repeats the cache in each layer.
 
 `Attention.UseUpdateCache` (`ModelFile.UseUpdateCache`) replaces the Concat that appends the new keys or values to each named cache input with `UpdateCache`, and adds an int input for the positions (`cache_position`). Inference Engine keeps the inputs at the indices 0 to count − 1, so each tensor from the new index on moves up by one. With positions after the cache, the model computes what the Concat did. A cache input that another layer also reads keeps its Concat.
 
+## Integer scores
+
+Set `ModelOptimizations.IntegerAttention = true` for a model with `ScaledDotProductAttention` and 128 channels per head, such as the flows of TRELLIS.2. This is opt-in, because it changes the output slightly. The layer uses the integer kernels for float32 queries, keys and values without a mask, with more than eight queries, where the GPU has integer dot products (Direct3D 12 with Shader Model 6.4, Vulkan). Otherwise it runs the float32 kernels.
+
+`QuantizeHeads` rounds each row of the queries and keys to int8 with one float scale per row, once per layer. `IntegerAttention` then computes each score with 32 `dot4add_i8packed`. The softmax and the sum of the values stay in float32.
+
+The gain comes from shared memory. 64 queries of 128 channels take 8 KiB in int8 and all 32 KiB in float32, so the int8 queries stay in shared memory for all keys, and a score takes a quarter of the reads.
+
+On random data the output of one layer differs from the float32 kernel by 0.4 to 0.5 % (relative RMS). In a whole model, compare this error with the error of the quantized weights on real inputs: random inputs overstate it. In the shape flow of tools.doji.blip-3d it is much smaller than the error of Q4_K weights (see `porting-plan.md` there). Run `ScaledDotProductAttentionTest.IntegerAttention_IsCloseToTheStandardKernel` for the comparison of the kernels.
+
+## ProjectedHeads
+
+`Attention.ProjectedHeads(projection, bias, part, parts, heads, scale, cos, sin)` makes the queries, keys or values for `ScaledDotProductAttention` from a joint projection such as `to_qkv`. One kernel adds the bias, picks the part, applies the RMSNorm of each head with its weight, rotates neighbor pairs (RoPE) and writes (batch, heads, tokens, head size). The norm and the rotation are optional.
+
+Built from separate layers, this takes an Add, a Slice, an RMSNormalization, a Mul and a `Rotary` or a Transpose for each of the three parts. The head size must be even and at most 128. `ProjectedHeadsTest` compares it with the separate layers.
+
 ## Limits
 
 - A model changed by slicing or flash attention can't be saved with `ModelWriter`. Do not save a model with `ScaledDotProductAttention` either: see "Custom layers" in the [README](README.md).

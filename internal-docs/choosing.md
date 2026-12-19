@@ -15,6 +15,8 @@ When you add a feature to sentis-utils, add its row here.
 | Quantized weights on the GPU (Q4_K, Q8_0, F16, ...) | `BlockQuant.MatMul`, `BlockQuant.Gather`, `BlockQuant.ExpertMatMul` for MoE | [BlockQuant](block-quant.md) |
 | uint8 model from `ModelQuantizer` with a large vocabulary | `QuantizedGather.Fuse` | [QuantizedGather](quantized-gather.md) |
 | Attention with a KV cache, fast decode | `Attention.ScaledDotProductAttention` (graph in code) or `UseScaledDotProductAttention` (loaded model); `Attention.UpdateCache` / `UseUpdateCache` | [Attention](attention.md) |
+| Long unmasked attention with 128 channels per head | Set `ModelOptimizations.IntegerAttention` for `ScaledDotProductAttention` on Direct3D 12 and Vulkan. It changes the output slightly | [Attention](attention.md) |
+| Joint QKV projection with QK RMSNorm and RoPE (TRELLIS.2) | `Attention.ProjectedHeads` | [Attention](attention.md) |
 | RoPE | `Attention.ApplyRotaryPosEmb` | [Rotary](rotary.md) |
 | Assemble an output from tiles or blocks on the GPU, outside a graph | `Ops.WriteSlice` (a write along one axis is already in place with `IBackend.SliceSet(X, O, axis, start, step)`) | [WriteSlice](write-slice.md) |
 | Residual add + RMSNorm, SiLU MLP | `Fused.AddRMSNorm`, `Fused.SiluAndMul` | [Fused](fused.md) |

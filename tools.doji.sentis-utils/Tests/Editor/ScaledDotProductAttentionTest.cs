@@ -137,6 +137,34 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
+        /// <summary>
+        /// The int8 scores change the output by little, with partial tiles, merged heads, and more rows than one axis of a
+        /// dispatch takes when the rows are quantized (2 x 4 x 33000 / 4 groups).
+        /// </summary>
+        [TestCase(9, 5, false)]
+        [TestCase(65, 33, false)]
+        [TestCase(131, 197, true)]
+        [TestCase(33000, 40, true)]
+        public void IntegerAttention_IsCloseToTheStandardKernel(int queries, int keys, bool merge) {
+            if (UnityEngine.SystemInfo.graphicsDeviceType is not (UnityEngine.Rendering.GraphicsDeviceType.Direct3D12 or UnityEngine.Rendering.GraphicsDeviceType.Vulkan)) {
+                Assert.Ignore("The kernels need Direct3D 12 or Vulkan.");
+            }
+            var data = new Case(queries, keys, 128, 128, MaskKind.None) { mergeHeads = merge };
+            var model = data.CreateModel();
+            new ModelOptimizations { IntegerAttention = true }.Apply(model);
+            var expected = data.Run(data.CreateModel(), BackendType.GPUCompute);
+            var actual = data.Run(model, BackendType.GPUCompute);
+            Assert.That(actual.Length, Is.EqualTo(expected.Length));
+            double difference = 0, norm = 0;
+            for (int i = 0; i < actual.Length; i++) {
+                difference += Math.Pow(actual[i] - expected[i], 2);
+                norm += Math.Pow(expected[i], 2);
+            }
+            double error = Math.Sqrt(difference / norm);
+            UnityEngine.Debug.Log($"{queries} queries, {keys} keys: relative RMS error {error:G3}");
+            Assert.That(error, Is.LessThan(0.02).And.GreaterThan(0), "0 means that the integer kernel did not run.");
+        }
+
         private static float[] Values(int count, int seed) {
             var random = new Random(seed);
             var values = new float[count];

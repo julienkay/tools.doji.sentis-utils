@@ -94,6 +94,12 @@ namespace Doji.AI {
         /// <summary>Let Reshape, Flatten, Squeeze, Unsqueeze and Identity skip their GPU copy (<see cref="Doji.AI.ZeroCopyReshape"/>).</summary>
         public bool ZeroCopyReshape { get; set; }
 
+        /// <summary>
+        /// Compute the scores of unmasked, float32 attention with 128 channels per head from int8 queries and keys, where
+        /// the GPU has integer dot products (Direct3D 12, Vulkan). The scores differ slightly from float32 ones.
+        /// </summary>
+        public bool IntegerAttention { get; set; }
+
         /// <summary>Applies the chosen edits to <paramref name="model"/> in their order.</summary>
         /// <returns>What each edit changed.</returns>
         public ModelOptimizationResult Apply(Model model) => Apply(model, null);
@@ -139,6 +145,13 @@ namespace Doji.AI {
             }
             if (LargeConv) {
                 result.Convs = Doji.AI.LargeConv.Apply(model);
+            }
+            if (IntegerAttention) {
+                foreach (var layer in model.layers) {
+                    if (layer is Unity.InferenceEngine.Layers.ScaledDotProductAttention attention) {
+                        attention.UseIntegerScores = true;
+                    }
+                }
             }
             if (LargeTranspose) {
                 result.Transposes = Doji.AI.LargeTranspose.Apply(model);

@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Added
 
+- `ModelOptimizations.IntegerAttention` computes the scores of unmasked attention with 128 channels per head from int8 queries and keys on Direct3D 12 and Vulkan. The softmax and the values stay float32. The output differs slightly from the float32 kernels, so it is off by default.
+
+- `Attention.ProjectedHeads` makes the queries, keys or values of attention from a joint projection such as `to_qkv` in one layer: the bias, the split into heads, the RMSNorm of each head, the rotary position embedding and the transpose.
+
 - `SparseConv.NeighborMap` and `SparseConv.Submanifold3x3x3` run submanifold sparse 3D convolutions with a 3 x 3 x 3 kernel on the features of the occupied voxels of a grid, as the decoders of TRELLIS.2 need, on CPU and GPUCompute. The weight can be float32, or F16 or Q8_0 blocks packed by `BlockQuant`, which the GPU kernel reads without a float32 copy.
 
 - `FourierCodegen.Plan` and `FourierCodegen.Write` generate compute kernels for real 2D Fourier transforms. Set `ModelOptimizations.FourierShader` to use these kernels on supported GPUs.

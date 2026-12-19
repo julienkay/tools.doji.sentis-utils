@@ -1,0 +1,54 @@
+#pragma kernel ProjectedHeads
+
+// The ProjectedHeads layer: one of the parts (query, key or value) of a joint projection X of shape
+// (batch, tokens, Parts * H * D), plus its bias, with an optional RMSNorm per head times a weight and an optional
+// rotary embedding of neighbor pairs, written as (batch, H, tokens, D). One thread group per token and head, one thread
+// per pair of values. D is even and at most 128. Row = group.y * GroupsX + group.x counts heads, then tokens, then batches.
+
+StructuredBuffer<float> Xptr;
+StructuredBuffer<float> Bptr;
+StructuredBuffer<float> Sptr;
+StructuredBuffer<float> Cosptr;
+StructuredBuffer<float> Sinptr;
+RWStructuredBuffer<float> Optr;
+uint T, H, D, Parts, Part, Rows, GroupsX, HasNorm, HasRotary;
+float Epsilon;
+
+#define THREADS 64
+groupshared float g_Squares[THREADS];
+
+[numthreads(THREADS, 1, 1)]
+void ProjectedHeads(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
+{
+    uint row = group.y * GroupsX + group.x;
+    uint h = row % H, token = row / H % T, b = row / H / T;
+    uint d = 2 * t;
+    bool valid = row < Rows && d < D;
+    uint c = (Part * H + h) * D + d;
+    uint src = (b * T + token) * Parts * H * D + c;
+    float2 v = valid ? float2(Xptr[src] + Bptr[c], Xptr[src + 1] + Bptr[c + 1]) : 0;
+    if (HasNorm)
+    {
+        g_Squares[t] = dot(v, v);
+        GroupMemoryBarrierWithGroupSync();
+        [unroll] for (uint stride = THREADS / 2; stride > 0; stride >>= 1)
+        {
+            if (t < stride)
+                g_Squares[t] += g_Squares[t + stride];
+            GroupMemoryBarrierWithGroupSync();
+        }
+        v *= rcp(sqrt(g_Squares[0] / D + Epsilon));
+    }
+    if (!valid)
+        return;
+    if (HasNorm)
+        v *= float2(Sptr[h * D + d], Sptr[h * D + d + 1]);
+    if (HasRotary)
+    {
+        uint r = token * D + d;
+        v = float2(v.x * Cosptr[r] - v.y * Sinptr[r], v.y * Cosptr[r + 1] + v.x * Sinptr[r + 1]);
+    }
+    uint dst = ((b * H + h) * T + token) * D + d;
+    Optr[dst] = v.x;
+    Optr[dst + 1] = v.y;
+}
