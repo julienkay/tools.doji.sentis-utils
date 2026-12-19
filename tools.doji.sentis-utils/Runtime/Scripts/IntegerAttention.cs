@@ -6,7 +6,7 @@ using static Unity.InferenceEngine.ComputeTensorData;
 namespace Unity.InferenceEngine.Layers {
 
     /// <summary>
-    /// The kernels of <see cref="ScaledDotProductAttention"/> that compute the scores from int8 queries and keys
+    /// The kernels of <see cref="ScaledDotProductAttention"/> that compute with int8 queries, keys and values
     /// (<see cref="Doji.AI.ModelOptimizations.IntegerAttention"/>).
     /// </summary>
     internal static class IntegerAttention {
@@ -27,7 +27,7 @@ namespace Unity.InferenceEngine.Layers {
 
         /// <summary>
         /// The most pairs of a query and a key in one dispatch, except that a dispatch computes at least one head. An
-        /// RTX 3060 computes about 10^10 pairs per second, and Windows resets the GPU when it works on one submission for
+        /// RTX 3060 computes about 3 x 10^10 pairs per second, and Windows resets the GPU when it works on one submission for
         /// 2 seconds.
         /// </summary>
         internal static long MaxPairsPerDispatch { get; set; } = 2000000000;
@@ -53,6 +53,7 @@ namespace Unity.InferenceEngine.Layers {
             TensorShape q = query.shape, k = key.shape;
             var quantizedQuery = QuantizeHeads(ctx, gpu, query);
             var quantizedKey = QuantizeHeads(ctx, gpu, key);
+            var quantizedValue = QuantizeHeads(ctx, gpu, value);
             var cb = gpu.GetCommandBuffer();
             var fn = s_Attention;
             int allHeads = q[0] * q[1];
@@ -73,12 +74,13 @@ namespace Unity.InferenceEngine.Layers {
                 cb.SetComputeFloatParam(fn.shader, ScaleID, scale);
                 cb.SetTensorAsBuffer(fn, QID, Pin(quantizedQuery));
                 cb.SetTensorAsBuffer(fn, KID, Pin(quantizedKey));
-                cb.SetTensorAsBuffer(fn, VID, Pin(value));
+                cb.SetTensorAsBuffer(fn, VID, Pin(quantizedValue));
                 cb.SetTensorAsBuffer(fn, OID, Pin(output));
                 cb.DispatchCompute(fn.shader, fn.kernelIndex, (q[2] + QueriesPerGroup - 1) / QueriesPerGroup, count, 1);
             }
             ctx.storage.Dispose(quantizedQuery);
             ctx.storage.Dispose(quantizedKey);
+            ctx.storage.Dispose(quantizedValue);
         }
 
         /// <summary>Each row of 128 values as 32 words of int8 values, then the scale of each row.</summary>

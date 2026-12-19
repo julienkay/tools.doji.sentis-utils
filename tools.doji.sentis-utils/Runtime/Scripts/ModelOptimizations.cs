@@ -98,8 +98,8 @@ namespace Doji.AI {
         public bool FlashAttention64 { get; set; }
 
         /// <summary>
-        /// Compute the scores of unmasked, float32 attention with 128 channels per head from int8 queries and keys, where
-        /// the GPU has integer dot products (Direct3D 12, Vulkan). The scores differ slightly from float32 ones.
+        /// Compute unmasked, float32 attention with 128 channels per head from int8 queries, keys and values, where the
+        /// GPU has integer dot products (Direct3D 12, Vulkan). The output differs slightly from that of float32 attention.
         /// </summary>
         public bool IntegerAttention { get; set; }
 

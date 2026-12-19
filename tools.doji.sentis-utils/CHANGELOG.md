@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 - `ModelOptimizations.FlashAttention64` keeps query tiles in shared memory for unmasked float32 attention with 64 channels per head on Direct3D 11 and 12.
 
-- `ModelOptimizations.IntegerAttention` computes the scores of unmasked attention with 128 channels per head from int8 queries and keys on Direct3D 12 and Vulkan. The softmax and the values stay float32. The output differs slightly from the float32 kernels, so it is off by default.
+- `ModelOptimizations.IntegerAttention` computes unmasked attention with 128 channels per head from int8 queries, keys and values on Direct3D 12 and Vulkan. The softmax stays float32. The output differs slightly from the float32 kernels, so it is off by default.
 
 - `Attention.ProjectedHeads` makes the queries, keys or values of attention from a joint projection such as `to_qkv` in one layer: the bias, the split into heads, the RMSNorm of each head, the rotary position embedding and the transpose.
 

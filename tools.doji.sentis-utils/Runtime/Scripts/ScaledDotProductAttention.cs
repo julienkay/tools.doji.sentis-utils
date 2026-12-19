@@ -35,8 +35,8 @@ namespace Unity.InferenceEngine.Layers {
         /// </summary>
         public bool mergeHeads;
         internal bool UseSharedQueries { get; set; }
-        /// <summary>Whether unmasked attention with 128 channels per head computes its scores on int8 queries and
-        /// keys, where the GPU supports it (<see cref="Doji.AI.ModelOptimizations.IntegerAttention"/>).</summary>
+        /// <summary>Whether unmasked attention with 128 channels per head computes on int8 queries, keys and
+        /// values, where the GPU supports it (<see cref="Doji.AI.ModelOptimizations.IntegerAttention"/>).</summary>
         internal bool UseIntegerScores { get; set; }
         private static ComputeFunction s_Flash64;
 

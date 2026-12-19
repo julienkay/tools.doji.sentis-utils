@@ -100,13 +100,15 @@ Floating-point results can differ slightly from the general shader. Run `ScaledD
 
 Set `ModelOptimizations.IntegerAttention = true` for a model with `ScaledDotProductAttention` and 128 channels per head, such as the flows of TRELLIS.2. This is opt-in, because it changes the output slightly. The layer uses the integer kernels for float32 queries, keys and values without a mask, with more than eight queries, where the GPU has integer dot products (Direct3D 12 with Shader Model 6.4, Vulkan). Otherwise it runs the float32 kernels.
 
-`QuantizeHeads` rounds each row of the queries and keys to int8 with one float scale per row, once per layer. `IntegerAttention` then computes each score with 32 `dot4add_i8packed`. The softmax and the sum of the values stay in float32.
+`QuantizeHeads` rounds each row of the queries, keys and values to int8 with one float scale per row, once per layer. `IntegerAttention` then computes each score with 32 `dot4add_i8packed`, and the softmax in float32. For the sum of the values, it rounds the weights of each query on a tile of 64 keys to 0 to 127, where 127 is the largest weight in the tile. Each of the 8 keys that a thread computes takes the rounding error of the key before, so that many small weights are not lost from the sum. One `dot4add_i8packed` then adds the values of four keys for one channel. The scale of the values of a key goes into its weight, and the sums of the tiles add up in float32.
 
-The gain comes from shared memory. 64 queries of 128 channels take 8 KiB in int8 and all 32 KiB in float32, so the int8 queries stay in shared memory for all keys, and a score takes a quarter of the reads.
+The gain comes from shared memory. 64 queries of 128 channels take 8 KiB in int8 and all 32 KiB in float32, so the int8 queries stay in shared memory for all keys, and a score takes a quarter of the reads. The values take a quarter of the reads and arithmetic operations, too.
+
+Skipping the values of key tiles with small weights was tried and dropped. In the shape flow of tools.doji.blip-3d at 64³, the weights are spread over too many tiles: with a threshold that kept the error, the kernel was no faster. Tokens in Morton order changed little.
 
 One dispatch computes at most 2 x 10^9 pairs of a query and a key (`IntegerAttention.MaxPairsPerDispatch`), or one head if a head has more. With 28000 tokens, the 12 heads of a TRELLIS.2 flow take six dispatches. In a run with [ScheduleInParts](schedule-in-parts.md) each of them is its own submission, because Windows resets the GPU when one submission runs for about 2 seconds.
 
-On random data the output of one layer differs from the float32 kernel by 0.4 to 0.5 % (relative RMS). In a whole model, compare this error with the error of the quantized weights on real inputs: random inputs overstate it. In the shape flow of tools.doji.blip-3d it is much smaller than the error of Q4_K weights (see `porting-plan.md` there). Run `ScaledDotProductAttentionTest.IntegerAttention_IsCloseToTheStandardKernel` for the comparison of the kernels.
+On random data the output of one layer differs from the float32 kernel by 0.7 to 1.6 % (relative RMS). In a whole model, compare this error with the error of the quantized weights on real inputs: random inputs overstate it. In the shape flow of tools.doji.blip-3d it is much smaller than the error of Q4_K weights (see `porting-plan.md` there). Run `ScaledDotProductAttentionTest.IntegerAttention_IsCloseToTheStandardKernel` for the comparison of the kernels.
 
 ## ProjectedHeads
 

@@ -1,6 +1,8 @@
-// softmax(scale * Q x Kt) x V for heads of 128 channels, with the scores from integer dot products of 4 int8 pairs
-// (dot4add_i8packed, Shader Model 6.4). QuantizeHeads quantizes each row of the queries and keys to int8 with one float
-// scale per row. IntegerAttention is flash attention on these rows: the softmax and the sum of the values stay float32.
+// softmax(scale * Q x Kt) x V for heads of 128 channels, with integer dot products of 4 int8 pairs (dot4add_i8packed,
+// Shader Model 6.4). QuantizeHeads quantizes each row of the queries, keys and values to int8 with one float scale per
+// row. IntegerAttention is flash attention on these rows. The softmax stays float32. For the sum of the values, the
+// weights of a tile of keys are rounded to 0 to 127, with the largest weight of each query in the tile as 127, so the
+// small weights of a query with many keys do not all round to 0. The sums of the tiles add up in float32.
 //
 // 64 queries of 128 int8 channels take 8 KiB, so they stay in shared memory for all keys. In float32 they would take
 // all 32 KiB of it.
@@ -18,7 +20,6 @@
 // The words of 4 int8 channels of one row.
 #define WORDS 32
 #define BQ 64
-#define BK 32
 
 // ---- QuantizeHeads: Rows x 32 words of int8 values, then one float scale per row ----
 
@@ -53,8 +54,7 @@ void QuantizeHeads(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
 
 // ---- IntegerAttention ----
 
-StructuredBuffer<uint> Qptr, Kptr;
-StructuredBuffer<float> Vptr;
+StructuredBuffer<uint> Qptr, Kptr, Vptr;
 RWStructuredBuffer<float> Optr;
 uint Nq, Nk, heads, groupSize, mergeHeads;
 // The first head of the dispatch, counted over the batch.
@@ -66,10 +66,16 @@ float scale;
 // [word][query / 4], with the 4 queries of each entry in x to w. The XOR in the index spreads the threads over the
 // banks of the shared memory.
 groupshared uint4 g_Q[WORDS * BQ / 4];
-// The keys of a tile as [word][key / 4], then its values as [key][channel / 4].
-groupshared uint4 g_KV[BK * D / 4];
-// The largest score of each thread, then the weights as [key][query / 4].
-groupshared float4 g_P[BK * BQ / 4];
+// The keys of a tile, in parts of 32: each thread computes the scores of 4 keys of each part.
+#define PARTS 2
+#define BK (32 * PARTS)
+
+// [key / 4][query / 4]: the largest score of each thread, then the weights, with the 4 keys in the bytes of a uint.
+groupshared uint4 g_W[BK * BQ / 16];
+// [key / 4][query / 4]: the sum of the weights of 4 keys.
+groupshared float4 g_S[BK * BQ / 16];
+// The keys of a tile as [word][key / 4], then its values as [key / 4][channel / 4], with the 4 keys in the bytes of a uint.
+groupshared uint4 g_K[BK * WORDS / 4];
 
 [numthreads(128, 1, 1)]
 void IntegerAttention(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
@@ -82,7 +88,7 @@ void IntegerAttention(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
     uint r = t >> 3, lane = t & 7;
     // Output: queries 8 o to 8 o + 7, channels 8 c to 8 c + 7.
     uint o = t >> 4, c = t & 15;
-    uint a, e, u, j;
+    uint a, e, u, j, h;
 
     [unroll] for (u = 0; u < 4; u++)
     {
@@ -104,94 +110,138 @@ void IntegerAttention(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
 
     [loop] for (uint k0 = 0; k0 < Nk; k0 += BK)
     {
-        uint4 keys[2];
-        [unroll] for (u = 0; u < 2; u++)
+        uint4 keys[2 * PARTS], values[2 * PARTS];
+        [unroll] for (u = 0; u < 2 * PARTS; u++)
         {
             uint i = t + u * 128, word = i % WORDS, k4 = i / WORDS;
+            uint4 w;
             [unroll] for (e = 0; e < 4; e++)
             {
                 uint k = k0 + k4 * 4 + e;
                 keys[u][e] = k < Nk ? Kptr[(kvRow + k) * WORDS + word] : 0;
+                w[e] = k < Nk ? Vptr[(kvRow + k) * WORDS + word] : 0;
+            }
+            // 4 keys of 4 channels to 4 channels of 4 keys.
+            [unroll] for (e = 0; e < 4; e++)
+            {
+                uint4 b = (w >> (8 * e)) & 0xFF;
+                values[u][e] = b.x | (b.y << 8) | (b.z << 16) | (b.w << 24);
             }
         }
-        float4 values[8];
-        [unroll] for (u = 0; u < 8; u++)
+        // The weight of a key includes the scale of its values: the logarithm adds to the score.
+        float4 kScale[PARTS], logScale[PARTS];
+        [unroll] for (h = 0; h < PARTS; h++)
         {
-            uint i = t + u * 128, k = k0 + i / 32, v = (kvRow + k) * D + i % 32 * 4;
-            values[u] = k < Nk ? float4(Vptr[v], Vptr[v + 1], Vptr[v + 2], Vptr[v + 3]) : 0;
+            [unroll] for (e = 0; e < 4; e++)
+            {
+                uint k = k0 + h * 32 + lane * 4 + e;
+                bool valid = k < Nk;
+                kScale[h][e] = valid ? asfloat(Kptr[KRows * WORDS + kvRow + k]) : 0;
+                logScale[h][e] = valid ? log(max(asfloat(Vptr[KRows * WORDS + kvRow + k]), 1e-20)) : negativeInfinity;
+            }
         }
-        uint first = k0 + lane * 4;
-        float4 kScale;
-        [unroll] for (e = 0; e < 4; e++)
-            kScale[e] = first + e < Nk ? asfloat(Kptr[KRows * WORDS + kvRow + first + e]) : 0;
         GroupMemoryBarrierWithGroupSync();
-        [unroll] for (u = 0; u < 2; u++)
+        [unroll] for (u = 0; u < 2 * PARTS; u++)
         {
             uint i = t + u * 128, word = i % WORDS;
-            g_KV[word * 8 + ((i / WORDS) ^ (word & 7))] = keys[u];
+            g_K[(u / 2) * 256 + word * 8 + ((i / WORDS & 7) ^ (word & 7))] = keys[u];
         }
         GroupMemoryBarrierWithGroupSync();
 
-        int4 d0 = 0, d1 = 0, d2 = 0, d3 = 0;
-        [unroll] for (uint w = 0; w < WORDS; w++)
+        float4 s[4 * PARTS];
+        [unroll] for (h = 0; h < PARTS; h++)
         {
-            uint4 q = g_Q[w * 16 + (r ^ (w & 15))];
-            uint4 k = g_KV[w * 8 + (lane ^ (w & 7))];
+            int4 d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+            [unroll] for (uint w = 0; w < WORDS; w++)
+            {
+                uint4 q = g_Q[w * 16 + (r ^ (w & 15))];
+                uint4 k = g_K[h * 256 + w * 8 + (lane ^ (w & 7))];
+                [unroll] for (e = 0; e < 4; e++)
+                {
+                    d0[e] = dot4add_i8packed(q[e], k.x, d0[e]);
+                    d1[e] = dot4add_i8packed(q[e], k.y, d1[e]);
+                    d2[e] = dot4add_i8packed(q[e], k.z, d2[e]);
+                    d3[e] = dot4add_i8packed(q[e], k.w, d3[e]);
+                }
+            }
+            s[4 * h] = (float4)d0 * qScale * kScale[h].x + logScale[h].x;
+            s[4 * h + 1] = (float4)d1 * qScale * kScale[h].y + logScale[h].y;
+            s[4 * h + 2] = (float4)d2 * qScale * kScale[h].z + logScale[h].z;
+            s[4 * h + 3] = (float4)d3 * qScale * kScale[h].w + logScale[h].w;
+        }
+        float4 largest = negativeInfinity;
+        [unroll] for (j = 0; j < 4 * PARTS; j++)
+            largest = max(largest, s[j]);
+        g_W[lane * 16 + r] = asuint(largest);
+        GroupMemoryBarrierWithGroupSync();
+
+        // The largest of the tile scales its weights to 0 to 127, the largest so far those of the sum.
+        float4 top0 = negativeInfinity, top1 = negativeInfinity;
+        [unroll] for (j = 0; j < 8; j++)
+        {
+            top0 = max(top0, asfloat(g_W[j * 16 + 2 * o]));
+            top1 = max(top1, asfloat(g_W[j * 16 + 2 * o + 1]));
+        }
+        [unroll] for (u = 0; u < 2 * PARTS; u++)
+            g_K[t + u * 128] = values[u];
+        GroupMemoryBarrierWithGroupSync();
+
+        float4 top = (r & 1) ? top1 : top0;
+        // Each key takes the rounding error of the key before, so the weights that round to 0 are not lost.
+        float4 carry = 0;
+        [unroll] for (h = 0; h < PARTS; h++)
+        {
+            uint4 packed = 0;
+            float4 weights = 0;
             [unroll] for (e = 0; e < 4; e++)
             {
-                d0[e] = dot4add_i8packed(q[e], k.x, d0[e]);
-                d1[e] = dot4add_i8packed(q[e], k.y, d1[e]);
-                d2[e] = dot4add_i8packed(q[e], k.z, d2[e]);
-                d3[e] = dot4add_i8packed(q[e], k.w, d3[e]);
+                float4 p = exp(s[4 * h + e] - top);
+                carry += p * 127;
+                float4 rounded = clamp(round(carry), 0, 127);
+                carry -= rounded;
+                packed |= (uint4)rounded << (8 * e);
+                weights += p * exp(-max(logScale[h][e], -50));
             }
+            g_W[(h * 8 + lane) * 16 + r] = packed;
+            g_S[(h * 8 + lane) * 16 + r] = weights;
         }
-        float4 s0 = first     < Nk ? (float4)d0 * qScale * kScale.x : negativeInfinity;
-        float4 s1 = first + 1 < Nk ? (float4)d1 * qScale * kScale.y : negativeInfinity;
-        float4 s2 = first + 2 < Nk ? (float4)d2 * qScale * kScale.z : negativeInfinity;
-        float4 s3 = first + 3 < Nk ? (float4)d3 * qScale * kScale.w : negativeInfinity;
-        g_P[t] = max(max(s0, s1), max(s2, s3));
         GroupMemoryBarrierWithGroupSync();
 
         float4 old0 = m0, old1 = m1;
-        [unroll] for (j = 0; j < 8; j++)
+        m0 = max(m0, top0);
+        m1 = max(m1, top1);
+        float4 rescale0 = exp(old0 - m0), rescale1 = exp(old1 - m1), tile0 = exp(top0 - m0), tile1 = exp(top1 - m1);
+        float4 weights0 = 0, weights1 = 0;
+        int4 sums[16];
+        [unroll] for (a = 0; a < 16; a++)
+            sums[a] = 0;
+        [unroll] for (j = 0; j < 8 * PARTS; j++)
         {
-            m0 = max(m0, g_P[o * 16 + j]);
-            m1 = max(m1, g_P[o * 16 + 8 + j]);
-        }
-        [unroll] for (u = 0; u < 8; u++)
-            g_KV[t + u * 128] = asuint(values[u]);
-        GroupMemoryBarrierWithGroupSync();
-
-        float4 m = (r & 1) ? m1 : m0;
-        g_P[(lane * 4    ) * 16 + r] = exp(s0 - m);
-        g_P[(lane * 4 + 1) * 16 + r] = exp(s1 - m);
-        g_P[(lane * 4 + 2) * 16 + r] = exp(s2 - m);
-        g_P[(lane * 4 + 3) * 16 + r] = exp(s3 - m);
-        GroupMemoryBarrierWithGroupSync();
-
-        float4 rescale0 = exp(old0 - m0), rescale1 = exp(old1 - m1);
-        sum0 *= rescale0;
-        sum1 *= rescale1;
-        [unroll] for (a = 0; a < 4; a++)
-        {
-            acc[2 * a] *= rescale0[a];
-            acc[2 * a + 1] *= rescale0[a];
-            acc[2 * a + 8] *= rescale1[a];
-            acc[2 * a + 9] *= rescale1[a];
-        }
-        [unroll] for (j = 0; j < BK; j++)
-        {
-            float4 p0 = g_P[j * 16 + 2 * o], p1 = g_P[j * 16 + 2 * o + 1];
-            float4 v0 = asfloat(g_KV[j * 32 + 2 * c]), v1 = asfloat(g_KV[j * 32 + 2 * c + 1]);
-            sum0 += p0;
-            sum1 += p1;
+            weights0 += g_S[j * 16 + 2 * o];
+            weights1 += g_S[j * 16 + 2 * o + 1];
+            uint4 w0 = g_W[j * 16 + 2 * o], w1 = g_W[j * 16 + 2 * o + 1];
+            uint4 v0 = g_K[j * 32 + 2 * c], v1 = g_K[j * 32 + 2 * c + 1];
             [unroll] for (a = 0; a < 4; a++)
             {
-                acc[2 * a] += p0[a] * v0;
-                acc[2 * a + 1] += p0[a] * v1;
-                acc[2 * a + 8] += p1[a] * v0;
-                acc[2 * a + 9] += p1[a] * v1;
+                [unroll] for (e = 0; e < 4; e++)
+                {
+                    sums[2 * a][e] = dot4add_i8packed(w0[a], v0[e], sums[2 * a][e]);
+                    sums[2 * a + 1][e] = dot4add_i8packed(w0[a], v1[e], sums[2 * a + 1][e]);
+                    sums[2 * a + 8][e] = dot4add_i8packed(w1[a], v0[e], sums[2 * a + 8][e]);
+                    sums[2 * a + 9][e] = dot4add_i8packed(w1[a], v1[e], sums[2 * a + 9][e]);
+                }
             }
+        }
+        sum0 = sum0 * rescale0 + weights0 * tile0;
+        sum1 = sum1 * rescale1 + weights1 * tile1;
+        tile0 /= 127;
+        tile1 /= 127;
+        [unroll] for (a = 0; a < 4; a++)
+        {
+            acc[2 * a] = acc[2 * a] * rescale0[a] + (float4)sums[2 * a] * tile0[a];
+            acc[2 * a + 1] = acc[2 * a + 1] * rescale0[a] + (float4)sums[2 * a + 1] * tile0[a];
+            acc[2 * a + 8] = acc[2 * a + 8] * rescale1[a] + (float4)sums[2 * a + 8] * tile1[a];
+            acc[2 * a + 9] = acc[2 * a + 9] * rescale1[a] + (float4)sums[2 * a + 9] * tile1[a];
         }
     }
 
