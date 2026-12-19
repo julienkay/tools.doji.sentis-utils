@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Added
 
+- `ModelOptimizations.FlashAttention64` keeps query tiles in shared memory for unmasked float32 attention with 64 channels per head on Direct3D 11 and 12.
+
 - `ModelOptimizations.IntegerAttention` computes the scores of unmasked attention with 128 channels per head from int8 queries and keys on Direct3D 12 and Vulkan. The softmax and the values stay float32. The output differs slightly from the float32 kernels, so it is off by default.
 
 - `Attention.ProjectedHeads` makes the queries, keys or values of attention from a joint projection such as `to_qkv` in one layer: the bias, the split into heads, the RMSNorm of each head, the rotary position embedding and the transpose.
@@ -69,6 +71,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Changed
 
+- `BlockQuant.MatMul` reuses packed Q4_0 weights across two GPU tiles. Tiled integer kernels pack input rows in the order they read them, using the same amount of temporary memory.
 - Do not save a model that uses the layers of sentis-utils (`Attention.ApplyRotaryPosEmb`, `Fused`, `Attention.ScaledDotProductAttention`, `Attention.UpdateCache`, `LinearAttention.GatedDeltaRule`, `BlockQuant`, `FunctionalResize`, `LargeConv`, `LargeTranspose`, `NarrowConv`, `WinogradConv`) with `ModelWriter.Save`. Such a file loads only with the same version of sentis-utils. `.sentis` files saved with `ScaledDotProductAttention` before this version do not load.
 - `Attention.ScaledDotProductAttention` takes `mergeHeads`. With `true`, it returns (batch, queries, heads * value size), the layout of transformers' attention output after `transpose(1, 2)` and the reshape. The kernels write this layout, so the model needs no transpose and reshape layers after the attention.
 - `Attention.UpdateCache` also takes states of shape (batch, tokens, heads * size), as a key or value projection gives them. It writes each head to its row of the cache, so the model needs no reshape and transpose layers before it.

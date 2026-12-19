@@ -137,6 +137,22 @@ namespace Doji.AI.Editor.Tests {
             }
         }
 
+        [TestCase(65, 33, false)]
+        [TestCase(131, 197, true)]
+        [TestCase(8200, 40, true)]
+        public void FlashAttention64_MatchesStandardKernel(int queries, int keys, bool merge) {
+            var data = new Case(queries, keys, 64, 64, MaskKind.None) { mergeHeads = merge };
+            var model = data.CreateModel();
+            new ModelOptimizations { FlashAttention64 = true }.Apply(model);
+            var expected = data.Run(data.CreateModel(), BackendType.GPUCompute);
+            var actual = data.Run(model, BackendType.GPUCompute);
+            Assert.AreEqual(expected.Length, actual.Length);
+            float max = 0;
+            for (int i = 0; i < actual.Length; i++)
+                max = Math.Max(max, Math.Abs(actual[i] - expected[i]));
+            Assert.That(max, Is.LessThan(1e-5f));
+        }
+
         /// <summary>
         /// The int8 scores change the output by little, with partial tiles, merged heads, and more rows than one axis of a
         /// dispatch takes when the rows are quantized (2 x 4 x 33000 / 4 groups).

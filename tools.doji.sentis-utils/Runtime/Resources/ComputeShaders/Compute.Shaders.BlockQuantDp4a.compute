@@ -372,37 +372,43 @@ DP4A_KERNELS(IQ2_XXS, LoadTablesIQ2_XXS)
 // ---- Many rows of X (a prompt, an image): tiles of 64 x 64 outputs with integer dot products, as the MMQ kernels of
 // llama.cpp (mul_mat_q) do with dp4a ----
 
-// M rows of X as block_q8_1, laid out for the tiled kernels: M x K / 4 words of int8 values (row by row), then
-// M x K / 32 scales d, then M x K / 32 values d * sum. One thread per block of 32 values. Row y + z * RowsY, so that
-// more rows than the 65535 groups of one dispatch axis fit.
-[numthreads(64, 1, 1)]
-void QuantizeRowsQ8_1(uint3 id : SV_DispatchThreadID)
+// Store Q8_1 in the order the tiled kernels stream through K. Each 64-value chunk contains
+// M rows of 16 words. Scales and scaled sums follow, each in [K / 32, M] order.
+// Eight threads cooperate on each 32-value block. Even tail lanes must reach both barriers.
+groupshared float xMax[128];
+groupshared int xSum[128];
+
+[numthreads(128, 1, 1)]
+void QuantizeRowsQ8_1(uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex)
 {
-    uint b = id.x, row = id.y + id.z * RowsY, i;
-    if (b >= K / 32 || row >= M) return;
-    uint x0 = row * K + 32 * b;
-    float4 v[8];
+    uint word = id.x;
+    uint row = id.y + id.z * RowsY;
+    uint base = row * K + 4 * word;
+    bool valid = row < M && word < K / 4;
+    float4 v = valid ? float4(Xptr[base], Xptr[base + 1], Xptr[base + 2], Xptr[base + 3]) : 0;
+    float4 a = abs(v);
+    xMax[t] = max(max(a.x, a.y), max(a.z, a.w));
+    GroupMemoryBarrierWithGroupSync();
+
+    uint start = t & ~7u;
     float amax = 0;
-    [unroll] for (i = 0; i < 8; i++)
-    {
-        uint c = x0 + 4 * i;
-        v[i] = float4(Xptr[c], Xptr[c + 1], Xptr[c + 2], Xptr[c + 3]);
-        float4 a = abs(v[i]);
-        amax = max(amax, max(max(a.x, a.y), max(a.z, a.w)));
-    }
+    [unroll] for (uint j = 0; j < 8; j++) amax = max(amax, xMax[start + j]);
     float d = amax / 127.0;
-    float inv = amax == 0 ? 0 : 1.0 / d;
-    int sum = 0;
-    [unroll] for (i = 0; i < 8; i++)
+    float4 s = v * (amax == 0 ? 0 : 1.0 / d);
+    int4 q = (int4)(sign(s) * floor(abs(s) + 0.5));
+    xSum[t] = q.x + q.y + q.z + q.w;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (!valid) return;
+    QXout[((word / 16) * M + row) * 16 + (word % 16)] = PackInt8(q);
+    if ((t & 7) == 0)
     {
-        float4 s = v[i] * inv;
-        int4 q = (int4)(sign(s) * floor(abs(s) + 0.5));
-        sum += q.x + q.y + q.z + q.w;
-        QXout[row * (K / 4) + 8 * b + i] = PackInt8(q);
+        int sum = 0;
+        [unroll] for (uint i = 0; i < 8; i++) sum += xSum[start + i];
+        uint scales = M * (K / 4) + (word / 8) * M + row;
+        QXout[scales] = asuint(d);
+        QXout[scales + M * (K / 32)] = asuint(d * sum);
     }
-    uint scales = M * (K / 4) + row * (K / 32) + b;
-    QXout[scales] = asuint(d);
-    QXout[scales + M * (K / 32)] = asuint(d * sum);
 }
 
 // Each format gives, for column n and a chunk of 64 values of k from k0 (two sub-blocks of 32, A and B):
@@ -527,17 +533,17 @@ void NAME(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID, uint ti
             [unroll] for (i = 0; i < 4; i++) \
             { \
                 uint m = m0 + 4 * (xr4 + 4 * MY * h) + i; \
-                q[i] = m < M ? QXptr[m * (K / 4) + k0 / 4 + xw] : 0; \
+                q[i] = m < M ? QXptr[((k0 / 64) * M + m) * 16 + xw] : 0; \
             } \
             TX[xw * XROW + xr4 + 4 * MY * h] = q; \
         } \
         { \
             uint m = m0 + tid; \
             bool inside = m < M; \
-            XD[tid] = inside ? asfloat(QXptr[sx + m * (K / 32) + kb]) : 0; \
-            XD[QM + tid] = inside ? asfloat(QXptr[sx + m * (K / 32) + kb + 1]) : 0; \
-            XS[tid] = inside ? asfloat(QXptr[ss + m * (K / 32) + kb]) : 0; \
-            XS[QM + tid] = inside ? asfloat(QXptr[ss + m * (K / 32) + kb + 1]) : 0; \
+            XD[tid] = inside ? asfloat(QXptr[sx + kb * M + m]) : 0; \
+            XD[QM + tid] = inside ? asfloat(QXptr[sx + (kb + 1) * M + m]) : 0; \
+            XS[tid] = inside ? asfloat(QXptr[ss + kb * M + m]) : 0; \
+            XS[QM + tid] = inside ? asfloat(QXptr[ss + (kb + 1) * M + m]) : 0; \
         } \
         [unroll] for (h = 0; h < 2 / MY; h++) \
         { \

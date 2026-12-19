@@ -547,6 +547,13 @@ namespace Doji.AI.Editor.Tests {
             AssertMatMul(BackendType.GPUCompute, format, 1, 512, n);
         }
 
+        // One block and three blocks, with an odd number of half scales and partial tiles on both axes.
+        [TestCase(32)]
+        [TestCase(96)]
+        public void MatMul_Q4_0_DecodesBothHalvesOfEachBlock(int k) {
+            AssertMatMul(BackendType.GPUCompute, BlockQuantFormat.Q4_0, 67, k, 69);
+        }
+
         private static readonly Type Kernels = typeof(BlockQuant).Assembly.GetType("Unity.InferenceEngine.Layers.BlockQuantKernels");
 
         /// <summary>
@@ -586,6 +593,17 @@ namespace Doji.AI.Editor.Tests {
                 Assert.Ignore($"No tiled integer kernel for {format} on {SystemInfo.graphicsDeviceType}.");
             }
             AssertMatMul(BackendType.GPUCompute, format, m, k, n, quantizeInput: true);
+        }
+
+        // A partial group after the first 512 values. Q4_K also consumes the scaled sums.
+        [TestCase(BlockQuantFormat.Q8_0, 19, 576)]
+        [TestCase(BlockQuantFormat.Q4_K, 131, 768)]
+        public void MatMul_TiledIntegerDotProducts_ReadTheLastPartialGroup(BlockQuantFormat format, int m, int k) {
+            var usesTiled = Kernels.GetMethod("UsesDp4aTiled", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            if (!(bool)usesTiled.Invoke(null, new object[] { format, m, k })) {
+                Assert.Ignore($"No tiled integer kernel for {format} on {SystemInfo.graphicsDeviceType}.");
+            }
+            AssertMatMul(BackendType.GPUCompute, format, m, k, 67, quantizeInput: true);
         }
 
         /// <summary>

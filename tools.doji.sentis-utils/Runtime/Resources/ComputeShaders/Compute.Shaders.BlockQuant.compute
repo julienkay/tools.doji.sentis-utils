@@ -1070,18 +1070,73 @@ groupshared float4 tileW4[TILE_K * TROW];
 // except for F16 (a multiple of 2): the values of X and W past K are zero in the last chunk.
 #define X_SLOTS (TILE_K * TILE / 4 / (TSIDE * TSIDE))
 #define X_SLOT_ROWS (TSIDE * TSIDE / TILE_K)
-#define TILE_LOAD(FORMAT, KC) \
+#define TILE_LOAD_X(KC) \
     [unroll] for (e = 0; e < X_SLOTS; e++) \
     { \
         uint m = m0 + 4 * (xr4 + e * X_SLOT_ROWS); \
         [unroll] for (i = 0; i < 4; i++) xv[e][i] = m + i < M && (KC) + xk < K ? Xptr[(m + i) * K + (KC) + xk] : 0; \
-    } \
+    }
+#define TILE_LOAD(FORMAT, KC) \
+    TILE_LOAD_X(KC) \
     [unroll] for (i = 0; i < 4; i++) \
     { \
         w[i] = Value4##FORMAT(min(n + i, N - 1), (KC) + 4 * k4); \
         w[i] = (KC) + 4 * k4 + uint4(0, 1, 2, 3) < K ? w[i] : 0; \
     }
-#define TILED4(FORMAT) \
+#define TILE_STAGE \
+    [unroll] for (e = 0; e < X_SLOTS; e++) tileX4[xk * TROW + xr4 + e * X_SLOT_ROWS] = xv[e]; \
+    [unroll] for (i = 0; i < 4; i++) tileW4[(4 * k4 + i) * TROW + n4] = float4(w[0][i], w[1][i], w[2][i], w[3][i]); \
+    GroupMemoryBarrierWithGroupSync();
+#define TILE_ACCUMULATE \
+    [unroll] for (uint kk = 0; kk < TILE_K; kk++) \
+    { \
+        float4 a0 = tileX4[kk * TROW + threadID.y], a1 = tileX4[kk * TROW + TSIDE + threadID.y]; \
+        float4 b0 = tileW4[kk * TROW + threadID.x], b1 = tileW4[kk * TROW + TSIDE + threadID.x]; \
+        float a[TT] = { a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w }; \
+        [unroll] for (i = 0; i < TT; i++) { acc[i][0] += a[i] * b0; acc[i][1] += a[i] * b1; } \
+    } \
+    GroupMemoryBarrierWithGroupSync();
+#define TILE_LOOP(FORMAT) \
+    TILE_LOAD(FORMAT, 0) \
+    for (uint k0 = 0; k0 < K; k0 += TILE_K) \
+    { \
+        TILE_STAGE \
+        if (k0 + TILE_K < K) { TILE_LOAD(FORMAT, k0 + TILE_K) } \
+        TILE_ACCUMULATE \
+    }
+
+// The low and high nibbles of Q4_0 encode consecutive 16-value tiles. Keep the
+// packed words and scales in registers until both tiles have consumed them.
+#define TILE_LOAD_Q4_0(KC) \
+    [unroll] for (i = 0; i < 4; i++) \
+    { \
+        uint block = min(n + i, N - 1) * (K / 32) + (KC) / 32; \
+        words[i] = Wptr[block * 4 + k4]; \
+        uint scale = Wptr[N * K / 8 + block / 2]; \
+        d[i] = Half((block & 1) ? scale >> 16 : scale); \
+    }
+#define TILE_PAIR_Q4_0(FORMAT) \
+    uint4 words; \
+    float4 d; \
+    TILE_LOAD_X(0) \
+    TILE_LOAD_Q4_0(0) \
+    for (uint k0 = 0; k0 < K; k0 += 32) \
+    { \
+        [unroll] for (uint part = 0; part < 2; part++) \
+        { \
+            [unroll] for (i = 0; i < 4; i++) w[i] = d[i] * (Nibbles(words[i] >> (part * 4)) - 8); \
+            TILE_STAGE \
+            uint nextK = k0 + TILE_K * (1 + part); \
+            if (nextK < K) \
+            { \
+                TILE_LOAD_X(nextK) \
+                if (part == 1) { TILE_LOAD_Q4_0(nextK) } \
+            } \
+            TILE_ACCUMULATE \
+        } \
+    }
+
+#define TILED4_BODY(FORMAT, LOOP) \
 [numthreads(TSIDE, TSIDE, 1)] \
 void Tiled##FORMAT(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID, uint tid : SV_GroupIndex) \
 { \
@@ -1093,22 +1148,7 @@ void Tiled##FORMAT(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID
     uint k4 = tid % (TILE_K / 4), n4 = tid / (TILE_K / 4), n = n0 + 4 * n4; \
     uint xk = tid % TILE_K, xr4 = tid / TILE_K; \
     float4 xv[X_SLOTS], w[4]; \
-    TILE_LOAD(FORMAT, 0) \
-    for (uint k0 = 0; k0 < K; k0 += TILE_K) \
-    { \
-        [unroll] for (e = 0; e < X_SLOTS; e++) tileX4[xk * TROW + xr4 + e * X_SLOT_ROWS] = xv[e]; \
-        [unroll] for (i = 0; i < 4; i++) tileW4[(4 * k4 + i) * TROW + n4] = float4(w[0][i], w[1][i], w[2][i], w[3][i]); \
-        GroupMemoryBarrierWithGroupSync(); \
-        if (k0 + TILE_K < K) { TILE_LOAD(FORMAT, k0 + TILE_K) } \
-        [unroll] for (uint kk = 0; kk < TILE_K; kk++) \
-        { \
-            float4 a0 = tileX4[kk * TROW + threadID.y], a1 = tileX4[kk * TROW + TSIDE + threadID.y]; \
-            float4 b0 = tileW4[kk * TROW + threadID.x], b1 = tileW4[kk * TROW + TSIDE + threadID.x]; \
-            float a[TT] = { a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w }; \
-            [unroll] for (i = 0; i < TT; i++) { acc[i][0] += a[i] * b0; acc[i][1] += a[i] * b1; } \
-        } \
-        GroupMemoryBarrierWithGroupSync(); \
-    } \
+    LOOP(FORMAT) \
     [unroll] for (i = 0; i < TT; i++) \
     { \
         uint m = m0 + 4 * threadID.y + i % 4 + (i / 4) * (TILE / 2); \
@@ -1123,9 +1163,11 @@ void Tiled##FORMAT(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID
     } \
 }
 
+#define TILED4(FORMAT) TILED4_BODY(FORMAT, TILE_LOOP)
 #define KERNELS4(FORMAT) GATHER(FORMAT) TILED4(FORMAT)
 
-KERNELS4(Q4_0)
+GATHER(Q4_0)
+TILED4_BODY(Q4_0, TILE_PAIR_Q4_0)
 KERNELS4(Q4_1)
 KERNELS4(Q5_0)
 KERNELS4(Q5_1)

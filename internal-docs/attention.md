@@ -88,6 +88,14 @@ So a decode step neither transposes nor repeats the cache in each layer.
 
 `Attention.UseUpdateCache` (`ModelFile.UseUpdateCache`) replaces the Concat that appends the new keys or values to each named cache input with `UpdateCache`, and adds an int input for the positions (`cache_position`). Inference Engine keeps the inputs at the indices 0 to count − 1, so each tensor from the new index on moves up by one. With positions after the cache, the model computes what the Concat did. A cache input that another layer also reads keeps its Concat.
 
+## Unmasked 64-channel heads
+
+Set `ModelOptimizations.FlashAttention64 = true` when optimizing a model that contains `ScaledDotProductAttention`. This is opt-in. The layer selects the specialized shader at execution time on Direct3D 11 and 12 for float32 queries, keys and values with 64 channels each, at least 32 keys, more than eight queries and no mask. The usual backend and dispatch limits still apply. Grouped-query attention, separate and merged head layouts, and partial tiles are supported.
+
+The shader holds 64 query rows in shared memory through the entire loop over keys. Each group of 128 threads processes 32 keys per iteration. The query tile takes 16 KiB, the key and value tiles reuse the same 8 KiB, and the softmax scratch space takes the remaining 8 KiB. Eight lanes cooperate on the maximum for each set of four queries. They retain float32 sums and weighted outputs across tiles. The XOR in the tile indices spreads transposed writes across shared memory banks and is reversed on reads. No score matrix or extra GPU buffer is allocated.
+
+Floating-point results can differ slightly from the general shader. Run `ScaledDotProductAttentionTest.FlashAttention64_MatchesStandardKernel` for comparison with the existing path.
+
 ## Integer scores
 
 Set `ModelOptimizations.IntegerAttention = true` for a model with `ScaledDotProductAttention` and 128 channels per head, such as the flows of TRELLIS.2. This is opt-in, because it changes the output slightly. The layer uses the integer kernels for float32 queries, keys and values without a mask, with more than eight queries, where the GPU has integer dot products (Direct3D 12 with Shader Model 6.4, Vulkan). Otherwise it runs the float32 kernels.

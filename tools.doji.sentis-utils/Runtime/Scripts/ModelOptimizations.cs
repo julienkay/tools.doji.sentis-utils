@@ -94,6 +94,9 @@ namespace Doji.AI {
         /// <summary>Let Reshape, Flatten, Squeeze, Unsqueeze and Identity skip their GPU copy (<see cref="Doji.AI.ZeroCopyReshape"/>).</summary>
         public bool ZeroCopyReshape { get; set; }
 
+        /// <summary>Use the shared query tile for unmasked, float32 attention with 64 channels per head.</summary>
+        public bool FlashAttention64 { get; set; }
+
         /// <summary>
         /// Compute the scores of unmasked, float32 attention with 128 channels per head from int8 queries and keys, where
         /// the GPU has integer dot products (Direct3D 12, Vulkan). The scores differ slightly from float32 ones.
@@ -145,6 +148,11 @@ namespace Doji.AI {
             }
             if (LargeConv) {
                 result.Convs = Doji.AI.LargeConv.Apply(model);
+            }
+            if (FlashAttention64) {
+                foreach (var layer in model.layers)
+                    if (layer is Unity.InferenceEngine.Layers.ScaledDotProductAttention attention)
+                        attention.UseSharedQueries = true;
             }
             if (IntegerAttention) {
                 foreach (var layer in model.layers) {

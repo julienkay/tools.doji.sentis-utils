@@ -1,0 +1,105 @@
+#pragma kernel FlashAttention64
+
+// 64 queries x 32 keys, exactly 32 KiB of shared memory. Keep the queries for the
+// full head, reuse K storage for V and reduce the softmax across eight lanes.
+// Each lane accumulates four queries x eight value channels in float32.
+StructuredBuffer<float> Qptr, Kptr, Vptr;
+RWStructuredBuffer<float> Optr;
+uint Nq, Nk, heads, groupSize, mergeHeads;
+float scale;
+
+groupshared float4 Qs[64 * 16];
+groupshared float4 KV[64 * 8];
+groupshared float4 P[32 * 16];
+
+[numthreads(128, 1, 1)]
+void FlashAttention64(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
+{
+    uint q0 = group.x * 64;
+    uint bh = group.y;
+    uint kv0 = (bh / groupSize) * Nk * 64;
+    uint r = t >> 3, lane = t & 7;
+    uint a, u;
+    uint col = t & 63;
+    uint iq = (bh * Nq + q0) * 64 + col;
+
+    [unroll] for (uint i = 0; i < 8; ++i) {
+        uint row = (i * 2 + t / 64) * 4;
+        float4 v;
+        [unroll] for (uint j = 0; j < 4; ++j)
+            v[j] = q0 + row + j < Nq ? Qptr[iq + (row + j) * 64] : 0;
+        Qs[col * 16 + ((row / 4) ^ (col & 15))] = v;
+    }
+
+    float4 acc[8];
+    [unroll] for (a = 0; a < 8; ++a) acc[a] = 0;
+    float4 m = asfloat(0xff800000);
+    float4 sum = 0;
+    [loop] for (uint k0 = 0; k0 < Nk; k0 += 32) {
+        float4 keys[4], values[4];
+        [unroll] for (u = 0; u < 4; ++u) {
+            uint row = (2 * u + t / 64) * 4;
+            [unroll] for (uint j = 0; j < 4; ++j) {
+                uint k = k0 + row + j;
+                keys[u][j] = k < Nk ? Kptr[kv0 + k * 64 + col] : 0;
+                uint l = k0 + 8 * u + t / 16;
+                values[u][j] = l < Nk ? Vptr[kv0 + l * 64 + (t % 16) + j * 16] : 0;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        [unroll] for (u = 0; u < 4; ++u)
+            KV[col * 8 + ((u * 2 + t / 64) ^ (col & 7))] = keys[u];
+        GroupMemoryBarrierWithGroupSync();
+
+        float4 s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        [unroll] for (uint c = 0; c < 64; ++c) {
+            float4 q = Qs[c * 16 + (r ^ (c & 15))];
+            float4 k = KV[c * 8 + (lane ^ (c & 7))];
+            s0 += q * k.x;
+            s1 += q * k.y;
+            s2 += q * k.z;
+            s3 += q * k.w;
+        }
+        uint first = k0 + lane * 4;
+        float inf = asfloat(0xff800000);
+        s0 = first     < Nk ? s0 * scale : inf;
+        s1 = first + 1 < Nk ? s1 * scale : inf;
+        s2 = first + 2 < Nk ? s2 * scale : inf;
+        s3 = first + 3 < Nk ? s3 * scale : inf;
+        P[t] = max(max(s0, s1), max(s2, s3));
+        GroupMemoryBarrierWithGroupSync();
+
+        float4 old = m;
+        [unroll] for (uint h = 0; h < 8; ++h) m = max(m, P[r * 8 + h]);
+        [unroll] for (u = 0; u < 4; ++u) KV[u * 128 + t] = values[u];
+        GroupMemoryBarrierWithGroupSync();
+
+        P[(lane * 4    ) * 16 + r] = exp(s0 - m);
+        P[(lane * 4 + 1) * 16 + r] = exp(s1 - m);
+        P[(lane * 4 + 2) * 16 + r] = exp(s2 - m);
+        P[(lane * 4 + 3) * 16 + r] = exp(s3 - m);
+        float4 rescale = exp(old - m);
+        [unroll] for (a = 0; a < 8; ++a) acc[a] *= rescale[a % 4];
+        GroupMemoryBarrierWithGroupSync();
+
+        float4 total = 0;
+        [unroll] for (uint j = 0; j < 32; ++j) {
+            float4 p = P[j * 16 + r];
+            float4 lo = KV[j * 16 + lane], hi = KV[j * 16 + lane + 8];
+            total += p;
+            [unroll] for (a = 0; a < 4; ++a) {
+                acc[a] += p[a] * lo;
+                acc[a+4] += p[a] * hi;
+            }
+        }
+        sum = sum * rescale + total;
+    }
+    [unroll] for (a = 0; a < 4; ++a) {
+        uint row = q0 + r * 4 + a;
+        if (row < Nq) {
+            uint outRow = mergeHeads ? ((bh / heads) * Nq + row) * heads + bh % heads : bh * Nq + row;
+            [unroll] for (uint i = 0; i < 8; ++i)
+                Optr[outRow * 64 + lane + (i / 4) * 8 + (i % 4) * 16] = acc[a + (i / 4) * 4][i % 4] / sum[a];
+        }
+    }
+}

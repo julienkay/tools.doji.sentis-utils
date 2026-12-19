@@ -323,7 +323,8 @@ namespace Unity.InferenceEngine.Layers {
             cb.SetComputeIntParam(s_QuantizeRows.shader, RowsYID, rowsY);
             cb.SetTensorAsBuffer(s_QuantizeRows, XID, Pin(input));
             cb.SetTensorAsBuffer(s_QuantizeRows, QXOutID, Pin(qx));
-            cb.DispatchCompute(s_QuantizeRows.shader, s_QuantizeRows.kernelIndex, (k / 32 + 63) / 64, rowsY, (m + rowsY - 1) / rowsY);
+            // Each of the 128 threads packs four adjacent values.
+            cb.DispatchCompute(s_QuantizeRows.shader, s_QuantizeRows.kernelIndex, (k / 4 + 127) / 128, rowsY, (m + rowsY - 1) / rowsY);
             cb.SetComputeIntParam(fn.shader, MID, m);
             cb.SetComputeIntParam(fn.shader, KID, k);
             cb.SetComputeIntParam(fn.shader, NID, n);

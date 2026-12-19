@@ -34,9 +34,11 @@ namespace Unity.InferenceEngine.Layers {
         /// <c>transpose(1, 2)</c> and the reshape before <c>o_proj</c>.
         /// </summary>
         public bool mergeHeads;
+        internal bool UseSharedQueries { get; set; }
         /// <summary>Whether unmasked attention with 128 channels per head computes its scores on int8 queries and
         /// keys, where the GPU supports it (<see cref="Doji.AI.ModelOptimizations.IntegerAttention"/>).</summary>
         internal bool UseIntegerScores { get; set; }
+        private static ComputeFunction s_Flash64;
 
         /// <summary>The most queries of the kernel for a few queries; more queries use the flash kernel.</summary>
         internal const int SplitMaxQueries = 8;
@@ -92,13 +94,14 @@ namespace Unity.InferenceEngine.Layers {
             return PartialTensor.Create(DataType.Float, shape);
         }
 
-        internal override void Execute(ExecutionContext ctx) => Run(ctx, inputs, outputs[0], scale, mergeHeads, UseIntegerScores);
+        internal override void Execute(ExecutionContext ctx) => Run(ctx, inputs, outputs[0], scale, mergeHeads, UseSharedQueries, UseIntegerScores);
 
         /// <summary>
         /// The attention of the inputs, written to the tensor <paramref name="outputIndex"/>: (batch, heads, queries,
         /// value size), or with <paramref name="mergeHeads"/> (batch, queries, heads * value size).
         /// </summary>
-        internal static void Run(ExecutionContext ctx, int[] inputs, int outputIndex, float scale, bool mergeHeads, bool integerScores = false) {
+        internal static void Run(ExecutionContext ctx, int[] inputs, int outputIndex, float scale, bool mergeHeads, bool sharedQueries = false,
+            bool integerScores = false) {
             var query = ctx.storage.GetTensor(inputs[0]) as Tensor<float>;
             var key = ctx.storage.GetTensor(inputs[1]);
             var value = ctx.storage.GetTensor(inputs[2]);
@@ -146,6 +149,25 @@ namespace Unity.InferenceEngine.Layers {
                 && batch * heads <= 65535 && (queries + FlashQueries - 1) / FlashQueries <= 65535) {
                 if (queries <= SplitMaxQueries && batch * heads * queries <= 65535) {
                     Split(ctx, gpu, query, key, value, mask, maskStrides, output, scale, mergeHeads);
+                    return;
+                }
+                if (sharedQueries && mask == null && size == 64 && valueSize == 64 && key.dataType == DataType.Float &&
+                    keys >= 32 && SystemInfo.maxComputeWorkGroupSize >= 128 && SystemInfo.graphicsDeviceType is
+                        UnityEngine.Rendering.GraphicsDeviceType.Direct3D11 or UnityEngine.Rendering.GraphicsDeviceType.Direct3D12) {
+                    var fn = s_Flash64 ??= new ComputeFunction(Resources.Load<ComputeShader>(
+                        "ComputeShaders/Compute.Shaders.FlashAttention64"), "FlashAttention64");
+                    var cb = gpu.GetCommandBuffer();
+                    cb.SetComputeIntParam(fn.shader, NqID, queries);
+                    cb.SetComputeIntParam(fn.shader, NkID, keys);
+                    cb.SetComputeIntParam(fn.shader, HeadsID, heads);
+                    cb.SetComputeIntParam(fn.shader, GroupSizeID, heads / keyHeads);
+                    cb.SetComputeIntParam(fn.shader, MergeHeadsID, mergeHeads ? 1 : 0);
+                    cb.SetComputeFloatParam(fn.shader, ScaleID, scale);
+                    cb.SetTensorAsBuffer(fn, QID, Pin(query));
+                    cb.SetTensorAsBuffer(fn, KID, Pin(key));
+                    cb.SetTensorAsBuffer(fn, VID, Pin(value));
+                    cb.SetTensorAsBuffer(fn, OID, Pin(output));
+                    cb.Dispatch(fn, (queries + 63) / 64 * 128, batch * heads, 1);
                     return;
                 }
                 if (integerScores && mask == null && size == IntegerAttention.Size && valueSize == IntegerAttention.Size
