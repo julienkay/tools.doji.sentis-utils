@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Added
 
+- `GgufWeights` gives the tensors of a GGUF file as weights of a `FunctionalGraph`. Linear, embedding and expert weights stay quantized on the device. The class comes from `tools.doji.transformers`. It is in the assembly `Doji.SentisUtils.Gguf`, which compiles only when the project has `tools.doji.formats.gguf`.
+
+- `GgufWeights.PackedWeight` gives a GGUF tensor of any rank packed for `BlockQuant`, in the formats the caller reads, for layers other than `MatMul` that read packed weights, such as `SparseConv.Submanifold3x3x3`.
+
 - `ModelOptimizations.FlashAttention64` keeps query tiles in shared memory for unmasked float32 attention with 64 channels per head on Direct3D 11 and 12.
 
 - `ModelOptimizations.IntegerAttention` computes unmasked attention with 128 channels per head from int8 queries, keys and values on Direct3D 12 and Vulkan. The softmax stays float32. The output differs slightly from the float32 kernels, so it is off by default.

@@ -1,0 +1,26 @@
+{
+    "name": "Doji.SentisUtils.Gguf",
+    "rootNamespace": "Doji.AI",
+    "references": [
+        "Unity.InferenceEngine",
+        "Unity.Collections",
+        "Doji.Gguf"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [
+        "DOJI_FORMATS_GGUF"
+    ],
+    "versionDefines": [
+        {
+            "name": "tools.doji.formats.gguf",
+            "expression": "0.1.0",
+            "define": "DOJI_FORMATS_GGUF"
+        }
+    ],
+    "noEngineReferences": false
+}

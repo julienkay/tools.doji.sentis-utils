@@ -11,7 +11,7 @@ When you add a feature to sentis-utils, add its row here.
 | Need | Use | Page |
 |---|---|---|
 | Load a large `.sentis` file without a managed copy of the weights | `ModelFile.Open`, `CreateWorker` / `CreateWorkerAsync` | [ModelFile](model-file.md) |
-| Weights from GGUF or another source, graph built in code | `ExternalWeights`, then `Compile` to a `ModelFile` | [ExternalWeights](external-weights.md) |
+| Weights from GGUF or another source, graph built in code | `GgufWeights` for a GGUF file, `ExternalWeights` for another source, then `Compile` to a `ModelFile` | [ExternalWeights](external-weights.md) |
 | Quantized weights on the GPU (Q4_K, Q8_0, F16, ...) | `BlockQuant.MatMul`, `BlockQuant.Gather`, `BlockQuant.ExpertMatMul` for MoE | [BlockQuant](block-quant.md) |
 | uint8 model from `ModelQuantizer` with a large vocabulary | `QuantizedGather.Fuse` | [QuantizedGather](quantized-gather.md) |
 | Attention with a KV cache, fast decode | `Attention.ScaledDotProductAttention` (graph in code) or `UseScaledDotProductAttention` (loaded model); `Attention.UpdateCache` / `UseUpdateCache` | [Attention](attention.md) |
@@ -57,7 +57,7 @@ Decode runs hundreds of small layers per token, so the number of layers matters 
 
 | Need | Use | Page |
 |---|---|---|
-| Submanifold sparse 3 x 3 x 3 convolution of (N, C) voxel features (spconv `SubMConv3d`, flex_gemm `sparse_submanifold_conv3d`) | `SparseConv.NeighborMap` once per set of coordinates, then `SparseConv.Submanifold3x3x3` for each convolution on it, with a float32 weight or an F16 or Q8_0 one packed by `BlockQuant` (`GgufWeights.PackedWeight` of tools.doji.transformers gives it from a GGUF file) | [SparseConv](sparse-conv.md) |
+| Submanifold sparse 3 x 3 x 3 convolution of (N, C) voxel features (spconv `SubMConv3d`, flex_gemm `sparse_submanifold_conv3d`) | `SparseConv.NeighborMap` once per set of coordinates, then `SparseConv.Submanifold3x3x3` for each convolution on it, with a float32 weight or an F16 or Q8_0 one packed by `BlockQuant` (`GgufWeights.PackedWeight` gives it from a GGUF file) | [SparseConv](sparse-conv.md) |
 
 ### Any model
 

@@ -10,6 +10,7 @@ From the companion project, the repository root is `../..`.
 
 - `tools.doji.sentis-utils/`: the UPM package.
   - `Runtime/`: an asmref into `Unity.InferenceEngine`, so the code compiles into Inference Engine's assembly and can use its internal types (`Layer`, `IModelStorage`, `ComputeFunction`, ...). Namespace `Doji.AI`.
+  - `Runtime/Gguf/`: the assembly `Doji.SentisUtils.Gguf` with `GgufWeights`. It compiles only when the project has `tools.doji.formats.gguf`.
   - `Runtime/Resources/ComputeShaders/`: the compute shaders of the custom layers.
   - `Tests/Editor/`: EditMode tests.
 - `projects/SentisUtils/`: the companion project. It references the package with a local `file:` path. Open and test from here.
