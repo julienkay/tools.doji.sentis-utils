@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-20
+
 ### Added
 
 - `GgufWeights` gives the tensors of a GGUF file as weights of a `FunctionalGraph`. Linear, embedding and expert weights stay quantized on the device. The class comes from `tools.doji.transformers`. It is in the assembly `Doji.SentisUtils.Gguf`, which compiles only when the project has `tools.doji.formats.gguf`.
